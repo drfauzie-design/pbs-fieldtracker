@@ -1,15 +1,18 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   CalendarOff,
   Camera,
   CheckCircle2,
   ClipboardList,
   Clock,
   ExternalLink,
+  FileSpreadsheet,
   History,
   Home,
   MapPin,
+  MessageSquare,
   Navigation,
   Receipt,
   RefreshCw,
@@ -23,27 +26,43 @@ import { useOfflineQueue } from '../hooks/useOfflineQueue';
 import {
   Announcement,
   DailyReportType,
-  EMPLOYEE_CATEGORIES,
   EmployeeCategory,
+  LeaderEmployeeTarget,
   LeaderTeamMember,
   LightboxPhoto,
+  LivePin,
+  MONITORING_SORT_OPTIONS,
+  MonitoringSortBy,
   MyTodayResponse,
   Product,
+  TargetsProgress,
   User,
 } from '../types';
-import { apiFetch } from '../utils/api';
+import { apiFetch, getAuthToken } from '../utils/api';
 import {
   formatDateID,
   formatDateTimeWIB,
+  formatLineItemQtyText,
+  formatOrderItemsQtySummary,
   formatRupiah,
+  formatTargetScopeLabel,
   formatTimeWIB,
+  formatWeightKg,
+  formatWeightTons,
+  getTodayDateKeyJakarta,
 } from '../utils/format';
+import { sortLeaderTeamMembers } from '../utils/monitoringSort';
 import { AbsencePanel } from './AbsencePanel';
+import { AdminLiveMap } from './AdminLiveMap';
 import { AnnouncementBoard } from './AnnouncementBoard';
+import { AttendanceRecapPanel } from './AttendanceRecapPanel';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { CollectorReportPanel } from './CollectorReportPanel';
 import { DailyReportPanels } from './DailyReportPanels';
+import { LeaderTargetsPanel } from './LeaderTargetsPanel';
 import { SalesRepPanel } from './SalesRepPanel';
+import { TargetEvaluationPanel } from './TargetEvaluationPanel';
+import { WhatsAppReportPanel } from './WhatsAppReportPanel';
 
 interface FieldWorkspaceProps {
   user: User;
@@ -74,10 +93,27 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
     () => user.employeeCategory || 'Leader/SPV'
   );
 
+  const isPersonalTargetOnly =
+    user.role === 'Karyawan' &&
+    (user.employeeCategory === 'SPG/SPB' ||
+      user.employeeCategory === 'SMD' ||
+      user.employeeCategory === 'Event');
+  const [teamTxFilter, setTeamTxFilter] = useState<'all' | 'sell_in' | 'sell_out'>('all');
+  const [teamSortBy, setTeamSortBy] = useState<MonitoringSortBy>('latest');
+  const [teamExportStart, setTeamExportStart] = useState(() => getTodayDateKeyJakarta());
+  const [teamExportEnd, setTeamExportEnd] = useState(() => getTodayDateKeyJakarta());
+  const [exportingTeamExcel, setExportingTeamExcel] = useState(false);
+  const [showWaReportModal, setShowWaReportModal] = useState(false);
+
   const [todayData, setTodayData] = useState<MyTodayResponse | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [teamMembers, setTeamMembers] = useState<LeaderTeamMember[]>([]);
+  const [leaderLivePins, setLeaderLivePins] = useState<LivePin[]>([]);
+  const [leaderTargets, setLeaderTargets] = useState<LeaderEmployeeTarget[]>([]);
+  const [leaderGlobalTarget, setLeaderGlobalTarget] = useState<TargetsProgress['globalTarget'] | null>(null);
+  const [leaderAreaMissing, setLeaderAreaMissing] = useState(false);
+  const [targetEvalRefreshKey, setTargetEvalRefreshKey] = useState(0);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -96,19 +132,108 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
       setAnnouncements(annRes.announcements);
 
       if (isLeader) {
-        const teamRes = await apiFetch<{ team: LeaderTeamMember[] }>('/api/leader/team-overview');
+        const teamParams = new URLSearchParams();
+        if (teamTxFilter !== 'all') teamParams.set('transactionType', teamTxFilter);
+        if (teamSortBy) teamParams.set('sortBy', teamSortBy);
+        const teamQs = teamParams.toString();
+        const [teamRes, targetsRes] = await Promise.all([
+          apiFetch<{
+            team: LeaderTeamMember[];
+            livePins?: LivePin[];
+            leaderAreaMissing?: boolean;
+            globalTarget?: TargetsProgress['globalTarget'];
+          }>(`/api/leader/team-overview${teamQs ? `?${teamQs}` : ''}`),
+          apiFetch<{
+            targets: LeaderEmployeeTarget[];
+            leaderAreaMissing?: boolean;
+          }>('/api/leader/employee-targets'),
+        ]);
         setTeamMembers(teamRes.team);
+        setLeaderLivePins(teamRes.livePins || []);
+        setLeaderAreaMissing(Boolean(teamRes.leaderAreaMissing));
+        setLeaderGlobalTarget(teamRes.globalTarget ?? null);
+        setLeaderTargets(targetsRes.targets || []);
+        setTargetEvalRefreshKey((k) => k + 1);
       }
     } catch {
       // Offline mode keeps last loaded data
     } finally {
       setLoading(false);
     }
-  }, [isLeader]);
+  }, [isLeader, teamTxFilter, teamSortBy]);
+
+  const sortedTeamMembers = useMemo(
+    () => sortLeaderTeamMembers(teamMembers, teamSortBy),
+    [teamMembers, teamSortBy]
+  );
 
   useEffect(() => {
     loadWorkspaceData();
   }, [loadWorkspaceData]);
+
+  const handleDownloadTeamExcel = async () => {
+    if (leaderAreaMissing) return;
+    setExportingTeamExcel(true);
+    setFeedback(null);
+    try {
+      const token = getAuthToken();
+      const params = new URLSearchParams({
+        startDate: teamExportStart || getTodayDateKeyJakarta(),
+        endDate: teamExportEnd || teamExportStart || getTodayDateKeyJakarta(),
+      });
+      if (teamTxFilter !== 'all') params.set('transactionType', teamTxFilter);
+      if (teamSortBy) params.set('sortBy', teamSortBy);
+      const res = await fetch(`/api/monitoring/export-excel?${params.toString()}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Gagal mengunduh laporan Excel tim.');
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = /filename="([^"]+)"/.exec(disposition);
+      const filename =
+        match?.[1] || `Rekap_Penjualan_Tim_${teamExportStart}_sd_${teamExportEnd}.xlsx`;
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(blobUrl);
+      setFeedback({ type: 'ok', text: `File Excel ${filename} berhasil diunduh.` });
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err.message || 'Gagal mengunduh file Excel.' });
+    } finally {
+      setExportingTeamExcel(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isLeader || activeTab !== 'team') return;
+    let cancelled = false;
+    const refreshLeaderPins = async () => {
+      try {
+        const res = await apiFetch<{ livePins: LivePin[]; leaderAreaMissing?: boolean }>(
+          '/api/leader/live-pins'
+        );
+        if (!cancelled) {
+          setLeaderLivePins(res.livePins || []);
+          setLeaderAreaMissing(Boolean(res.leaderAreaMissing));
+        }
+      } catch {
+        // Ignore transient offline errors during polling
+      }
+    };
+    refreshLeaderPins();
+    const timer = window.setInterval(refreshLeaderPins, 30000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isLeader, activeTab]);
 
   const offline = useOfflineQueue(user.id, loadWorkspaceData);
 
@@ -262,14 +387,24 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={loadWorkspaceData}
-          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>Segarkan Data</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowWaReportModal(true)}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 transition"
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            <span>Laporan WA</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadWorkspaceData}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Segarkan Data</span>
+          </button>
+        </div>
       </div>
 
       {/* Offline / Queue Banner */}
@@ -320,6 +455,187 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
       {activeTab === 'home' && (
         <div className="space-y-5">
           <AnnouncementBoard announcements={announcements} loading={loading} />
+
+          {/* Target Belum Tercapai & Pengingat Closing Akhir Bulan */}
+          {(() => {
+            const closing = todayData?.targets.closingStatus;
+            const gTarget = isPersonalTargetOnly ? null : todayData?.targets.globalTarget;
+            const sTargets = todayData?.targets.specificTargets || [];
+            const unachievedSpecific = sTargets.filter(
+              (st) =>
+                (st.targetAmount > 0 || st.targetQty > 0 || (st.targetTons ?? 0) > 0) &&
+                !st.isAchieved
+            );
+            const globalHasTarget = Boolean(
+              gTarget &&
+                (gTarget.targetAmount > 0 ||
+                  gTarget.targetQty > 0 ||
+                  (gTarget.targetTons ?? 0) > 0)
+            );
+            const globalNotAchieved = Boolean(globalHasTarget && gTarget && !gTarget.isAchieved);
+            const showAlertBanner = Boolean(
+              closing?.isClosingWindow || unachievedSpecific.length > 0 || globalNotAchieved
+            );
+
+            if (!showAlertBanner) return null;
+
+            const isUrgentClosing = Boolean(
+              closing?.isClosingWindow && (unachievedSpecific.length > 0 || globalNotAchieved)
+            );
+
+            return (
+              <section
+                className={`rounded-2xl border p-4 sm:p-5 shadow-xs space-y-3 ${
+                  isUrgentClosing
+                    ? 'border-red-300 bg-red-50/75'
+                    : closing?.isClosingWindow || unachievedSpecific.length > 0
+                    ? 'border-amber-400 bg-amber-50/80'
+                    : 'border-slate-200 bg-white'
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className={`mt-0.5 h-5 w-5 shrink-0 ${
+                        isUrgentClosing ? 'text-red-600' : 'text-amber-700'
+                      }`}
+                    />
+                    <div>
+                      <h2 className="text-sm sm:text-base font-extrabold text-slate-950">
+                        {isUrgentClosing
+                          ? `Peringatan Target Belum Tercapai — Menjelang Closing Akhir Bulan (${
+                              closing!.daysRemaining === 0
+                                ? 'Hari Terakhir!'
+                                : `Sisa ${closing!.daysRemaining} Hari`
+                            })`
+                          : closing?.isClosingWindow
+                          ? `Pengingat Closing Akhir Bulan (${closing.monthLabel}) — ${
+                              closing.daysRemaining === 0
+                                ? 'Hari Terakhir Closing'
+                                : `Sisa ${closing.daysRemaining} Hari`
+                            }`
+                          : 'Pemberitahuan Target Periode Berjalan Belum Tercapai'}
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-700">
+                        {closing?.isClosingWindow
+                          ? `Batas akhir bulan ${formatDateID(
+                              closing.monthEndDateKey
+                            )}. Segera kejar kekurangan penjualan sebelum tutup buku.`
+                          : 'Berikut rincian selisih target yang masih perlu dicapai pada periode aktif Anda.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {closing && (
+                    <span className="font-mono text-xs font-extrabold text-slate-800 tabular-nums shrink-0">
+                      Closing: {formatDateID(closing.monthEndDateKey)} (H-{closing.daysRemaining})
+                    </span>
+                  )}
+                </div>
+
+                {unachievedSpecific.length > 0 && (
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    {unachievedSpecific.map((st) => {
+                      const pct = st.effectivePct ?? st.pctAmount ?? st.pctQty ?? st.pctTonnage ?? 0;
+                      const shortfallParts: string[] = [];
+                      if ((st.shortfallAmount ?? 0) > 0) {
+                        shortfallParts.push(formatRupiah(st.shortfallAmount ?? 0));
+                      }
+                      if ((st.shortfallQty ?? 0) > 0) {
+                        shortfallParts.push(`${st.shortfallQty} ${st.productUnit || 'unit'}`);
+                      }
+                      if ((st.shortfallTons ?? 0) > 0) {
+                        shortfallParts.push(
+                          `${formatWeightTons(st.shortfallTons ?? 0)} (${formatWeightKg(
+                            (st.shortfallTons ?? 0) * 1000
+                          )})`
+                        );
+                      }
+                      return (
+                        <div
+                          key={`warn-${st.id}`}
+                          className="rounded-xl border border-red-200 bg-white p-3 text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-extrabold text-slate-950">
+                              Target {st.period} · {formatTargetScopeLabel(st)}
+                            </span>
+                            <span className="font-mono font-extrabold text-red-700 tabular-nums">
+                              {pct}%
+                            </span>
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-700 tabular-nums space-y-0.5">
+                            {st.targetAmount > 0 && (
+                              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                <span>Realisasi:</span>
+                                <span className="font-bold whitespace-nowrap break-keep">{formatRupiah(st.actualAmount)}</span>
+                                <span>/ Target</span>
+                                <span className="whitespace-nowrap break-keep">{formatRupiah(st.targetAmount)}</span>
+                              </div>
+                            )}
+                            {st.targetQty > 0 && (
+                              <div className="whitespace-nowrap">
+                                Qty: {st.actualQty} / {st.targetQty} {st.productUnit || 'unit'}
+                              </div>
+                            )}
+                            {(st.targetTons ?? 0) > 0 && (
+                              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                <span>Tonase:</span>
+                                <span className="whitespace-nowrap break-keep">{formatWeightTons(st.actualTons ?? 0)}</span>
+                                <span>/</span>
+                                <span className="whitespace-nowrap break-keep">{formatWeightTons(st.targetTons ?? 0)}</span>
+                              </div>
+                            )}
+                          </div>
+                          {shortfallParts.length > 0 && (
+                            <div className="font-mono text-[11px] font-extrabold text-red-700 tabular-nums">
+                              Kurang: {shortfallParts.join(' · ')}
+                              {closing?.isClosingWindow ? ' · Perlu Percepatan' : ''}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {globalNotAchieved && gTarget && (
+                  <div className="rounded-xl border border-amber-300 bg-white px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-extrabold text-slate-950">
+                        Target Global ({gTarget.period}) · Tercapai {gTarget.effectivePct ?? gTarget.pct}%
+                      </div>
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono text-[11px] text-slate-700 tabular-nums">
+                        {gTarget.targetAmount > 0 && (
+                          <span className="whitespace-nowrap break-keep">
+                            Tim: {formatRupiah(gTarget.teamActualAmount)} /{' '}
+                            {formatRupiah(gTarget.targetAmount)}
+                            {(gTarget.shortfallAmount ?? 0) > 0
+                              ? ` (Kurang ${formatRupiah(gTarget.shortfallAmount ?? 0)})`
+                              : ''}
+                          </span>
+                        )}
+                        {(gTarget.targetTons ?? 0) > 0 && (
+                          <span className="whitespace-nowrap break-keep">
+                            Tonase: {formatWeightTons(gTarget.teamActualTons ?? 0)} /{' '}
+                            {formatWeightTons(gTarget.targetTons ?? 0)}
+                            {(gTarget.shortfallTons ?? 0) > 0
+                              ? ` (Kurang ${formatWeightTons(gTarget.shortfallTons ?? 0)})`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="font-mono text-[11px] font-bold text-slate-800 tabular-nums whitespace-nowrap break-keep">
+                      Kontribusi Saya: {formatRupiah(gTarget.myActualAmount)} (
+                      {formatWeightTons(gTarget.myActualTons ?? 0)})
+                    </div>
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
           <div className="grid gap-5 lg:grid-cols-12">
             {/* Left Column: GPS + Check-In / Check-Out + Quick Access */}
             <div className="space-y-5 lg:col-span-7">
@@ -333,6 +649,9 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                       </h2>
                       <span className="rounded-md border border-amber-400 bg-amber-50 px-2 py-0.5 text-[11px] font-extrabold text-slate-900">
                         {user.employeeCategory}
+                      </span>
+                      <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-extrabold text-blue-900">
+                        {user.areaName ? `Area ${user.areaName}` : 'Belum Ada Area'}
                       </span>
                     </div>
                     <p className="mt-0.5 text-xs text-slate-600">
@@ -533,36 +852,89 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                   <p className="mt-4 text-sm text-slate-500">Memuat target...</p>
                 ) : (
                   <div className="mt-4 space-y-4">
-                    {/* Global Target Card */}
-                    {todayData?.targets.globalTarget && (
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-800">
-                            Target Global ({todayData.targets.globalTarget.period})
-                          </span>
-                          <span className="font-mono text-xs font-extrabold text-orange-700 tabular-nums">
-                            {todayData.targets.globalTarget.pct}%
-                          </span>
+                    {/* Global Target Card (disembunyikan untuk SPG/SPB, SMD, & Event) */}
+                    {!isPersonalTargetOnly && todayData?.targets.globalTarget && (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                            <span className="text-xs font-bold text-slate-800">
+                              Target Global ({todayData.targets.globalTarget.period})
+                            </span>
+                            <span className="font-mono text-xs font-extrabold text-orange-700 tabular-nums whitespace-nowrap shrink-0">
+                              {todayData.targets.globalTarget.pct}%
+                            </span>
+                          </div>
+                          <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className="h-full rounded-full bg-orange-600 transition-all"
+                              style={{
+                                width: `${Math.min(100, todayData.targets.globalTarget.pct)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-baseline justify-between gap-2 text-xs text-slate-700 font-mono tabular-nums">
+                            <span className="whitespace-nowrap break-keep">
+                              Tim: {formatRupiah(todayData.targets.globalTarget.teamActualAmount)} /{' '}
+                              {formatRupiah(todayData.targets.globalTarget.targetAmount)}
+                            </span>
+                            <span className="whitespace-nowrap break-keep">
+                              Saya:{' '}
+                              <strong className="text-slate-950">
+                                {formatRupiah(todayData.targets.globalTarget.myActualAmount)}
+                              </strong>
+                            </span>
+                          </div>
+                          {(todayData.targets.globalTarget.shortfallAmount ?? 0) > 0 && (
+                            <div className="mt-1 font-mono text-[11px] font-bold text-red-700 tabular-nums whitespace-nowrap break-keep">
+                              Kurang Global:{' '}
+                              {formatRupiah(todayData.targets.globalTarget.shortfallAmount ?? 0)}
+                            </div>
+                          )}
                         </div>
-                        <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
-                          <div
-                            className="h-full rounded-full bg-orange-600 transition-all"
-                            style={{
-                              width: `${Math.min(100, todayData.targets.globalTarget.pct)}%`,
-                            }}
-                          />
-                        </div>
-                        <div className="mt-2.5 flex flex-wrap justify-between gap-2 text-xs text-slate-700 font-mono tabular-nums">
-                          <span>
-                            Tim: {formatRupiah(todayData.targets.globalTarget.teamActualAmount)} /{' '}
-                            {formatRupiah(todayData.targets.globalTarget.targetAmount)}
-                          </span>
-                          <span>
-                            Kontribusi Saya:{' '}
-                            <strong className="text-slate-950">
-                              {formatRupiah(todayData.targets.globalTarget.myActualAmount)}
-                            </strong>
-                          </span>
+
+                        {/* Tonase Tercapai & Target Tonase Global */}
+                        <div className="border-t border-slate-200 pt-2.5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                            <span className="text-[11px] font-bold text-slate-700">
+                              {(todayData.targets.globalTarget.targetTons ?? 0) > 0
+                                ? `Target Tonase (${todayData.targets.globalTarget.period})`
+                                : `Tonase Tercapai (${todayData.targets.globalTarget.period})`}
+                            </span>
+                            {(todayData.targets.globalTarget.targetTons ?? 0) > 0 && (
+                              <span className="font-mono text-xs font-extrabold text-emerald-700 tabular-nums whitespace-nowrap shrink-0">
+                                {todayData.targets.globalTarget.pctTonnage ?? 0}%
+                              </span>
+                            )}
+                          </div>
+                          {(todayData.targets.globalTarget.targetTons ?? 0) > 0 && (
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                              <div
+                                className="h-full rounded-full bg-emerald-600 transition-all"
+                                style={{
+                                  width: `${Math.min(100, todayData.targets.globalTarget.pctTonnage ?? 0)}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-baseline justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-700">
+                            <span className="whitespace-nowrap break-keep">
+                              Tim:{' '}
+                              <strong className="text-slate-950">
+                                {formatWeightTons(todayData.targets.globalTarget.teamActualTons ?? 0)}
+                              </strong>{' '}
+                              ({formatWeightKg(todayData.targets.globalTarget.teamActualKg ?? 0)})
+                              {(todayData.targets.globalTarget.targetTons ?? 0) > 0
+                                ? ` / ${formatWeightTons(todayData.targets.globalTarget.targetTons ?? 0)}`
+                                : ''}
+                            </span>
+                            <span className="whitespace-nowrap break-keep">
+                              Saya:{' '}
+                              <strong className="text-emerald-800">
+                                {formatWeightTons(todayData.targets.globalTarget.myActualTons ?? 0)}
+                              </strong>{' '}
+                              ({formatWeightKg(todayData.targets.globalTarget.myActualKg ?? 0)})
+                            </span>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -570,77 +942,212 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                     {/* Specific Personal Targets */}
                     {todayData?.targets.specificTargets.length ? (
                       todayData.targets.specificTargets.map((st) => {
-                        const pct = st.pctAmount ?? st.pctQty ?? 0;
+                        const pct = st.effectivePct ?? st.pctAmount ?? st.pctQty ?? st.pctTonnage ?? 0;
+                        const targetProds = st.targetProducts || [];
+                        const isClosingUrgent = Boolean(
+                          !st.isAchieved && todayData?.targets.closingStatus?.isClosingWindow
+                        );
                         return (
                           <div
                             key={st.id}
-                            className="rounded-xl border border-amber-300 bg-amber-50/40 p-3.5"
+                            className={`rounded-xl border p-3.5 ${
+                              st.isAchieved
+                                ? 'border-emerald-300 bg-emerald-50/40'
+                                : isClosingUrgent
+                                ? 'border-red-300 bg-red-50/40'
+                                : 'border-amber-300 bg-amber-50/40'
+                            }`}
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-bold text-slate-950">
-                                Target Spesifik ({st.period})
-                                {st.productName
-                                  ? ` · ${st.productName}`
-                                  : st.category
-                                  ? ` · Kategori ${st.category}`
-                                  : ''}
+                                Target Spesifik ({st.period}) · {formatTargetScopeLabel(st)}
                               </span>
-                              <span className="font-mono text-xs font-extrabold text-amber-800 tabular-nums">
+                              <span
+                                className={`font-mono text-xs font-extrabold tabular-nums ${
+                                  st.isAchieved
+                                    ? 'text-emerald-700'
+                                    : isClosingUrgent
+                                    ? 'text-red-700'
+                                    : 'text-amber-800'
+                                }`}
+                              >
                                 {pct}%
                               </span>
                             </div>
+                            {targetProds.length > 1 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1">
+                                {targetProds.map((tp) => (
+                                  <span
+                                    key={tp.id}
+                                    className="rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-800"
+                                  >
+                                    {tp.name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-amber-200/70">
                               <div
-                                className="h-full rounded-full bg-amber-600 transition-all"
+                                className={`h-full rounded-full transition-all ${
+                                  st.isAchieved
+                                    ? 'bg-emerald-600'
+                                    : isClosingUrgent
+                                    ? 'bg-red-600'
+                                    : 'bg-amber-600'
+                                }`}
                                 style={{ width: `${Math.min(100, pct)}%` }}
                               />
                             </div>
-                            <div className="mt-2 space-y-0.5 text-xs font-mono tabular-nums text-slate-800">
+                            <div className="mt-2 space-y-1 text-xs font-mono tabular-nums text-slate-800">
                               {st.targetAmount > 0 && (
-                                <div>
-                                  Omzet: {formatRupiah(st.actualAmount)} /{' '}
-                                  {formatRupiah(st.targetAmount)}
+                                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                  <span>Omzet:</span>
+                                  <span className="font-bold whitespace-nowrap break-keep">{formatRupiah(st.actualAmount)}</span>
+                                  <span>/</span>
+                                  <span className="whitespace-nowrap break-keep">{formatRupiah(st.targetAmount)}</span>
+                                  {(st.shortfallAmount ?? 0) > 0 && (
+                                    <span className="font-bold text-red-700 whitespace-nowrap break-keep">
+                                      (Kurang {formatRupiah(st.shortfallAmount ?? 0)})
+                                    </span>
+                                  )}
                                 </div>
                               )}
                               {st.targetQty > 0 && (
-                                <div>
-                                  Quantity: {st.actualQty} / {st.targetQty} {st.productUnit || 'unit'}
+                                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                  <span className="whitespace-nowrap">
+                                    Quantity: {st.actualQty} / {st.targetQty} {st.productUnit || 'unit'}
+                                  </span>
+                                  {(st.shortfallQty ?? 0) > 0 && (
+                                    <span className="font-bold text-red-700 whitespace-nowrap">
+                                      (Kurang {st.shortfallQty} {st.productUnit || 'unit'})
+                                    </span>
+                                  )}
                                 </div>
                               )}
+                              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                                <span>Tonase:</span>
+                                <strong className="text-emerald-800 whitespace-nowrap break-keep">
+                                  {formatWeightTons(st.actualTons ?? 0)} ({formatWeightKg(st.actualKg ?? 0)})
+                                </strong>
+                                {(st.targetTons ?? 0) > 0 && (
+                                  <>
+                                    <span>/</span>
+                                    <span className="whitespace-nowrap break-keep">
+                                      {formatWeightTons(st.targetTons ?? 0)} ({st.pctTonnage ?? 0}%)
+                                    </span>
+                                    {(st.shortfallTons ?? 0) > 0 && (
+                                      <span className="font-bold text-red-700 whitespace-nowrap break-keep">
+                                        (Kurang {formatWeightTons(st.shortfallTons ?? 0)})
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                              <div
+                                className={`pt-0.5 font-sans text-[11px] font-extrabold ${
+                                  st.isAchieved
+                                    ? 'text-emerald-700'
+                                    : isClosingUrgent
+                                    ? 'text-red-700'
+                                    : 'text-amber-800'
+                                }`}
+                              >
+                                {st.isAchieved
+                                  ? 'Status: Mencapai Target'
+                                  : isClosingUrgent
+                                  ? 'Status: Menjelang Closing / Perlu Percepatan'
+                                  : 'Status: Belum Mencapai Target'}
+                              </div>
                             </div>
                           </div>
                         );
                       })
                     ) : (
                       <p className="text-xs text-slate-600">
-                        Belum ada target spesifik pribadi yang ditetapkan Admin.
+                        Belum ada target spesifik pribadi yang ditetapkan.
                       </p>
                     )}
 
                     {/* Today's Sales Quick Box */}
-                    <div className="grid grid-cols-2 gap-3 border-t border-slate-200 pt-3">
-                      <div>
-                        <div className="text-xs font-medium text-slate-600">Qty Terjual Hari Ini</div>
-                        <div className="mt-0.5 font-mono text-lg font-extrabold text-slate-950 tabular-nums">
-                          {todayData?.salesSummary.totalQty ?? 0}
+                    <div className="space-y-3 border-t border-slate-200 pt-3">
+                      <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
+                        <div className="min-[380px]:col-span-2 min-w-0 overflow-hidden rounded-xl border border-orange-200/80 bg-orange-50/50 px-3.5 py-2.5">
+                          <div className="text-[11px] font-medium text-slate-600">
+                            Omzet Hari Ini
+                          </div>
+                          <div className="mt-0.5 font-mono text-lg sm:text-xl font-bold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+                            {formatRupiah(todayData?.salesSummary.totalAmount ?? 0)}
+                          </div>
+                        </div>
+                        <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+                          <div className="text-[11px] font-medium text-slate-600">Qty Terjual</div>
+                          <div className="mt-0.5 font-mono text-base sm:text-lg font-bold text-slate-950 tabular-nums whitespace-nowrap">
+                            {todayData?.salesSummary.totalQty ?? 0} pack
+                          </div>
+                        </div>
+                        <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50/50 px-3 py-2.5">
+                          <div className="text-[11px] font-medium text-slate-600">
+                            Tonase Hari Ini
+                          </div>
+                          <div className="mt-0.5 font-mono text-base sm:text-lg font-bold text-emerald-700 tabular-nums whitespace-nowrap">
+                            {formatWeightTons(todayData?.salesSummary.totalWeightTons ?? 0)}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-600 tabular-nums whitespace-nowrap">
+                            {formatWeightKg(todayData?.salesSummary.totalWeightKg ?? 0)}
+                          </div>
                         </div>
                       </div>
-                      <div>
-                        <div className="text-xs font-medium text-slate-600">Omzet Hari Ini</div>
-                        <div className="mt-0.5 font-mono text-lg font-extrabold text-orange-700 tabular-nums">
-                          {formatRupiah(todayData?.salesSummary.totalAmount ?? 0)}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
+                        <div className="min-w-0 overflow-hidden rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-3 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                            <span className="text-xs font-extrabold text-blue-950">Total Sell In</span>
+                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                              SELL IN
+                            </span>
+                          </div>
+                          <div className="font-mono text-lg sm:text-xl font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                            {formatRupiah(todayData?.salesSummary.sellIn?.amount ?? 0)}
+                          </div>
+                          <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-blue-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-blue-900 tabular-nums">
+                            <span className="whitespace-nowrap">{todayData?.salesSummary.sellIn?.qty ?? 0} pack</span>
+                            <span aria-hidden="true" className="text-blue-400">·</span>
+                            <span className="whitespace-nowrap">
+                              {formatWeightTons(todayData?.salesSummary.sellIn?.weightTons ?? 0)} (
+                              {formatWeightKg(todayData?.salesSummary.sellIn?.weightKg ?? 0)})
+                            </span>
+                          </div>
+                        </div>
+                        <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-3 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                            <span className="text-xs font-extrabold text-emerald-950">Total Sell Out</span>
+                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                              SELL OUT
+                            </span>
+                          </div>
+                          <div className="font-mono text-lg sm:text-xl font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                            {formatRupiah(todayData?.salesSummary.sellOut?.amount ?? 0)}
+                          </div>
+                          <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-900 tabular-nums">
+                            <span className="whitespace-nowrap">{todayData?.salesSummary.sellOut?.qty ?? 0} pack</span>
+                            <span aria-hidden="true" className="text-emerald-400">·</span>
+                            <span className="whitespace-nowrap">
+                              {formatWeightTons(todayData?.salesSummary.sellOut?.weightTons ?? 0)} (
+                              {formatWeightKg(todayData?.salesSummary.sellOut?.weightKg ?? 0)})
+                            </span>
+                          </div>
                         </div>
                       </div>
                     </div>
 
                     {(user.employeeCategory === 'Sales Representatif' ||
                       (todayData?.salesRepReports?.length ?? 0) > 0) && (
-                      <div className="grid grid-cols-2 gap-3 border-t border-slate-200 pt-3">
-                        <div>
+                      <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-3 border-t border-slate-200 pt-3">
+                        <div className="min-w-0 overflow-hidden">
                           <div className="text-xs font-medium text-slate-600">
                             PO Sales Rep Hari Ini
                           </div>
-                          <div className="mt-0.5 font-mono text-base font-extrabold text-orange-700 tabular-nums">
+                          <div className="mt-0.5 font-mono text-lg sm:text-xl font-bold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
                             {formatRupiah(
                               (todayData?.salesRepReports || [])
                                 .filter((r) => r.subType === 'po')
@@ -648,11 +1155,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                             )}
                           </div>
                         </div>
-                        <div>
+                        <div className="min-w-0 overflow-hidden">
                           <div className="text-xs font-medium text-slate-600">
                             Outlet Baru (NOO)
                           </div>
-                          <div className="mt-0.5 font-mono text-base font-extrabold text-slate-950 tabular-nums">
+                          <div className="mt-0.5 font-mono text-lg sm:text-xl font-bold text-slate-950 tabular-nums whitespace-nowrap">
                             {
                               (todayData?.salesRepReports || []).filter((r) => r.subType === 'noo')
                                 .length
@@ -665,16 +1172,16 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
 
                     {(user.employeeCategory === 'Kolektor' ||
                       (todayData?.collectionSummary?.count ?? 0) > 0) && (
-                      <div className="grid grid-cols-2 gap-3 border-t border-slate-200 pt-3">
-                        <div>
+                      <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-3 border-t border-slate-200 pt-3">
+                        <div className="min-w-0 overflow-hidden">
                           <div className="text-xs font-medium text-slate-600">Penagihan Hari Ini</div>
-                          <div className="mt-0.5 font-mono text-base font-extrabold text-slate-950 tabular-nums">
+                          <div className="mt-0.5 font-mono text-lg sm:text-xl font-bold text-slate-950 tabular-nums whitespace-nowrap">
                             {todayData?.collectionSummary?.count ?? 0} faktur
                           </div>
                         </div>
-                        <div>
+                        <div className="min-w-0 overflow-hidden">
                           <div className="text-xs font-medium text-slate-600">Total Tertagih</div>
-                          <div className="mt-0.5 font-mono text-base font-extrabold text-emerald-700 tabular-nums">
+                          <div className="mt-0.5 font-mono text-lg sm:text-xl font-bold text-emerald-700 tabular-nums leading-tight break-keep whitespace-nowrap">
                             {formatRupiah(todayData?.collectionSummary?.totalCollected ?? 0)}
                           </div>
                         </div>
@@ -702,7 +1209,16 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                 </p>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {EMPLOYEE_CATEGORIES.map((cat) => (
+                {(
+                  [
+                    'Leader/SPV',
+                    'Sales Representatif',
+                    'SPG/SPB',
+                    'SMD',
+                    'Event',
+                    'Kolektor',
+                  ] as EmployeeCategory[]
+                ).map((cat) => (
                   <button
                     key={cat}
                     type="button"
@@ -839,11 +1355,16 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-extrabold text-slate-950">
-                Pemantauan Tim Downline Hari Ini
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-600">
-                Pantau kehadiran, lokasi GPS, laporan harian (SPG Stay/Mobile/Event), penagihan kolektor, penjualan, dan target anggota tim Anda.
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-extrabold text-slate-950">
+                  Pemantauan Tim Downline Hari Ini
+                </h2>
+                <span className="rounded-md border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-extrabold text-blue-900">
+                  {user.areaName ? `Area ${user.areaName}` : 'Belum Ditugaskan Area'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs sm:text-sm text-slate-600">
+                Pantau kehadiran, lokasi GPS, laporan harian (SPG Stay/Mobile/Event), penagihan kolektor, penjualan, dan target anggota tim wilayah Anda.
               </p>
             </div>
             <button
@@ -856,30 +1377,146 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
-            <div className="rounded-xl border border-amber-400 bg-white p-3.5 shadow-xs">
+          {leaderAreaMissing && (
+            <div className="rounded-2xl border-2 border-amber-500 bg-amber-50 p-5 text-center space-y-2">
+              <div className="text-sm sm:text-base font-extrabold text-amber-950">
+                ⚠️ Akun Leader/SPV Belum Ditugaskan ke Master Area
+              </div>
+              <p className="text-xs sm:text-sm text-amber-900 max-w-xl mx-auto">
+                Sesuai aturan keamanan wilayah kerja, Leader/SPV hanya dapat memantau aktivitas downline di area kerja masing-masing. Silakan hubungi Super Admin untuk menetapkan Master Area pada akun Anda.
+              </p>
+            </div>
+          )}
+
+          {/* Filter Sell In / Sell Out, Sortir Per Karyawan & Export Excel Tim */}
+          {!leaderAreaMissing && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-extrabold text-slate-700">Filter Transaksi:</span>
+                  <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                    {[
+                      { id: 'all', label: 'Semua' },
+                      { id: 'sell_in', label: 'Sell In' },
+                      { id: 'sell_out', label: 'Sell Out' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setTeamTxFilter(opt.id as 'all' | 'sell_in' | 'sell_out')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-extrabold transition whitespace-nowrap shrink-0 ${
+                          teamTxFilter === opt.id
+                            ? opt.id === 'sell_in'
+                              ? 'bg-blue-700 text-white shadow-xs'
+                              : opt.id === 'sell_out'
+                              ? 'bg-emerald-700 text-white shadow-xs'
+                              : 'bg-slate-900 text-white shadow-xs'
+                            : 'text-slate-700 hover:text-slate-950'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    htmlFor="team-sort-select"
+                    className="inline-flex items-center gap-1 text-xs font-extrabold text-slate-700 whitespace-nowrap"
+                  >
+                    <ArrowUpDown className="h-3.5 w-3.5 text-orange-600 shrink-0" />
+                    <span>Urutkan:</span>
+                  </label>
+                  <select
+                    id="team-sort-select"
+                    value={teamSortBy}
+                    onChange={(e) => setTeamSortBy(e.target.value as MonitoringSortBy)}
+                    className="min-h-[38px] rounded-xl border border-orange-300 bg-orange-50/40 px-2.5 text-xs font-bold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  >
+                    {MONITORING_SORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="date"
+                  value={teamExportStart}
+                  onChange={(e) => setTeamExportStart(e.target.value)}
+                  aria-label="Tanggal mulai ekspor Excel tim"
+                  className="min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs font-semibold text-slate-900"
+                />
+                <span className="text-xs text-slate-500">s.d.</span>
+                <input
+                  type="date"
+                  value={teamExportEnd}
+                  onChange={(e) => setTeamExportEnd(e.target.value)}
+                  aria-label="Tanggal akhir ekspor Excel tim"
+                  className="min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs font-semibold text-slate-900"
+                />
+                <button
+                  type="button"
+                  disabled={exportingTeamExcel}
+                  onClick={handleDownloadTeamExcel}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-800 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-900 disabled:opacity-60 whitespace-nowrap shrink-0 transition"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span>{exportingTeamExcel ? 'Menyiapkan...' : 'Unduh Excel (.xlsx)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowWaReportModal(true)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 transition"
+                >
+                  <MessageSquare className="h-4 w-4" />
+                  <span>Buat Laporan WA</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 min-[420px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
+            <div className="min-w-0 overflow-hidden rounded-xl border border-amber-400 bg-white p-3.5 shadow-xs">
               <div className="text-[11px] sm:text-xs font-bold text-slate-600">Total Downline</div>
               <div className="mt-1 font-mono text-xl sm:text-2xl font-extrabold text-slate-950 tabular-nums">
                 {teamMembers.length}
               </div>
             </div>
-            <div className="rounded-xl border border-amber-400 bg-white p-3.5 shadow-xs">
+            <div className="min-w-0 overflow-hidden rounded-xl border border-amber-400 bg-white p-3.5 shadow-xs">
               <div className="text-[11px] sm:text-xs font-bold text-slate-600">Check-In Hari Ini</div>
               <div className="mt-1 font-mono text-xl sm:text-2xl font-extrabold text-emerald-700 tabular-nums">
                 {teamMembers.filter((m) => Boolean(m.checkInTime)).length}
               </div>
             </div>
-            <div className="rounded-xl border border-amber-400 bg-slate-900 p-3.5 text-white shadow-xs">
+            <div className="min-[420px]:col-span-2 lg:col-span-1 min-w-0 overflow-hidden rounded-xl border border-amber-400 bg-slate-900 p-3.5 text-white shadow-xs">
               <div className="text-[11px] sm:text-xs font-bold text-amber-400">Omzet Tim Hari Ini</div>
-              <div className="mt-1 font-mono text-sm sm:text-lg font-extrabold tabular-nums">
+              <div className="mt-1 font-mono text-lg sm:text-xl font-bold tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(
                   teamMembers.reduce((sum, m) => sum + (m.salesSummary?.totalAmount || 0), 0)
                 )}
               </div>
             </div>
-            <div className="rounded-xl border border-amber-400 bg-white p-3.5 shadow-xs">
+            <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-400 bg-emerald-50/70 p-3.5 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-emerald-900">Tonase Tim Hari Ini</div>
+              <div className="mt-1 font-mono text-lg sm:text-xl font-bold text-emerald-800 tabular-nums leading-tight break-keep whitespace-nowrap">
+                {formatWeightTons(
+                  teamMembers.reduce((sum, m) => sum + (m.salesSummary?.totalWeightTons || 0), 0)
+                )}
+              </div>
+              <div className="font-mono text-[11px] text-emerald-700 tabular-nums whitespace-nowrap">
+                {formatWeightKg(
+                  teamMembers.reduce((sum, m) => sum + (m.salesSummary?.totalWeightKg || 0), 0)
+                )}
+              </div>
+            </div>
+            <div className="min-[420px]:col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-xl border border-amber-400 bg-white p-3.5 shadow-xs">
               <div className="text-[11px] sm:text-xs font-bold text-slate-600">Tertagih Kolektor</div>
-              <div className="mt-1 font-mono text-sm sm:text-lg font-extrabold text-emerald-700 tabular-nums">
+              <div className="mt-1 font-mono text-lg sm:text-xl font-bold text-emerald-700 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(
                   teamMembers.reduce((sum, m) => sum + (m.collectionSummary?.totalCollected || 0), 0)
                 )}
@@ -887,13 +1524,156 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
             </div>
           </div>
 
-          {teamMembers.length === 0 ? (
+          {/* Separated Sell In & Sell Out Team Summary Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {(() => {
+              const sellInAmt = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellIn?.amount || 0),
+                0
+              );
+              const sellInQty = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellIn?.qty || 0),
+                0
+              );
+              const sellInKg = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellIn?.weightKg || 0),
+                0
+              );
+              const sellInTons = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellIn?.weightTons || 0),
+                0
+              );
+              const sellOutAmt = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellOut?.amount || 0),
+                0
+              );
+              const sellOutQty = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellOut?.qty || 0),
+                0
+              );
+              const sellOutKg = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellOut?.weightKg || 0),
+                0
+              );
+              const sellOutTons = teamMembers.reduce(
+                (s, m) => s + (m.salesSummary?.sellOut?.weightTons || 0),
+                0
+              );
+              return (
+                <>
+                  <div className="min-w-0 overflow-hidden rounded-xl border border-blue-300 bg-blue-50/70 p-4 shadow-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                      <span className="text-xs font-extrabold text-blue-950">
+                        Total Sell In Tim
+                      </span>
+                      <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                        SELL IN
+                      </span>
+                    </div>
+                    <div className="font-mono text-lg sm:text-xl font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                      {formatRupiah(sellInAmt)}
+                    </div>
+                    <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-blue-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-blue-900 tabular-nums">
+                      <span className="whitespace-nowrap">{sellInQty} pack</span>
+                      <span aria-hidden="true" className="text-blue-400">·</span>
+                      <span className="whitespace-nowrap">
+                        {formatWeightTons(sellInTons)} ({formatWeightKg(sellInKg)})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-300 bg-emerald-50/70 p-4 shadow-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                      <span className="text-xs font-extrabold text-emerald-950">
+                        Total Sell Out Tim
+                      </span>
+                      <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                        SELL OUT
+                      </span>
+                    </div>
+                    <div className="font-mono text-lg sm:text-xl font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                      {formatRupiah(sellOutAmt)}
+                    </div>
+                    <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-900 tabular-nums">
+                      <span className="whitespace-nowrap">{sellOutQty} pack</span>
+                      <span aria-hidden="true" className="text-emerald-400">·</span>
+                      <span className="whitespace-nowrap">
+                        {formatWeightTons(sellOutTons)} ({formatWeightKg(sellOutKg)})
+                      </span>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+
+          {leaderGlobalTarget && (
+            <div className="rounded-2xl border border-amber-400 bg-white p-4 shadow-xs space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <span className="text-xs sm:text-sm font-extrabold text-slate-950">
+                  Target &amp; Pencapaian Area ({leaderGlobalTarget.period})
+                </span>
+                <span className="font-mono text-xs font-bold text-slate-700 tabular-nums whitespace-nowrap break-keep">
+                  Omzet Area: {formatRupiah(leaderGlobalTarget.teamActualAmount)} /{' '}
+                  {formatRupiah(leaderGlobalTarget.targetAmount)} ({leaderGlobalTarget.pct}%)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs font-mono tabular-nums">
+                <span className="font-bold text-emerald-800 whitespace-nowrap break-keep">
+                  Tonase Tercapai Area: {formatWeightTons(leaderGlobalTarget.teamActualTons ?? 0)} (
+                  {formatWeightKg(leaderGlobalTarget.teamActualKg ?? 0)})
+                </span>
+                {(leaderGlobalTarget.targetTons ?? 0) > 0 && (
+                  <span className="font-extrabold text-emerald-700 whitespace-nowrap break-keep">
+                    Target: {formatWeightTons(leaderGlobalTarget.targetTons ?? 0)} (
+                    {leaderGlobalTarget.pctTonnage ?? 0}%)
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {!leaderAreaMissing && (
+            <AdminLiveMap
+              pins={leaderLivePins}
+              onOpenPhoto={onOpenPhoto}
+              viewerRole={user.role}
+              viewerAreaName={user.areaName ?? null}
+            />
+          )}
+
+          <LeaderTargetsPanel
+            teamMembers={teamMembers}
+            products={products}
+            leaderTargets={leaderTargets}
+            leaderAreaMissing={leaderAreaMissing}
+            areaName={user.areaName}
+            isOnline={offline.isOnline}
+            onTargetsChanged={loadWorkspaceData}
+            onFeedback={setFeedback}
+          />
+
+          <TargetEvaluationPanel
+            viewerRole={user.role}
+            viewerAreaName={user.areaName ?? null}
+            refreshKey={targetEvalRefreshKey}
+            onFeedback={setFeedback}
+          />
+
+          <AttendanceRecapPanel
+            viewerRole={user.role}
+            viewerAreaName={user.areaName ?? null}
+            onFeedback={setFeedback}
+          />
+
+          {sortedTeamMembers.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
-              Belum ada karyawan yang ditetapkan sebagai downline Anda oleh Admin.
+              {leaderAreaMissing
+                ? 'Area kerja akun Anda belum ditetapkan oleh Super Admin. Setelah Super Admin menetapkan area, downline pada area tersebut akan muncul di sini.'
+                : 'Belum ada karyawan yang ditetapkan sebagai downline Anda oleh Super Admin.'}
             </div>
           ) : (
             <div className="grid gap-4 md:grid-cols-2">
-              {teamMembers.map((m) => (
+              {sortedTeamMembers.map((m) => (
                 <div
                   key={m.id}
                   className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
@@ -905,6 +1685,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                         <span className="rounded-md border border-amber-400 bg-amber-50 px-2 py-0.5 text-[10px] font-extrabold text-slate-900">
                           {m.employeeCategory}
                         </span>
+                        {m.areaName && (
+                          <span className="rounded-md border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+                            {m.areaName}
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs font-mono text-slate-600">
                         {m.phone} · {m.lastStatusLabel || 'Menunggu aktivitas'}
@@ -923,28 +1708,56 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="rounded-lg bg-slate-50 p-2.5 border border-slate-200">
-                      <span className="text-slate-500">Check-In / Out:</span>
-                      <div className="mt-0.5 font-mono font-bold text-slate-900 tabular-nums">
+                  <div className="grid grid-cols-1 gap-2.5 text-xs">
+                    <div className="min-w-0 overflow-hidden rounded-lg bg-slate-50 p-2.5 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-slate-600 font-medium">Check-In / Out:</span>
+                      <div className="font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
                         {m.checkInTime ? formatTimeWIB(m.checkInTime) : '-'} /{' '}
                         {m.checkOutTime ? formatTimeWIB(m.checkOutTime) : '-'}
                       </div>
                     </div>
-                    <div className="rounded-lg bg-amber-50/60 p-2.5 border border-amber-300">
-                      <span className="text-slate-600">Penjualan Hari Ini:</span>
-                      <div className="mt-0.5 font-mono font-bold text-orange-700 tabular-nums">
-                        {m.salesSummary.totalQty} unit · {formatRupiah(m.salesSummary.totalAmount)}
+                    <div className="min-w-0 overflow-hidden rounded-lg bg-amber-50/60 p-3 border border-amber-300 space-y-1.5">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-slate-600 font-medium">Penjualan Hari Ini:</span>
+                        <div className="font-mono text-lg sm:text-xl font-bold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+                          {formatRupiah(m.salesSummary.totalAmount)}
+                        </div>
+                      </div>
+                      <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-800 tabular-nums">
+                        <span className="whitespace-nowrap">{m.salesSummary.totalQty} pack</span>
+                        <span aria-hidden="true" className="text-slate-400">·</span>
+                        <span className="text-emerald-800 whitespace-nowrap">
+                          {formatWeightTons(m.salesSummary.totalWeightTons ?? 0)} (
+                          {formatWeightKg(m.salesSummary.totalWeightKg ?? 0)})
+                        </span>
+                      </div>
+                      <div className="border-t border-amber-200/80 pt-1.5 space-y-1 font-mono text-[11px] tabular-nums">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-blue-900">
+                          <strong className="font-sans">Sell In:</strong>
+                          <span className="font-bold whitespace-nowrap break-keep">{formatRupiah(m.salesSummary.sellIn?.amount ?? 0)}</span>
+                          <span aria-hidden="true" className="text-blue-400">·</span>
+                          <span className="whitespace-nowrap">{m.salesSummary.sellIn?.qty ?? 0} pack</span>
+                          <span aria-hidden="true" className="text-blue-400">·</span>
+                          <span className="whitespace-nowrap">{formatWeightTons(m.salesSummary.sellIn?.weightTons ?? 0)}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-emerald-900">
+                          <strong className="font-sans">Sell Out:</strong>
+                          <span className="font-bold whitespace-nowrap break-keep">{formatRupiah(m.salesSummary.sellOut?.amount ?? 0)}</span>
+                          <span aria-hidden="true" className="text-emerald-400">·</span>
+                          <span className="whitespace-nowrap">{m.salesSummary.sellOut?.qty ?? 0} pack</span>
+                          <span aria-hidden="true" className="text-emerald-400">·</span>
+                          <span className="whitespace-nowrap">{formatWeightTons(m.salesSummary.sellOut?.weightTons ?? 0)}</span>
+                        </div>
                       </div>
                     </div>
                   </div>
 
                   {(m.collectionSummary?.count > 0 || m.employeeCategory === 'Kolektor') && (
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2.5 text-xs flex items-center justify-between">
+                    <div className="min-w-0 overflow-hidden rounded-lg border border-emerald-200 bg-emerald-50/60 p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
                       <span className="font-bold text-emerald-900">
                         Penagihan Kolektor ({m.collectionSummary?.count || 0} faktur):
                       </span>
-                      <span className="font-mono font-extrabold text-emerald-800 tabular-nums">
+                      <span className="font-mono font-extrabold text-emerald-800 tabular-nums whitespace-nowrap break-keep">
                         Tertagih {formatRupiah(m.collectionSummary?.totalCollected || 0)}
                       </span>
                     </div>
@@ -962,11 +1775,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                       <div className="text-xs font-bold text-slate-800">Target Spesifik:</div>
                       {m.specificTargets.map((st) => (
                         <div key={st.id} className="text-xs font-mono text-slate-700 tabular-nums">
-                          {st.period}:{' '}
+                          {st.period} ({formatTargetScopeLabel(st)}):{' '}
                           {st.targetAmount > 0
                             ? `${formatRupiah(st.actualAmount)} / ${formatRupiah(st.targetAmount)}`
                             : ''}{' '}
-                          {st.targetQty > 0 ? `(${st.actualQty}/${st.targetQty} unit)` : ''}
+                          {st.targetQty > 0 ? `(${st.actualQty}/${st.targetQty} ${st.productUnit || 'unit'})` : ''}{' '}
+                          · {formatWeightTons(st.actualTons ?? 0)}
+                          {(st.targetTons ?? 0) > 0
+                            ? ` / ${formatWeightTons(st.targetTons ?? 0)}`
+                            : ''}
                         </div>
                       ))}
                     </div>
@@ -1052,23 +1869,51 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                             key={sr.id}
                             className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs space-y-1"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-extrabold text-slate-950">
-                                [{sr.subType.toUpperCase()}] {sr.subType === 'noo' ? sr.outletName : sr.clientName}
-                              </span>
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <span className="font-extrabold text-slate-950">
+                                  [{sr.subType.toUpperCase()}] {sr.subType === 'noo' ? sr.outletName : sr.clientName}
+                                </span>
+                                {sr.subType === 'po' && (
+                                  <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                                    SELL IN
+                                  </span>
+                                )}
+                              </div>
                               {sr.subType === 'po' ? (
-                                <span className="font-mono font-bold text-orange-700">
+                                <span className="font-mono font-bold tabular-nums whitespace-nowrap shrink-0 text-orange-700">
                                   {formatRupiah(sr.poTotalAmount)}
                                 </span>
                               ) : (
-                                <span className="font-mono text-[11px] text-slate-500">
+                                <span className="font-mono text-[11px] whitespace-nowrap shrink-0 text-slate-500">
                                   {formatTimeWIB(sr.reportedAt)}
                                 </span>
                               )}
                             </div>
+                            {sr.subType === 'po' && (sr.customerCode || sr.customerAreaName) && (
+                              <div className="flex flex-wrap gap-1 text-[10px]">
+                                {sr.customerCode && (
+                                  <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-mono font-bold text-blue-900">
+                                    {sr.customerCode}
+                                  </span>
+                                )}
+                                {sr.customerAreaName && (
+                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 font-bold text-slate-800">
+                                    {sr.customerAreaName}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             {sr.subType === 'po' && (
-                              <div className="text-[11px] text-slate-600 font-mono">
-                                {sr.poTotalQty} unit ({sr.poItems.length} SKU)
+                              <div className="text-[11px] text-slate-600 font-mono space-y-0.5">
+                                <div>
+                                  {formatOrderItemsQtySummary(sr.poItems, sr.poTotalQty)} ({sr.poItems.length} SKU)
+                                </div>
+                                {sr.poItems.map((it, idx) => (
+                                  <div key={idx}>
+                                    • {it.productName} ({formatLineItemQtyText(it)})
+                                  </div>
+                                ))}
                               </div>
                             )}
                             {sr.subType === 'penawaran' && (
@@ -1141,17 +1986,35 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                         Laporan Harian ({m.dailyReports.length})
                       </div>
                       <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                        {m.dailyReports.map((dr) => (
+                        {m.dailyReports.map((dr) => {
+                          const drTx =
+                            dr.transactionType ||
+                            (dr.reportType === 'spg_stay' || dr.reportType === 'event'
+                              ? 'sell_out'
+                              : '');
+                          return (
                           <div
                             key={dr.id}
                             className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs space-y-1"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-extrabold text-slate-950">
-                                {reportTypeLabel(dr.reportType)} ·{' '}
-                                {dr.reportType === 'event' ? dr.eventName : dr.clientName}
-                              </span>
-                              <span className="font-mono font-bold text-orange-700">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <span className="font-extrabold text-slate-950">
+                                  {reportTypeLabel(dr.reportType)} ·{' '}
+                                  {dr.reportType === 'event' ? dr.eventName : dr.clientName}
+                                </span>
+                                {(drTx === 'sell_in' || drTx === 'mixed') && (
+                                  <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                                    SELL IN
+                                  </span>
+                                )}
+                                {(drTx === 'sell_out' || drTx === 'mixed') && (
+                                  <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                                    SELL OUT
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-mono font-bold tabular-nums whitespace-nowrap shrink-0 text-orange-700">
                                 {formatRupiah(
                                   dr.reportType === 'event'
                                     ? dr.realizedSalesAmount
@@ -1165,9 +2028,31 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                                 {formatRupiah(dr.totalExpense)}
                               </div>
                             ) : (
-                              <div className="text-[11px] text-slate-600">
-                                {dr.totalQty} unit terjual
-                                {dr.offerNotes ? ` · Penawaran: ${dr.offerNotes}` : ''}
+                              <div className="text-[11px] text-slate-600 space-y-0.5">
+                                <div>
+                                  {dr.totalQty} pack terjual
+                                  {dr.offerNotes ? ` · Penawaran: ${dr.offerNotes}` : ''}
+                                </div>
+                                {dr.salesItems.length > 0 && (
+                                  <div className="font-mono space-y-0.5">
+                                    {dr.salesItems.map((it, idx) => (
+                                      <div key={idx} className="flex items-center justify-between gap-1.5">
+                                        <span>
+                                          • {it.productName} ({formatLineItemQtyText(it)})
+                                        </span>
+                                        <span
+                                          className={`rounded px-1.5 py-0.5 text-[9px] font-sans font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
+                                            it.transactionType === 'sell_in'
+                                              ? 'border-blue-300 bg-blue-50 text-blue-900'
+                                              : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                                          }`}
+                                        >
+                                          {it.transactionType === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             )}
                             {dr.fieldNotes && (
@@ -1224,7 +2109,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                               </div>
                             )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -1479,12 +2365,38 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                     <div key={s.id} className="py-3 first:pt-0 last:pb-0">
                       <div className="flex items-start justify-between gap-3">
                         <div>
-                          <div className="text-sm font-bold text-slate-950">
-                            [{s.productSku}] {s.productName}
+                          <div className="flex flex-wrap items-center gap-1.5 text-sm font-bold text-slate-950">
+                            <span>
+                              [{s.productSku}] {s.productName}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
+                                (s.transactionType || 'sell_in') === 'sell_in'
+                                  ? 'border-blue-300 bg-blue-50 text-blue-900'
+                                  : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                              }`}
+                            >
+                              {(s.transactionType || 'sell_in') === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
+                            </span>
                           </div>
                           <div className="mt-0.5 text-xs text-slate-600">
-                            Qty: <strong className="font-mono">{s.quantity}</strong> {s.productUnit} ×{' '}
-                            <span className="font-mono">{formatRupiah(s.appliedUnitPrice)}</span>
+                            <strong className="font-mono">
+                              {formatLineItemQtyText({
+                                quantity: s.orderQty ?? s.quantity,
+                                productUnit: s.productUnit,
+                                orderUnit: s.orderUnit,
+                                packsPerCarton: s.packsPerCarton,
+                                equivalentPacks: s.orderQty != null ? s.quantity : undefined,
+                              })}
+                            </strong>{' '}
+                            ×{' '}
+                            <span className="font-mono">
+                              {(s.orderUnit === 'ctn' || s.orderUnit === 'dus') &&
+                              s.packsPerCarton &&
+                              s.packsPerCarton > 0
+                                ? `${formatRupiah(s.appliedUnitPrice * s.packsPerCarton)}/ctn`
+                                : `${formatRupiah(s.appliedUnitPrice)}/pack`}
+                            </span>
                             {s.clientName ? ` · ${s.clientName}` : ''}
                           </div>
                           {s.notes && <p className="mt-0.5 text-xs text-slate-500">{s.notes}</p>}
@@ -1524,26 +2436,56 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                     key={sr.id}
                     className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                          {sr.subType === 'po'
-                            ? 'PO (Purchase Order)'
-                            : sr.subType === 'noo'
-                            ? 'NOO (Outlet Baru)'
-                            : 'Penawaran Produk'}
-                        </span>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-block rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
+                            {sr.subType === 'po'
+                              ? 'PO (Purchase Order)'
+                              : sr.subType === 'noo'
+                              ? 'NOO (Outlet Baru)'
+                              : 'Penawaran Produk'}
+                          </span>
+                          {sr.subType === 'po' && (
+                            <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                              SELL IN
+                            </span>
+                          )}
+                        </div>
                         <h3 className="mt-1 text-sm font-extrabold text-slate-950">
                           {sr.subType === 'noo' ? sr.outletName : sr.clientName}
                         </h3>
+                        {sr.subType === 'po' && (sr.customerCode || sr.customerAreaName || sr.customerPhone || sr.customerAddress) && (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-slate-600">
+                            <div className="flex flex-wrap gap-1">
+                              {sr.customerCode && (
+                                <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-blue-900">
+                                  {sr.customerCode}
+                                </span>
+                              )}
+                              {sr.customerAreaName && (
+                                <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-800">
+                                  {sr.customerAreaName}
+                                </span>
+                              )}
+                            </div>
+                            {(sr.customerPhone || sr.customerAddress) && (
+                              <div>
+                                {sr.customerPhone && <span className="font-mono">{sr.customerPhone}</span>}
+                                {sr.customerPhone && sr.customerAddress ? ' · ' : ''}
+                                {sr.customerAddress}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="text-right">
+                      <div className="text-right shrink-0">
                         {sr.subType === 'po' && (
-                          <div className="font-mono text-sm font-extrabold text-orange-700">
+                          <div className="font-mono text-sm font-extrabold tabular-nums whitespace-nowrap text-orange-700">
                             {formatRupiah(sr.poTotalAmount)}
                           </div>
                         )}
-                        <div className="font-mono text-[11px] text-slate-500">
+                        <div className="font-mono text-[11px] whitespace-nowrap text-slate-500">
                           {formatTimeWIB(sr.reportedAt)}
                         </div>
                       </div>
@@ -1552,11 +2494,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                     {sr.subType === 'po' && sr.poItems.length > 0 && (
                       <div className="text-xs text-slate-700 space-y-0.5 border-t border-slate-200 pt-2">
                         {sr.poItems.map((it, idx) => (
-                          <div key={idx} className="flex justify-between font-mono text-[11px]">
+                          <div key={idx} className="flex justify-between gap-2 font-mono text-[11px]">
                             <span>
-                              {it.productName} ({it.quantity} {it.productUnit})
+                              {it.productName} ({formatLineItemQtyText(it)})
                             </span>
-                            <span>{formatRupiah(it.totalAmount)}</span>
+                            <span className="shrink-0">{formatRupiah(it.totalAmount)}</span>
                           </div>
                         ))}
                       </div>
@@ -1661,29 +2603,45 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
               </p>
             ) : (
               <div className="mt-4 grid gap-3 md:grid-cols-2">
-                {todayData.dailyReports.map((dr) => (
+                {todayData.dailyReports.map((dr) => {
+                  const drTx =
+                    dr.transactionType ||
+                    (dr.reportType === 'spg_stay' || dr.reportType === 'event' ? 'sell_out' : '');
+                  return (
                   <div
                     key={dr.id}
                     className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                          {reportTypeLabel(dr.reportType)}
-                        </span>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-block rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
+                            {reportTypeLabel(dr.reportType)}
+                          </span>
+                          {(drTx === 'sell_in' || drTx === 'mixed') && (
+                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                              SELL IN
+                            </span>
+                          )}
+                          {(drTx === 'sell_out' || drTx === 'mixed') && (
+                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                              SELL OUT
+                            </span>
+                          )}
+                        </div>
                         <h3 className="mt-1 text-sm font-extrabold text-slate-950">
                           {dr.reportType === 'event' ? dr.eventName : dr.clientName}
                         </h3>
                       </div>
-                      <div className="text-right">
-                        <div className="font-mono text-sm font-extrabold text-orange-700">
+                      <div className="text-right shrink-0">
+                        <div className="font-mono text-sm font-extrabold tabular-nums whitespace-nowrap text-orange-700">
                           {formatRupiah(
                             dr.reportType === 'event'
                               ? dr.realizedSalesAmount
                               : dr.totalSalesAmount
                           )}
                         </div>
-                        <div className="font-mono text-[11px] text-slate-500">
+                        <div className="font-mono text-[11px] whitespace-nowrap text-slate-500">
                           {formatTimeWIB(dr.reportedAt)}
                         </div>
                       </div>
@@ -1692,11 +2650,22 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                     {dr.salesItems.length > 0 && (
                       <div className="text-xs text-slate-700 space-y-0.5 border-t border-slate-200 pt-2">
                         {dr.salesItems.map((it, idx) => (
-                          <div key={idx} className="flex justify-between font-mono text-[11px]">
-                            <span>
-                              {it.productName} ({it.quantity} {it.productUnit})
+                          <div key={idx} className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span className="flex items-center gap-1.5 flex-wrap">
+                              <span>
+                                {it.productName} ({formatLineItemQtyText(it)})
+                              </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-sans font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
+                                  it.transactionType === 'sell_in'
+                                    ? 'border-blue-300 bg-blue-50 text-blue-900'
+                                    : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                                }`}
+                              >
+                                {it.transactionType === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
+                              </span>
                             </span>
-                            <span>{formatRupiah(it.totalAmount)}</span>
+                            <span className="shrink-0">{formatRupiah(it.totalAmount)}</span>
                           </div>
                         ))}
                       </div>
@@ -1796,7 +2765,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
                       </a>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -2042,6 +3012,23 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
         onConfirm={handleCameraConfirm}
         onClose={() => setCameraMode((prev) => ({ ...prev, open: false }))}
       />
+      {/* Modal Laporan Versi WhatsApp */}
+      {showWaReportModal && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/70 p-3 sm:p-6">
+          <div className="my-4 w-full max-w-4xl">
+            <WhatsAppReportPanel
+              viewerRole={user.role}
+              viewerAreaName={user.areaName}
+              initialStartDate={isLeader ? teamExportStart : undefined}
+              initialEndDate={isLeader ? teamExportEnd : undefined}
+              initialTransactionType={isLeader ? teamTxFilter : 'all'}
+              initialSortBy={isLeader ? teamSortBy : 'latest'}
+              onClose={() => setShowWaReportModal(false)}
+              onFeedback={setFeedback}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

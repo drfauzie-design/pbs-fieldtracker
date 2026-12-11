@@ -15,18 +15,30 @@ import {
   LightboxPhoto,
   MyTodayResponse,
   Product,
+  TransactionType,
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
-import { formatDateTimeWIB, formatRupiah } from '../utils/format';
+import {
+  formatDateTimeWIB,
+  formatLineItemQtyText,
+  formatRupiah,
+  formatWeightKg,
+  formatWeightTons,
+  gramsToKg,
+  gramsToTons,
+  resolveProductGramasiGrams,
+} from '../utils/format';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { MultiPhotoPicker, StagedPhoto } from './MultiPhotoPicker';
 
 interface SalesLineItem {
   key: string;
   productId: string;
+  orderUnit: 'pack' | 'ctn';
   quantity: string;
   unitPrice: string;
+  transactionType: TransactionType;
 }
 
 interface ExpenseLineItem {
@@ -81,6 +93,12 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const allowPriceAdjustment = todayData?.targets.allowPriceAdjustment ?? false;
+  const canChooseMobileTxType =
+    mode === 'spg_mobile' &&
+    user.employeeCategory !== 'SPG/SPB' &&
+    user.employeeCategory !== 'Event' &&
+    user.employeeCategory !== 'Sales Representatif';
+  const [mobDefaultTxType, setMobDefaultTxType] = useState<TransactionType>('sell_out');
 
   // Camera modal for Multi-Photo or Event Transaction Proof
   const [camModal, setCamModal] = useState<{
@@ -96,7 +114,14 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   const [stayFieldNotes, setStayFieldNotes] = useState('');
   const [stayProductSearch, setStayProductSearch] = useState('');
   const [stayItems, setStayItems] = useState<SalesLineItem[]>([
-    { key: 'stay_1', productId: '', quantity: '1', unitPrice: '' },
+    {
+      key: 'stay_1',
+      productId: '',
+      orderUnit: 'pack',
+      quantity: '1',
+      unitPrice: '',
+      transactionType: 'sell_out',
+    },
   ]);
   const [stayPhotos, setStayPhotos] = useState<StagedPhoto[]>([]);
 
@@ -150,30 +175,66 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     [products, mobProductSearch]
   );
 
-  const computeLineTotals = (items: SalesLineItem[]) => {
+  const computeLineTotals = (items: SalesLineItem[], lockedTxType?: TransactionType) => {
     let totalQty = 0;
     let totalAmount = 0;
+    let totalWeightGrams = 0;
+    let sellInQty = 0;
+    let sellInAmount = 0;
+    let sellInWeightGrams = 0;
+    let sellOutQty = 0;
+    let sellOutAmount = 0;
+    let sellOutWeightGrams = 0;
     for (const it of items) {
       const p = productMap.get(it.productId);
       if (!p) continue;
       const qty = Math.max(0, Math.round(Number(it.quantity || 0)));
+      if (qty <= 0) continue;
+      const canUseCtn = Boolean(p.packsPerCarton && p.packsPerCarton > 0);
+      const orderUnit: 'pack' | 'ctn' = it.orderUnit === 'ctn' && canUseCtn ? 'ctn' : 'pack';
+      const equivalentPacks =
+        orderUnit === 'ctn' && p.packsPerCarton ? qty * p.packsPerCarton : qty;
       const price =
         allowPriceAdjustment && it.unitPrice !== ''
           ? Math.max(0, Math.round(Number(it.unitPrice || 0)))
           : p.unitPrice;
-      totalQty += qty;
-      totalAmount += qty * price;
+      const gramasiGrams = resolveProductGramasiGrams(p) || 0;
+      const lineAmount = equivalentPacks * price;
+      const lineWeight = equivalentPacks * gramasiGrams;
+      const txType: TransactionType = lockedTxType || it.transactionType || 'sell_out';
+      totalQty += equivalentPacks;
+      totalAmount += lineAmount;
+      totalWeightGrams += lineWeight;
+      if (txType === 'sell_in') {
+        sellInQty += equivalentPacks;
+        sellInAmount += lineAmount;
+        sellInWeightGrams += lineWeight;
+      } else {
+        sellOutQty += equivalentPacks;
+        sellOutAmount += lineAmount;
+        sellOutWeightGrams += lineWeight;
+      }
     }
-    return { totalQty, totalAmount };
+    return {
+      totalQty,
+      totalAmount,
+      totalWeightGrams,
+      sellInQty,
+      sellInAmount,
+      sellInWeightGrams,
+      sellOutQty,
+      sellOutAmount,
+      sellOutWeightGrams,
+    };
   };
 
   const stayTotals = useMemo(
-    () => computeLineTotals(stayItems),
+    () => computeLineTotals(stayItems, 'sell_out'),
     [stayItems, productMap, allowPriceAdjustment]
   );
   const mobTotals = useMemo(
-    () => computeLineTotals(mobItems),
-    [mobItems, productMap, allowPriceAdjustment]
+    () => computeLineTotals(mobItems, canChooseMobileTxType ? undefined : 'sell_out'),
+    [mobItems, productMap, allowPriceAdjustment, canChooseMobileTxType]
   );
 
   const evTotalExpense = useMemo(
@@ -209,6 +270,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         if (patch.productId !== undefined) {
           const p = productMap.get(patch.productId);
           next.unitPrice = p ? String(p.unitPrice) : '';
+          if (!p?.packsPerCarton || p.packsPerCarton <= 0) {
+            next.orderUnit = 'pack';
+          }
         }
         return next;
       })
@@ -264,13 +328,34 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
   const handleSubmitStay = async (e: React.FormEvent) => {
     e.preventDefault();
+    for (const it of stayItems) {
+      if (!it.productId) continue;
+      const prod = productMap.get(it.productId);
+      if (it.orderUnit === 'ctn' && (!prod?.packsPerCarton || prod.packsPerCarton <= 0)) {
+        onFeedback({
+          type: 'err',
+          text: `Produk "${prod?.name || ''}" belum memiliki Isi per Ctn sehingga hanya bisa dipilih satuan pack.`,
+        });
+        return;
+      }
+    }
+
     const validItems = stayItems
       .filter((it) => it.productId && Math.round(Number(it.quantity)) > 0)
-      .map((it) => ({
-        productId: Number(it.productId),
-        quantity: Math.round(Number(it.quantity)),
-        unitPrice: allowPriceAdjustment && it.unitPrice !== '' ? Number(it.unitPrice) : undefined,
-      }));
+      .map((it) => {
+        const prod = productMap.get(it.productId);
+        const orderUnit: 'pack' | 'ctn' =
+          it.orderUnit === 'ctn' && prod?.packsPerCarton && prod.packsPerCarton > 0
+            ? 'ctn'
+            : 'pack';
+        return {
+          productId: Number(it.productId),
+          orderUnit,
+          quantity: Math.round(Number(it.quantity)),
+          unitPrice: allowPriceAdjustment && it.unitPrice !== '' ? Number(it.unitPrice) : undefined,
+          transactionType: 'sell_out' as TransactionType,
+        };
+      });
 
     if (validItems.length === 0) {
       onFeedback({ type: 'err', text: 'Pilih minimal 1 produk terjual dengan Qty minimal 1.' });
@@ -285,6 +370,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     await dispatchDailyReport(
       {
         reportType: 'spg_stay',
+        transactionType: 'sell_out',
         clientName: stayOutlet.trim() || 'Outlet / Stand SPG/SPB',
         notes: stayNotes.trim(),
         fieldNotes: stayFieldNotes.trim(),
@@ -299,7 +385,16 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       () => {
         setStayNotes('');
         setStayFieldNotes('');
-        setStayItems([{ key: `stay_${Date.now()}`, productId: '', quantity: '1', unitPrice: '' }]);
+        setStayItems([
+          {
+            key: `stay_${Date.now()}`,
+            productId: '',
+            orderUnit: 'pack',
+            quantity: '1',
+            unitPrice: '',
+            transactionType: 'sell_out',
+          },
+        ]);
         setStayPhotos([]);
       }
     );
@@ -312,6 +407,18 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       return;
     }
 
+    for (const it of mobItems) {
+      if (!it.productId) continue;
+      const prod = productMap.get(it.productId);
+      if (it.orderUnit === 'ctn' && (!prod?.packsPerCarton || prod.packsPerCarton <= 0)) {
+        onFeedback({
+          type: 'err',
+          text: `Produk "${prod?.name || ''}" belum memiliki Isi per Ctn sehingga hanya bisa dipilih satuan pack.`,
+        });
+        return;
+      }
+    }
+
     let pos = gpsPosition;
     if (!pos) {
       pos = await refreshPosition().catch(() => null);
@@ -319,11 +426,23 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
     const validItems = mobItems
       .filter((it) => it.productId && Math.round(Number(it.quantity)) > 0)
-      .map((it) => ({
-        productId: Number(it.productId),
-        quantity: Math.round(Number(it.quantity)),
-        unitPrice: allowPriceAdjustment && it.unitPrice !== '' ? Number(it.unitPrice) : undefined,
-      }));
+      .map((it) => {
+        const prod = productMap.get(it.productId);
+        const orderUnit: 'pack' | 'ctn' =
+          it.orderUnit === 'ctn' && prod?.packsPerCarton && prod.packsPerCarton > 0
+            ? 'ctn'
+            : 'pack';
+        const txType: TransactionType = canChooseMobileTxType
+          ? it.transactionType || mobDefaultTxType
+          : 'sell_out';
+        return {
+          productId: Number(it.productId),
+          orderUnit,
+          quantity: Math.round(Number(it.quantity)),
+          unitPrice: allowPriceAdjustment && it.unitPrice !== '' ? Number(it.unitPrice) : undefined,
+          transactionType: txType,
+        };
+      });
 
     await dispatchDailyReport(
       {
@@ -375,6 +494,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     await dispatchDailyReport(
       {
         reportType: 'event',
+        transactionType: 'sell_out',
         eventName: evName.trim(),
         targetSalesAmount: Math.max(0, Math.round(Number(evTargetSales || 0))),
         realizedSalesAmount: Math.max(0, Math.round(Number(evRealizedSales || 0))),
@@ -413,7 +533,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     setter: React.Dispatch<React.SetStateAction<SalesLineItem[]>>,
     filteredList: Product[],
     searchVal: string,
-    setSearchVal: (v: string) => void
+    setSearchVal: (v: string) => void,
+    options: { allowTransactionSwitch: boolean; defaultTransactionType: TransactionType }
   ) => (
     <div className="space-y-3">
       <input
@@ -427,19 +548,72 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       {items.map((item, idx) => {
         const prod = productMap.get(item.productId);
         const qty = Math.max(0, Math.round(Number(item.quantity || 0)));
+        const hasPacksConfig = Boolean(prod?.packsPerCarton && prod.packsPerCarton > 0);
+        const effectiveUnit: 'pack' | 'ctn' =
+          item.orderUnit === 'ctn' && hasPacksConfig ? 'ctn' : 'pack';
+        const packsPerCarton = prod?.packsPerCarton ?? null;
+        const equivalentPacks =
+          effectiveUnit === 'ctn' && packsPerCarton ? qty * packsPerCarton : qty;
         const price =
           prod && allowPriceAdjustment && item.unitPrice !== ''
             ? Math.max(0, Math.round(Number(item.unitPrice || 0)))
             : prod?.unitPrice || 0;
-        const subtotal = qty * price;
+        const subtotal = equivalentPacks * price;
+        const rowTxType: TransactionType = options.allowTransactionSwitch
+          ? item.transactionType || options.defaultTransactionType
+          : options.defaultTransactionType;
 
         return (
           <div
             key={item.key}
             className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5"
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-extrabold text-slate-700">Item Produk #{idx + 1}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-extrabold text-slate-700">
+                  Item Produk #{idx + 1}
+                </span>
+                {options.allowTransactionSwitch ? (
+                  <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateLineItem(setter, item.key, { transactionType: 'sell_in' })
+                      }
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide transition whitespace-nowrap shrink-0 ${
+                        rowTxType === 'sell_in'
+                          ? 'bg-blue-700 text-white shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-950'
+                      }`}
+                    >
+                      SELL IN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateLineItem(setter, item.key, { transactionType: 'sell_out' })
+                      }
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide transition whitespace-nowrap shrink-0 ${
+                        rowTxType === 'sell_out'
+                          ? 'bg-emerald-700 text-white shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-950'
+                      }`}
+                    >
+                      SELL OUT
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    className={`rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
+                      rowTxType === 'sell_in'
+                        ? 'border-blue-300 bg-blue-50 text-blue-900'
+                        : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                    }`}
+                  >
+                    {rowTxType === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setter((prev) => prev.filter((r) => r.key !== item.key))}
@@ -458,15 +632,54 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               <option value="">-- Pilih Produk ({filteredList.length} tersedia) --</option>
               {filteredList.map((p) => (
                 <option key={p.id} value={String(p.id)}>
-                  [{p.sku}] {p.name} — {formatRupiah(p.unitPrice)} / {p.unit}
+                  [{p.sku}] {p.name} — {formatRupiah(p.unitPrice)} / pack
+                  {p.packsPerCarton ? ` (Isi: ${p.packsPerCarton}/ctn)` : ''}
                 </option>
               ))}
             </select>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            {prod && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px]">
+                {hasPacksConfig ? (
+                  <span className="font-bold text-amber-900">
+                    Info Kemasan: 1 ctn = {packsPerCarton} pack
+                  </span>
+                ) : (
+                  <span className="font-semibold text-slate-500">
+                    Isi per ctn belum diatur (hanya tersedia satuan pack)
+                  </span>
+                )}
+                {effectiveUnit === 'ctn' && hasPacksConfig && qty > 0 && (
+                  <span className="font-mono font-extrabold text-orange-700">
+                    {qty} ctn = {equivalentPacks} pack
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700">Satuan</label>
+                <select
+                  value={effectiveUnit}
+                  disabled={!prod}
+                  onChange={(e) =>
+                    updateLineItem(setter, item.key, {
+                      orderUnit: e.target.value as 'pack' | 'ctn',
+                    })
+                  }
+                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-bold text-slate-950 disabled:bg-slate-100"
+                >
+                  <option value="pack">pack</option>
+                  <option value="ctn" disabled={!hasPacksConfig}>
+                    ctn {hasPacksConfig ? `(${packsPerCarton} pack)` : '(belum diatur)'}
+                  </option>
+                </select>
+              </div>
+
               <div>
                 <label className="block text-[11px] font-bold text-slate-700">
-                  Qty {prod ? `(${prod.unit})` : ''}
+                  Qty ({effectiveUnit})
                 </label>
                 <input
                   type="number"
@@ -480,7 +693,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-700">
-                  Harga Satuan {allowPriceAdjustment ? '(Promo/Edit)' : ''}
+                  Harga / Pack {allowPriceAdjustment ? '(Promo/Edit)' : ''}
                 </label>
                 <input
                   type="number"
@@ -492,9 +705,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 />
               </div>
 
-              <div className="col-span-2 sm:col-span-1 flex flex-col justify-end">
-                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">
-                  <div className="text-[10px] font-bold text-slate-600">Subtotal Item</div>
+              <div className="flex flex-col justify-end">
+                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 min-h-[42px] flex flex-col justify-center">
+                  <div className="text-[10px] font-bold text-slate-600">
+                    Subtotal {effectiveUnit === 'ctn' && prod ? `(${equivalentPacks} pack)` : 'Item'}
+                  </div>
                   <div className="font-mono text-sm font-extrabold text-orange-700 tabular-nums">
                     {formatRupiah(subtotal)}
                   </div>
@@ -510,13 +725,25 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         onClick={() =>
           setter((prev) => [
             ...prev,
-            { key: `item_${Date.now()}_${Math.random()}`, productId: '', quantity: '1', unitPrice: '' },
+            {
+              key: `item_${Date.now()}_${Math.random()}`,
+              productId: '',
+              orderUnit: 'pack',
+              quantity: '1',
+              unitPrice: '',
+              transactionType: options.defaultTransactionType,
+            },
           ])
         }
         className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-orange-400 bg-orange-50 px-4 py-2 text-xs sm:text-sm font-extrabold text-orange-800 hover:bg-orange-100"
       >
         <Plus className="h-4 w-4" />
-        <span>Tambah Item Produk</span>
+        <span>
+          Tambah Item Produk
+          {options.allowTransactionSwitch
+            ? ` (${options.defaultTransactionType === 'sell_in' ? 'Sell In' : 'Sell Out'})`
+            : ''}
+        </span>
       </button>
     </div>
   );
@@ -609,14 +836,19 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             >
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
-                  <h3 className="text-lg font-extrabold text-slate-950">
-                    Laporan Harian — SPG/SPB (Stay / Outlet)
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-extrabold text-slate-950">
+                      Laporan Harian — SPG/SPB (Stay / Outlet)
+                    </h3>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                      SELL OUT (Otomatis)
+                    </span>
+                  </div>
                   <p className="text-xs text-slate-600">
-                    Catat penjualan multi-produk di outlet/stand beserta dokumentasi multi-foto kegiatan &amp; catatan lapangan.
+                    Transaksi SPG/SPB otomatis dikunci sebagai <strong>Sell Out</strong>. Catat penjualan multi-produk di outlet/stand beserta dokumentasi multi-foto kegiatan &amp; catatan lapangan.
                   </p>
                 </div>
-                <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900">
+                <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900 whitespace-nowrap shrink-0">
                   {user.employeeCategory}
                 </span>
               </div>
@@ -640,7 +872,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                     Daftar Produk Terjual (Multi-Item)
                   </span>
                   <span className="font-mono text-xs font-bold text-orange-700">
-                    {stayTotals.totalQty} unit
+                    {stayTotals.totalQty} pack
                   </span>
                 </div>
                 {products.length === 0 ? (
@@ -653,21 +885,31 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                     setStayItems,
                     stayFilteredProducts,
                     stayProductSearch,
-                    setStayProductSearch
+                    setStayProductSearch,
+                    { allowTransactionSwitch: false, defaultTransactionType: 'sell_out' }
                   )
                 )}
               </div>
 
-              <div className="rounded-xl border border-amber-400 bg-slate-900 p-4 text-white flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-bold text-amber-400">
-                    Total Penjualan Keseluruhan (Otomatis)
+              <div className="rounded-xl border border-amber-400 bg-slate-900 p-4 text-white flex flex-wrap items-center justify-between gap-3 overflow-hidden">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-amber-400">
+                      Total Penjualan Sell Out (Otomatis)
+                    </span>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-400 bg-emerald-950 text-emerald-200">
+                      SELL OUT
+                    </span>
                   </div>
-                  <div className="text-xs text-slate-300 mt-0.5">
-                    Total Qty: <span className="font-mono font-bold">{stayTotals.totalQty}</span> unit
+                  <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-300 tabular-nums">
+                    <span className="font-mono font-bold whitespace-nowrap">{stayTotals.totalQty} pack</span>
+                    <span aria-hidden="true" className="text-slate-500">·</span>
+                    <span className="font-mono font-bold text-amber-300 whitespace-nowrap">
+                      {formatWeightTons(gramsToTons(stayTotals.totalWeightGrams))} ({formatWeightKg(gramsToKg(stayTotals.totalWeightGrams))})
+                    </span>
                   </div>
                 </div>
-                <div className="font-mono text-xl sm:text-2xl font-extrabold text-white tabular-nums">
+                <div className="font-mono text-lg sm:text-xl font-bold text-white tabular-nums leading-tight break-keep whitespace-nowrap shrink-0">
                   {formatRupiah(stayTotals.totalAmount)}
                 </div>
               </div>
@@ -736,16 +978,32 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             >
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
-                  <h3 className="text-lg font-extrabold text-slate-950">
-                    {user.employeeCategory === 'Leader/SPV'
-                      ? 'Laporan Lapangan — Leader / SPV'
-                      : 'Laporan Harian — SMD (Sales Merchandiser)'}
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-extrabold text-slate-950">
+                      {user.employeeCategory === 'Leader/SPV'
+                        ? 'Laporan Lapangan — Leader / SPV'
+                        : 'Laporan Harian — SMD (Sales Merchandiser)'}
+                    </h3>
+                    {canChooseMobileTxType ? (
+                      <div className="flex items-center gap-1">
+                        <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                          SELL IN
+                        </span>
+                        <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                          SELL OUT
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                        SELL OUT
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-600">
-                    Mencakup Laporan Kunjungan, Penawaran, Penjualan Produk, Multi-Foto Kegiatan, dan Catatan Lapangan.
+                    Mencakup Laporan Kunjungan, Penawaran, Penjualan Produk (bisa pilih <strong>Sell In</strong> atau <strong>Sell Out</strong> per item), Multi-Foto Kegiatan, dan Catatan Lapangan.
                   </p>
                 </div>
-                <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900">
+                <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900 whitespace-nowrap shrink-0">
                   {user.employeeCategory}
                 </span>
               </div>
@@ -814,22 +1072,111 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
               {/* 2C. Penjualan */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                   <h4 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
                     3. Laporan Penjualan (Opsional jika ada transaksi)
                   </h4>
-                  <span className="font-mono text-xs font-extrabold text-orange-700">
-                    {mobTotals.totalQty} unit · {formatRupiah(mobTotals.totalAmount)}
-                  </span>
+                  <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs font-extrabold text-orange-700 tabular-nums">
+                    <span className="whitespace-nowrap">{mobTotals.totalQty} pack</span>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span className="whitespace-nowrap">
+                      {formatWeightTons(gramsToTons(mobTotals.totalWeightGrams))} ({formatWeightKg(gramsToKg(mobTotals.totalWeightGrams))})
+                    </span>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span className="whitespace-nowrap break-keep">{formatRupiah(mobTotals.totalAmount)}</span>
+                  </div>
                 </div>
+
+                {canChooseMobileTxType && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                    <div>
+                      <div className="text-xs font-extrabold text-slate-900">
+                        Tipe Transaksi Default Item Baru (SMD)
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        Pilih <strong>Sell In</strong> (pasok toko) atau <strong>Sell Out</strong> (jual keluar outlet). Setiap item juga dapat diubah langsung.
+                      </div>
+                    </div>
+                    <div className="inline-flex rounded-xl border border-slate-300 bg-white p-1">
+                      <button
+                        type="button"
+                        onClick={() => setMobDefaultTxType('sell_in')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-extrabold transition whitespace-nowrap shrink-0 ${
+                          mobDefaultTxType === 'sell_in'
+                            ? 'bg-blue-700 text-white shadow-xs'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        Sell In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobDefaultTxType('sell_out')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-extrabold transition whitespace-nowrap shrink-0 ${
+                          mobDefaultTxType === 'sell_out'
+                            ? 'bg-emerald-700 text-white shadow-xs'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        Sell Out
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {products.length > 0 &&
                   renderProductLineRows(
                     mobItems,
                     setMobItems,
                     mobFilteredProducts,
                     mobProductSearch,
-                    setMobProductSearch
+                    setMobProductSearch,
+                    {
+                      allowTransactionSwitch: canChooseMobileTxType,
+                      defaultTransactionType: canChooseMobileTxType ? mobDefaultTxType : 'sell_out',
+                    }
                   )}
+
+                {mobTotals.totalQty > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="min-w-0 overflow-hidden rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                        <span className="font-extrabold text-blue-950">Subtotal Sell In</span>
+                        <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                          SELL IN
+                        </span>
+                      </div>
+                      <div className="font-mono text-base sm:text-lg font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                        {formatRupiah(mobTotals.sellInAmount)}
+                      </div>
+                      <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] font-bold text-blue-800 tabular-nums">
+                        <span className="whitespace-nowrap">{mobTotals.sellInQty} pack</span>
+                        <span aria-hidden="true" className="text-blue-400">·</span>
+                        <span className="whitespace-nowrap">
+                          {formatWeightTons(gramsToTons(mobTotals.sellInWeightGrams))} ({formatWeightKg(gramsToKg(mobTotals.sellInWeightGrams))})
+                        </span>
+                      </div>
+                    </div>
+                    <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                        <span className="font-extrabold text-emerald-950">Subtotal Sell Out</span>
+                        <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                          SELL OUT
+                        </span>
+                      </div>
+                      <div className="font-mono text-base sm:text-lg font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                        {formatRupiah(mobTotals.sellOutAmount)}
+                      </div>
+                      <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] font-bold text-emerald-800 tabular-nums">
+                        <span className="whitespace-nowrap">{mobTotals.sellOutQty} pack</span>
+                        <span aria-hidden="true" className="text-emerald-400">·</span>
+                        <span className="whitespace-nowrap">
+                          {formatWeightTons(gramsToTons(mobTotals.sellOutWeightGrams))} ({formatWeightKg(gramsToKg(mobTotals.sellOutWeightGrams))})
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* 2D. Multi-Foto */}
@@ -895,14 +1242,19 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             >
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
-                  <h3 className="text-lg font-extrabold text-slate-950">
-                    Laporan Harian — Event
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-extrabold text-slate-950">
+                      Laporan Harian — Event
+                    </h3>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                      SELL OUT (Otomatis)
+                    </span>
+                  </div>
                   <p className="text-xs text-slate-600">
-                    Catat target &amp; realisasi penjualan, pengunjung, rincian biaya, bukti transaksi, foto kegiatan, serta kendala/saran.
+                    Penjualan Event otomatis dicatat sebagai <strong>Sell Out</strong>. Catat target &amp; realisasi penjualan, pengunjung, rincian biaya, bukti transaksi, foto kegiatan, serta kendala/saran.
                   </p>
                 </div>
-                <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900">
+                <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900 whitespace-nowrap shrink-0">
                   {user.employeeCategory}
                 </span>
               </div>
@@ -923,10 +1275,15 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
               {/* Target & Realisasi Penjualan */}
               <div className="rounded-xl border border-amber-300 bg-amber-50/40 p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
-                    Penjualan Event (Rp)
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                      Penjualan Event (Rp)
+                    </span>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                      SELL OUT
+                    </span>
+                  </div>
                   <span className="font-mono text-xs font-extrabold text-orange-700">
                     Pencapaian: {evSalesPct}% (Selisih:{' '}
                     {formatRupiah(Number(evRealizedSales || 0) - Number(evTargetSales || 0))})
@@ -1185,24 +1542,78 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
         {/* Right Summary Panel */}
         <div className="space-y-4 lg:col-span-4">
-          <div className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs">
+          <div className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-950">
                 Akumulasi Penjualan Hari Ini
               </h3>
               <ShoppingBag className="h-5 w-5 text-orange-600" />
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-3">
-              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
-                <div className="text-xs font-medium text-slate-600">Total Qty</div>
-                <div className="mt-1 font-mono text-2xl font-extrabold text-slate-950 tabular-nums">
-                  {todayData?.salesSummary.totalQty ?? 0}
+
+            <div className="grid grid-cols-1 gap-2.5">
+              <div className="min-w-0 overflow-hidden rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                  <span className="text-xs font-extrabold text-blue-950">Total Sell In</span>
+                  <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                    SELL IN
+                  </span>
+                </div>
+                <div className="font-mono text-lg sm:text-xl font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                  {formatRupiah(todayData?.salesSummary.sellIn?.amount ?? 0)}
+                </div>
+                <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-blue-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-blue-900 tabular-nums">
+                  <span className="whitespace-nowrap">{todayData?.salesSummary.sellIn?.qty ?? 0} pack</span>
+                  <span aria-hidden="true" className="text-blue-400">·</span>
+                  <span className="whitespace-nowrap">
+                    {formatWeightTons(todayData?.salesSummary.sellIn?.weightTons ?? 0)} (
+                    {formatWeightKg(todayData?.salesSummary.sellIn?.weightKg ?? 0)})
+                  </span>
                 </div>
               </div>
-              <div className="rounded-xl bg-slate-900 p-3.5 text-white">
-                <div className="text-xs font-medium text-amber-400">Total Omzet (Rp)</div>
-                <div className="mt-1 font-mono text-base sm:text-lg font-extrabold tabular-nums">
+
+              <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                  <span className="text-xs font-extrabold text-emerald-950">Total Sell Out</span>
+                  <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                    SELL OUT
+                  </span>
+                </div>
+                <div className="font-mono text-lg sm:text-xl font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                  {formatRupiah(todayData?.salesSummary.sellOut?.amount ?? 0)}
+                </div>
+                <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-900 tabular-nums">
+                  <span className="whitespace-nowrap">{todayData?.salesSummary.sellOut?.qty ?? 0} pack</span>
+                  <span aria-hidden="true" className="text-emerald-400">·</span>
+                  <span className="whitespace-nowrap">
+                    {formatWeightTons(todayData?.salesSummary.sellOut?.weightTons ?? 0)} (
+                    {formatWeightKg(todayData?.salesSummary.sellOut?.weightKg ?? 0)})
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 lg:grid-cols-1 gap-2.5 border-t border-slate-100 pt-2.5">
+              <div className="min-[420px]:col-span-2 lg:col-span-1 min-w-0 overflow-hidden rounded-xl bg-slate-900 p-3.5 text-white">
+                <div className="text-[11px] font-medium text-amber-400">Total Omzet Gabungan</div>
+                <div className="mt-0.5 font-mono text-lg sm:text-xl font-bold tabular-nums leading-tight break-keep whitespace-nowrap">
                   {formatRupiah(todayData?.salesSummary.totalAmount ?? 0)}
+                </div>
+              </div>
+              <div className="min-w-0 overflow-hidden rounded-xl bg-slate-50 border border-slate-200 p-3">
+                <div className="text-[11px] font-medium text-slate-600">Total Qty Gabungan</div>
+                <div className="mt-0.5 font-mono text-base sm:text-lg font-bold text-slate-950 tabular-nums whitespace-nowrap">
+                  {todayData?.salesSummary.totalQty ?? 0} pack
+                </div>
+              </div>
+              <div className="min-w-0 overflow-hidden rounded-xl border border-amber-300 bg-amber-50/70 p-3">
+                <div className="text-[11px] font-medium text-slate-700">Total Tonase Gabungan</div>
+                <div className="mt-0.5 inline-flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono tabular-nums">
+                  <span className="text-base sm:text-lg font-bold text-slate-950 whitespace-nowrap">
+                    {formatWeightTons(todayData?.salesSummary.totalWeightTons ?? 0)}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    ({formatWeightKg(todayData?.salesSummary.totalWeightKg ?? 0)})
+                  </span>
                 </div>
               </div>
             </div>
@@ -1218,19 +1629,35 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               </p>
             ) : (
               <div className="mt-3 space-y-2.5 max-h-96 overflow-y-auto pr-1">
-                {todayData.dailyReports.map((dr) => (
+                {todayData.dailyReports.map((dr) => {
+                  const drTx =
+                    dr.transactionType ||
+                    (dr.reportType === 'spg_stay' || dr.reportType === 'event' ? 'sell_out' : '');
+                  return (
                   <div
                     key={dr.id}
                     className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-extrabold text-orange-700">
-                        {dr.reportType === 'spg_stay'
-                          ? 'SPG/SPB'
-                          : dr.reportType === 'spg_mobile'
-                          ? 'SMD / Lapangan'
-                          : 'Event'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-extrabold text-orange-700">
+                          {dr.reportType === 'spg_stay'
+                            ? 'SPG/SPB'
+                            : dr.reportType === 'spg_mobile'
+                            ? 'SMD / Lapangan'
+                            : 'Event'}
+                        </span>
+                        {(drTx === 'sell_in' || drTx === 'mixed') && (
+                          <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                            SELL IN
+                          </span>
+                        )}
+                        {(drTx === 'sell_out' || drTx === 'mixed') && (
+                          <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
+                            SELL OUT
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono font-bold text-slate-900">
                         {formatRupiah(
                           dr.reportType === 'event' ? dr.realizedSalesAmount : dr.totalSalesAmount
@@ -1240,6 +1667,26 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                     <div className="font-bold text-slate-950">
                       {dr.eventName || dr.clientName}
                     </div>
+                    {dr.salesItems.length > 0 && (
+                      <div className="space-y-0.5 font-mono text-[11px] text-slate-700">
+                        {dr.salesItems.map((it, idx) => (
+                          <div key={idx} className="flex items-center justify-between gap-1.5">
+                            <span>
+                              • {it.productName} ({formatLineItemQtyText(it)})
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[9px] font-sans font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
+                                it.transactionType === 'sell_in'
+                                  ? 'border-blue-300 bg-blue-50 text-blue-900'
+                                  : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                              }`}
+                            >
+                              {it.transactionType === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {dr.fieldNotes && (
                       <div className="text-[11px] text-slate-600 italic">
                         Catatan Lapangan: {dr.fieldNotes}
@@ -1290,7 +1737,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

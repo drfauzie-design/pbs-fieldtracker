@@ -1,11 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Building2,
   Check,
   ClipboardCopy,
   FileText,
   MapPin,
   Navigation,
   Plus,
+  Search,
   Send,
   ShoppingCart,
   Store,
@@ -15,6 +17,7 @@ import {
 import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
 import {
+  Customer,
   LightboxPhoto,
   MyTodayResponse,
   Product,
@@ -23,13 +26,27 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
-import { formatDateID, formatRupiah, formatTimeWIB, getTodayDateKeyJakarta } from '../utils/format';
+import {
+  calculatePoLineItemWeightGrams,
+  formatDateID,
+  formatLineItemQtyText,
+  formatOrderItemsQtySummary,
+  formatRupiah,
+  formatTimeWIB,
+  formatWeightKg,
+  formatWeightTons,
+  getTodayDateKeyJakarta,
+  gramsToKg,
+  gramsToTons,
+  resolveProductGramasiGrams,
+} from '../utils/format';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { MultiPhotoPicker, StagedPhoto } from './MultiPhotoPicker';
 
 interface SalesLineItem {
   key: string;
   productId: string;
+  orderUnit: 'pack' | 'ctn';
   quantity: string;
   unitPrice: string;
 }
@@ -106,10 +123,13 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [offerPhotos, setOfferPhotos] = useState<StagedPhoto[]>([]);
 
   // ===== 2. PURCHASE ORDER (PO) =====
+  const [poCustomers, setPoCustomers] = useState<Customer[]>([]);
+  const [poCustomerSearch, setPoCustomerSearch] = useState('');
+  const [selectedPoCustomerId, setSelectedPoCustomerId] = useState('');
   const [poClient, setPoClient] = useState('');
   const [poSearch, setPoSearch] = useState('');
   const [poItems, setPoItems] = useState<SalesLineItem[]>([
-    { key: 'po_1', productId: '', quantity: '1', unitPrice: '' },
+    { key: 'po_1', productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' },
   ]);
   const [poNotes, setPoNotes] = useState('');
   const [poFieldNotes, setPoFieldNotes] = useState('');
@@ -125,8 +145,77 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [nooFieldNotes, setNooFieldNotes] = useState('');
   const [nooPhotos, setNooPhotos] = useState<StagedPhoto[]>([]);
 
+  // Load Master Customer / Toko (lintas semua wilayah) untuk form PO Sales Rep
+  useEffect(() => {
+    const cacheKey = `pbs_sales_rep_customers_cache_${user.id}`;
+    const loadFromCache = () => {
+      try {
+        const raw = localStorage.getItem(cacheKey);
+        if (raw) setPoCustomers(JSON.parse(raw));
+      } catch {
+        // ignore cache error
+      }
+    };
+
+    if (!isOnline) {
+      loadFromCache();
+      return;
+    }
+
+    let cancelled = false;
+    apiFetch<{ customers: Customer[] }>('/api/sales-rep/customers')
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.customers || [];
+        setPoCustomers(list);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(list));
+        } catch {
+          // ignore storage quota
+        }
+      })
+      .catch(() => {
+        if (!cancelled) loadFromCache();
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user.id, isOnline]);
+
+  const selectedPoCustomer = useMemo(
+    () => poCustomers.find((c) => String(c.id) === selectedPoCustomerId) || null,
+    [poCustomers, selectedPoCustomerId]
+  );
+
+  const filteredPoCustomers = useMemo(() => {
+    const q = poCustomerSearch.trim().toLowerCase();
+    if (!q) return poCustomers;
+    return poCustomers.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.code.toLowerCase().includes(q) ||
+        (c.areaName || '').toLowerCase().includes(q) ||
+        (c.phone || '').toLowerCase().includes(q) ||
+        (c.address || '').toLowerCase().includes(q)
+    );
+  }, [poCustomers, poCustomerSearch]);
+
+  const handleSelectPoCustomer = (custIdStr: string) => {
+    setSelectedPoCustomerId(custIdStr);
+    if (!custIdStr) return;
+    const found = poCustomers.find((c) => String(c.id) === custIdStr);
+    if (found) {
+      setPoClient(found.name);
+    }
+  };
+
   const productMap = useMemo(
     () => new Map(products.map((p) => [String(p.id), p])),
+    [products]
+  );
+  const productByIdMap = useMemo(
+    () => new Map(products.map((p) => [p.id, p])),
     [products]
   );
 
@@ -146,34 +235,48 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       sku: string;
       name: string;
       unit: string;
+      orderUnit: 'pack' | 'ctn';
       qty: number;
+      packsPerCarton: number | null;
+      equivalentPacks: number;
       unitPrice: number;
       subtotal: number;
     }> = [];
     let totalQty = 0;
     let totalAmount = 0;
+    let totalWeightGrams = 0;
     for (const row of poItems) {
       const p = productMap.get(row.productId);
       if (!p) continue;
       const qty = Math.max(0, Math.round(Number(row.quantity || 0)));
       if (qty <= 0) continue;
+      const canUseCtn = Boolean(p.packsPerCarton && p.packsPerCarton > 0);
+      const orderUnit: 'pack' | 'ctn' = row.orderUnit === 'ctn' && canUseCtn ? 'ctn' : 'pack';
+      const packsPerCarton = p.packsPerCarton ?? null;
+      const equivalentPacks =
+        orderUnit === 'ctn' && packsPerCarton ? qty * packsPerCarton : qty;
       const price =
         allowPriceAdjustment && row.unitPrice !== ''
           ? Math.max(0, Math.round(Number(row.unitPrice || 0)))
           : p.unitPrice;
-      const subtotal = qty * price;
-      totalQty += qty;
+      const subtotal = equivalentPacks * price;
+      const gramasiGrams = resolveProductGramasiGrams(p) || 0;
+      totalQty += equivalentPacks;
       totalAmount += subtotal;
+      totalWeightGrams += equivalentPacks * gramasiGrams;
       lines.push({
         sku: p.sku,
         name: p.name,
         unit: p.unit,
+        orderUnit,
         qty,
+        packsPerCarton,
+        equivalentPacks,
         unitPrice: price,
         subtotal,
       });
     }
-    return { lines, totalQty, totalAmount };
+    return { lines, totalQty, totalAmount, totalWeightGrams };
   }, [poItems, productMap, allowPriceAdjustment]);
 
   const updatePoRow = (key: string, patch: Partial<SalesLineItem>) => {
@@ -184,6 +287,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         if (patch.productId !== undefined) {
           const p = productMap.get(patch.productId);
           next.unitPrice = p ? String(p.unitPrice) : '';
+          if (!p?.packsPerCarton || p.packsPerCarton <= 0) {
+            next.orderUnit = 'pack';
+          }
         }
         return next;
       })
@@ -196,7 +302,10 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       sku: string;
       name: string;
       unit: string;
+      orderUnit?: string;
       qty: number;
+      packsPerCarton?: number | null;
+      equivalentPacks?: number;
       unitPrice: number;
       subtotal: number;
     }>,
@@ -204,30 +313,62 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     totalAmount: number,
     notes: string,
     fieldNotes: string,
-    dateStr?: string
+    dateStr?: string,
+    customerMeta?: {
+      code?: string;
+      areaName?: string;
+      phone?: string;
+      address?: string;
+    }
   ) => {
     const tgl = formatDateID(dateStr || getTodayDateKeyJakarta());
-    const itemLines = lines.map(
-      (it, idx) =>
-        `${idx + 1}. ${it.name} [${it.sku}]\n   ${it.qty} ${it.unit} x ${formatRupiah(
-          it.unitPrice
-        )} = ${formatRupiah(it.subtotal)}`
+    const itemLines = lines.map((it, idx) => {
+      const qtySummary = formatLineItemQtyText({
+        quantity: it.qty,
+        productUnit: it.unit,
+        orderUnit: it.orderUnit,
+        packsPerCarton: it.packsPerCarton,
+        equivalentPacks: it.equivalentPacks,
+      });
+      const rawUnit = (it.orderUnit || '').toLowerCase();
+      const isCarton = rawUnit === 'ctn' || rawUnit === 'dus';
+      const unitDisplayPrice =
+        isCarton && it.packsPerCarton && it.packsPerCarton > 0
+          ? it.unitPrice * it.packsPerCarton
+          : it.unitPrice;
+      return `${idx + 1}. ${it.name} [${it.sku}]\n   ${qtySummary} × ${formatRupiah(
+        unitDisplayPrice
+      )} = ${formatRupiah(it.subtotal)}`;
+    });
+    const totalQtySummary = formatOrderItemsQtySummary(
+      lines.map((l) => ({
+        quantity: l.qty,
+        productUnit: l.unit,
+        orderUnit: l.orderUnit,
+      })),
+      totalQty
     );
+    const clientLine = customerMeta?.code
+      ? `Toko / Klien: *${client || '-'}* [${customerMeta.code}]`
+      : `Toko / Klien: *${client || '-'}*`;
     return [
       `*PURCHASE ORDER (PO) — CV. PANGAN BERKAH SENTOSA*`,
       `Tanggal: ${tgl}`,
       `Sales Rep: ${user.fullName} (${user.phone})`,
-      `Toko / Klien: *${client || '-'}*`,
+      clientLine,
+      customerMeta?.areaName ? `Wilayah Customer: ${customerMeta.areaName}` : '',
+      customerMeta?.phone ? `No. HP Toko: ${customerMeta.phone}` : '',
+      customerMeta?.address ? `Alamat Toko: ${customerMeta.address}` : '',
       ``,
       `*Rincian Item PO:*`,
       ...itemLines,
       ``,
-      `Total Qty: ${totalQty}`,
+      `Total Qty: ${totalQtySummary}`,
       `*TOTAL PO: ${formatRupiah(totalAmount)}*`,
       notes ? `Catatan PO: ${notes}` : '',
       fieldNotes ? `Catatan Lapangan: ${fieldNotes}` : '',
     ]
-      .filter((line) => line !== undefined && line !== null && !(line === '' && false))
+      .filter((line) => line !== undefined && line !== null && line !== '')
       .join('\n')
       .replace(/\n{3,}/g, '\n\n');
   };
@@ -246,7 +387,16 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       poResolved.totalQty,
       poResolved.totalAmount,
       poNotes.trim(),
-      poFieldNotes.trim()
+      poFieldNotes.trim(),
+      undefined,
+      selectedPoCustomer
+        ? {
+            code: selectedPoCustomer.code,
+            areaName: selectedPoCustomer.areaName ?? undefined,
+            phone: selectedPoCustomer.phone,
+            address: selectedPoCustomer.address,
+          }
+        : undefined
     );
     const ok = await copyTextSafe(text);
     if (ok) {
@@ -269,7 +419,10 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       sku: it.productSku,
       name: it.productName,
       unit: it.productUnit,
+      orderUnit: it.orderUnit,
       qty: it.quantity,
+      packsPerCarton: it.packsPerCarton,
+      equivalentPacks: it.equivalentPacks,
       unitPrice: it.unitPrice,
       subtotal: it.totalAmount,
     }));
@@ -280,7 +433,13 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       sr.poTotalAmount,
       sr.notes,
       sr.fieldNotes,
-      sr.dateKey
+      sr.dateKey,
+      {
+        code: sr.customerCode,
+        areaName: sr.customerAreaName,
+        phone: sr.customerPhone,
+        address: sr.customerAddress,
+      }
     );
     const ok = await copyTextSafe(text);
     if (ok) {
@@ -384,14 +543,35 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       onFeedback({ type: 'err', text: 'Nama toko / klien PO wajib diisi.' });
       return;
     }
+
+    for (const it of poItems) {
+      if (!it.productId) continue;
+      const prod = productMap.get(it.productId);
+      if (it.orderUnit === 'ctn' && (!prod?.packsPerCarton || prod.packsPerCarton <= 0)) {
+        onFeedback({
+          type: 'err',
+          text: `Produk "${prod?.name || ''}" belum memiliki Isi per Ctn sehingga hanya bisa dipesan dalam satuan pack.`,
+        });
+        return;
+      }
+    }
+
     const validItems = poItems
       .filter((it) => it.productId && Math.round(Number(it.quantity)) > 0)
-      .map((it) => ({
-        productId: Number(it.productId),
-        quantity: Math.round(Number(it.quantity)),
-        unitPrice:
-          allowPriceAdjustment && it.unitPrice !== '' ? Number(it.unitPrice) : undefined,
-      }));
+      .map((it) => {
+        const prod = productMap.get(it.productId);
+        const orderUnit: 'pack' | 'ctn' =
+          it.orderUnit === 'ctn' && prod?.packsPerCarton && prod.packsPerCarton > 0
+            ? 'ctn'
+            : 'pack';
+        return {
+          productId: Number(it.productId),
+          orderUnit,
+          quantity: Math.round(Number(it.quantity)),
+          unitPrice:
+            allowPriceAdjustment && it.unitPrice !== '' ? Number(it.unitPrice) : undefined,
+        };
+      });
     if (validItems.length === 0) {
       onFeedback({ type: 'err', text: 'Pilih minimal 1 item produk PO dengan Qty minimal 1.' });
       return;
@@ -400,6 +580,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     await dispatchSalesRep(
       {
         subType: 'po',
+        transactionType: 'sell_in',
+        customerId: selectedPoCustomer ? selectedPoCustomer.id : null,
         clientName: poClient.trim(),
         items: validItems,
         notes: poNotes.trim(),
@@ -412,8 +594,12 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       },
       `PO: ${poClient.trim()} (${formatRupiah(poResolved.totalAmount)})`,
       () => {
+        setSelectedPoCustomerId('');
+        setPoCustomerSearch('');
         setPoClient('');
-        setPoItems([{ key: `po_${Date.now()}`, productId: '', quantity: '1', unitPrice: '' }]);
+        setPoItems([
+          { key: `po_${Date.now()}`, productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' },
+        ]);
         setPoNotes('');
         setPoFieldNotes('');
         setPoPhotos([]);
@@ -462,6 +648,24 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const todayPoTotal = todaySalesRepReports
     .filter((r) => r.subType === 'po')
     .reduce((sum, r) => sum + r.poTotalAmount, 0);
+  const todayPoWeightGrams = useMemo(
+    () =>
+      todaySalesRepReports
+        .filter((r) => r.subType === 'po')
+        .reduce(
+          (sum, r) =>
+            sum +
+            r.poItems.reduce(
+              (s, it) => s + calculatePoLineItemWeightGrams(it, productByIdMap),
+              0
+            ),
+          0
+        ),
+    [todaySalesRepReports, productByIdMap]
+  );
+  const todayPoPackQty = todaySalesRepReports
+    .filter((r) => r.subType === 'po')
+    .reduce((sum, r) => sum + (r.poTotalQty || 0), 0);
   const todayNooCount = todaySalesRepReports.filter((r) => r.subType === 'noo').length;
 
   return (
@@ -477,9 +681,14 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               Kelola Penawaran Produk, Purchase Order (PO + Salin ke WA), dan Pendaftaran Outlet Baru (NOO).
             </p>
           </div>
-          <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900">
-            Kategori: Sales Representatif
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1 text-xs font-extrabold uppercase tracking-wide text-blue-900 whitespace-nowrap shrink-0">
+              SELL IN (Otomatis)
+            </span>
+            <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900 whitespace-nowrap shrink-0">
+              Kategori: Sales Representatif
+            </span>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -561,11 +770,16 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
-                  <h3 className="text-lg font-extrabold text-slate-950">
-                    Input Purchase Order (PO)
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-extrabold text-slate-950">
+                      Input Purchase Order (PO)
+                    </h3>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                      SELL IN
+                    </span>
+                  </div>
                   <p className="text-xs text-slate-600">
-                    Pilih produk dari master barang, hitung otomatis, simpan PO, dan salin ringkasan untuk WhatsApp.
+                    Transaksi PO Sales Representatif otomatis terkunci sebagai <strong>Sell In</strong>. Pilih produk, simpan PO, dan salin ringkasan untuk WhatsApp.
                   </p>
                 </div>
                 <button
@@ -582,25 +796,116 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </button>
               </div>
 
-              <div>
-                <label className="block text-sm font-bold text-slate-900">
-                  Nama Toko / Klien *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={poClient}
-                  onChange={(e) => setPoClient(e.target.value)}
-                  placeholder="Contoh: Toko Grosir Sumber Jaya"
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-4 text-sm font-medium text-slate-950 focus:border-orange-600 focus:outline-none"
-                />
+              {/* Master Customer / Toko Picker (Bebas Semua Wilayah) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Building2 className="h-4 w-4 text-orange-600" />
+                    <span className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                      Customer / Toko Tujuan PO
+                    </span>
+                  </div>
+                  <span className="rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-bold text-blue-900">
+                    Lintas Semua Wilayah ({poCustomers.length} toko)
+                  </span>
+                </div>
+
+                {poCustomers.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="text"
+                        value={poCustomerSearch}
+                        onChange={(e) => setPoCustomerSearch(e.target.value)}
+                        placeholder="Cari toko dari Master Customer (nama, kode, wilayah, alamat)..."
+                        className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white pl-9 pr-3 text-xs sm:text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+                      />
+                    </div>
+                    <select
+                      value={selectedPoCustomerId}
+                      onChange={(e) => handleSelectPoCustomer(e.target.value)}
+                      className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                    >
+                      <option value="">
+                        -- Pilih dari Master Customer ({filteredPoCustomers.length} toko) atau ketik manual di bawah --
+                      </option>
+                      {filteredPoCustomers.map((c) => (
+                        <option key={c.id} value={String(c.id)}>
+                          [{c.code}] {c.name}
+                          {c.areaName ? ` — ${c.areaName}` : ''}
+                          {c.phone ? ` (${c.phone})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {selectedPoCustomer && (
+                  <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-3 text-xs space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-extrabold text-slate-950">
+                        [{selectedPoCustomer.code}] {selectedPoCustomer.name}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPoCustomerId('')}
+                        className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+                      >
+                        Lepas Pilihan
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-700">
+                      {selectedPoCustomer.areaName && (
+                        <span>
+                          Wilayah: <strong>{selectedPoCustomer.areaName}</strong>
+                        </span>
+                      )}
+                      {selectedPoCustomer.phone && (
+                        <span>
+                          HP: <strong className="font-mono">{selectedPoCustomer.phone}</strong>
+                        </span>
+                      )}
+                    </div>
+                    {selectedPoCustomer.address && (
+                      <div className="text-slate-600">Alamat: {selectedPoCustomer.address}</div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-sm font-bold text-slate-900">
+                    Nama Toko / Klien *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={poClient}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPoClient(val);
+                      if (selectedPoCustomer && val.trim() !== selectedPoCustomer.name) {
+                        setSelectedPoCustomerId('');
+                      }
+                    }}
+                    placeholder="Pilih dari Master Customer di atas atau ketik manual..."
+                    className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-950 focus:border-orange-600 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-bold text-slate-900">Item Purchase Order</span>
                   <span className="font-mono text-xs font-bold text-orange-700">
-                    {poResolved.totalQty} unit
+                    {formatOrderItemsQtySummary(
+                      poResolved.lines.map((l) => ({
+                        quantity: l.qty,
+                        productUnit: l.unit,
+                        orderUnit: l.orderUnit,
+                      })),
+                      poResolved.totalQty
+                    )}
                   </span>
                 </div>
 
@@ -620,11 +925,17 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     {poItems.map((item, idx) => {
                       const prod = productMap.get(item.productId);
                       const qty = Math.max(0, Math.round(Number(item.quantity || 0)));
+                      const hasPacksConfig = Boolean(prod?.packsPerCarton && prod.packsPerCarton > 0);
+                      const effectiveUnit: 'pack' | 'ctn' =
+                        item.orderUnit === 'ctn' && hasPacksConfig ? 'ctn' : 'pack';
+                      const packsPerCarton = prod?.packsPerCarton ?? null;
+                      const equivalentPacks =
+                        effectiveUnit === 'ctn' && packsPerCarton ? qty * packsPerCarton : qty;
                       const price =
                         prod && allowPriceAdjustment && item.unitPrice !== ''
                           ? Math.max(0, Math.round(Number(item.unitPrice || 0)))
                           : prod?.unitPrice || 0;
-                      const subtotal = qty * price;
+                      const subtotal = equivalentPacks * price;
                       return (
                         <div
                           key={item.key}
@@ -657,14 +968,55 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                             </option>
                             {filteredProducts.map((p) => (
                               <option key={p.id} value={String(p.id)}>
-                                [{p.sku}] {p.name} — {formatRupiah(p.unitPrice)} / {p.unit}
+                                [{p.sku}] {p.name} — {formatRupiah(p.unitPrice)} / pack
+                                {p.packsPerCarton ? ` (Isi: ${p.packsPerCarton}/ctn)` : ''}
                               </option>
                             ))}
                           </select>
-                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+
+                          {prod && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px]">
+                              {hasPacksConfig ? (
+                                <span className="font-bold text-amber-900">
+                                  Info Kemasan: 1 ctn = {packsPerCarton} pack
+                                </span>
+                              ) : (
+                                <span className="font-semibold text-slate-500">
+                                  Isi per ctn belum diatur (hanya tersedia satuan pack)
+                                </span>
+                              )}
+                              {effectiveUnit === 'ctn' && hasPacksConfig && qty > 0 && (
+                                <span className="font-mono font-extrabold text-orange-700">
+                                  {qty} ctn = {equivalentPacks} pack
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                             <div>
                               <label className="block text-[11px] font-bold text-slate-700">
-                                Qty {prod ? `(${prod.unit})` : ''}
+                                Satuan
+                              </label>
+                              <select
+                                value={effectiveUnit}
+                                disabled={!prod}
+                                onChange={(e) =>
+                                  updatePoRow(item.key, {
+                                    orderUnit: e.target.value as 'pack' | 'ctn',
+                                  })
+                                }
+                                className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-bold text-slate-950 disabled:bg-slate-100"
+                              >
+                                <option value="pack">pack</option>
+                                <option value="ctn" disabled={!hasPacksConfig}>
+                                  ctn {hasPacksConfig ? `(${packsPerCarton} pack)` : '(belum diatur)'}
+                                </option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-700">
+                                Qty ({effectiveUnit})
                               </label>
                               <input
                                 type="number"
@@ -679,7 +1031,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                             </div>
                             <div>
                               <label className="block text-[11px] font-bold text-slate-700">
-                                Harga Satuan {allowPriceAdjustment ? '(Bisa Edit)' : ''}
+                                Harga / Pack {allowPriceAdjustment ? '(Edit)' : ''}
                               </label>
                               <input
                                 type="number"
@@ -692,9 +1044,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                                 className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-950 disabled:bg-slate-100 tabular-nums"
                               />
                             </div>
-                            <div className="col-span-2 sm:col-span-1 flex flex-col justify-end">
-                              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">
-                                <div className="text-[10px] font-bold text-slate-600">Subtotal PO</div>
+                            <div className="flex flex-col justify-end">
+                              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 min-h-[42px] flex flex-col justify-center">
+                                <div className="text-[10px] font-bold text-slate-600">
+                                  Subtotal {effectiveUnit === 'ctn' && prod ? `(${equivalentPacks} pack)` : 'PO'}
+                                </div>
                                 <div className="font-mono text-sm font-extrabold text-orange-700 tabular-nums">
                                   {formatRupiah(subtotal)}
                                 </div>
@@ -712,6 +1066,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                           {
                             key: `po_${Date.now()}_${Math.random()}`,
                             productId: '',
+                            orderUnit: 'pack',
                             quantity: '1',
                             unitPrice: '',
                           },
@@ -726,14 +1081,34 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 )}
               </div>
 
-              <div className="rounded-xl border border-amber-400 bg-slate-900 p-4 text-white flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-bold text-amber-400">Total Nilai Purchase Order</div>
-                  <div className="text-xs text-slate-300 mt-0.5">
-                    Total Qty: <span className="font-mono font-bold">{poResolved.totalQty}</span> unit
+              <div className="rounded-xl border border-amber-400 bg-slate-900 p-4 text-white flex flex-wrap items-center justify-between gap-3 overflow-hidden">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-amber-400">
+                      Total Nilai Purchase Order (Sell In)
+                    </span>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-400 bg-blue-950 text-blue-200">
+                      SELL IN
+                    </span>
+                  </div>
+                  <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-300 tabular-nums">
+                    <span className="font-mono font-bold whitespace-nowrap">
+                      {formatOrderItemsQtySummary(
+                        poResolved.lines.map((l) => ({
+                          quantity: l.qty,
+                          productUnit: l.unit,
+                          orderUnit: l.orderUnit,
+                        })),
+                        poResolved.totalQty
+                      )}
+                    </span>
+                    <span aria-hidden="true" className="text-slate-500">·</span>
+                    <span className="font-mono font-bold text-amber-300 whitespace-nowrap">
+                      {formatWeightTons(gramsToTons(poResolved.totalWeightGrams))} ({formatWeightKg(gramsToKg(poResolved.totalWeightGrams))})
+                    </span>
                   </div>
                 </div>
-                <div className="font-mono text-xl sm:text-2xl font-extrabold text-white tabular-nums">
+                <div className="font-mono text-lg sm:text-xl font-bold text-white tabular-nums leading-tight break-keep whitespace-nowrap shrink-0">
                   {formatRupiah(poResolved.totalAmount)}
                 </div>
               </div>
@@ -1093,17 +1468,29 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               </h3>
               <FileText className="h-5 w-5 text-orange-600" />
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-3">
-              <div className="rounded-xl bg-slate-900 p-3.5 text-white">
-                <div className="text-[11px] font-medium text-amber-400">Total Nilai PO</div>
-                <div className="mt-1 font-mono text-base sm:text-lg font-extrabold tabular-nums">
+            <div className="mt-4 grid grid-cols-1 gap-3">
+              <div className="min-w-0 overflow-hidden rounded-xl bg-slate-900 p-3.5 text-white space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                  <span className="text-[11px] font-medium text-amber-400">Total Sell In (PO)</span>
+                  <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-400 bg-blue-950 text-blue-200">
+                    SELL IN
+                  </span>
+                </div>
+                <div className="font-mono text-lg sm:text-xl font-bold tabular-nums leading-tight break-keep whitespace-nowrap">
                   {formatRupiah(todayPoTotal)}
                 </div>
+                <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg bg-slate-800/80 px-2.5 py-1 font-mono text-[11px] tabular-nums">
+                  <span className="text-slate-200 whitespace-nowrap">{todayPoPackQty} pack</span>
+                  <span aria-hidden="true" className="text-slate-500">·</span>
+                  <span className="text-amber-200 whitespace-nowrap">
+                    {formatWeightTons(gramsToTons(todayPoWeightGrams))} ({formatWeightKg(gramsToKg(todayPoWeightGrams))})
+                  </span>
+                </div>
               </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                <div className="text-[11px] font-medium text-slate-600">Outlet Baru (NOO)</div>
-                <div className="mt-1 font-mono text-2xl font-extrabold text-slate-950 tabular-nums">
-                  {todayNooCount}
+              <div className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-600">Outlet Baru (NOO)</div>
+                <div className="font-mono text-lg sm:text-xl font-bold text-slate-950 tabular-nums whitespace-nowrap shrink-0">
+                  {todayNooCount} outlet
                 </div>
               </div>
             </div>
@@ -1125,13 +1512,20 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                        {sr.subType === 'po'
-                          ? 'PO'
-                          : sr.subType === 'noo'
-                          ? 'NOO'
-                          : 'Penawaran'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400 whitespace-nowrap shrink-0">
+                          {sr.subType === 'po'
+                            ? 'PO'
+                            : sr.subType === 'noo'
+                            ? 'NOO'
+                            : 'Penawaran'}
+                        </span>
+                        {sr.subType === 'po' && (
+                          <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
+                            SELL IN
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono text-[11px] text-slate-500">
                         {formatTimeWIB(sr.reportedAt)}
                       </span>
@@ -1139,11 +1533,35 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     <div className="font-extrabold text-slate-950">
                       {sr.subType === 'noo' ? sr.outletName : sr.clientName}
                     </div>
+                    {sr.subType === 'po' && (sr.customerCode || sr.customerAreaName) && (
+                      <div className="flex flex-wrap gap-1 text-[10px]">
+                        {sr.customerCode && (
+                          <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-mono font-bold text-blue-900">
+                            {sr.customerCode}
+                          </span>
+                        )}
+                        {sr.customerAreaName && (
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 font-bold text-slate-800">
+                            {sr.customerAreaName}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {sr.subType === 'po' && (
                       <>
                         <div className="font-mono font-bold text-orange-700">
-                          {sr.poTotalQty} unit · {formatRupiah(sr.poTotalAmount)}
+                          {formatOrderItemsQtySummary(sr.poItems, sr.poTotalQty)} ·{' '}
+                          {formatRupiah(sr.poTotalAmount)}
                         </div>
+                        {sr.poItems.length > 0 && (
+                          <div className="space-y-0.5 text-[11px] text-slate-700 font-mono">
+                            {sr.poItems.map((it, idx) => (
+                              <div key={idx}>
+                                • {it.productName} ({formatLineItemQtyText(it)})
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleCopySavedPoWa(sr)}

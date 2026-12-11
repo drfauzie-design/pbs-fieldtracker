@@ -66,8 +66,8 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
   const [cameraOpen, setCameraOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  // Quick Add Customer/Invoice modal for Admin / Leader testing
-  const canManageMaster = user.role === 'Admin' || user.role === 'Leader/SPV';
+  // Quick Add Customer/Invoice modal for Super Admin / Manager / Leader
+  const canManageMaster = user.role !== 'Karyawan';
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [qCustName, setQCustName] = useState('');
   const [qCustPhone, setQCustPhone] = useState('');
@@ -323,10 +323,21 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
           <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-800">
             1. Identitas &amp; Validasi Lokasi
           </h3>
-          <div className="grid gap-3 sm:grid-cols-3 text-xs">
+          {user.role !== 'Super Admin' && !user.areaId && (
+            <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-3 text-xs font-bold text-amber-950">
+              ⚠️ <strong>Perhatian:</strong> Akun Anda belum memiliki penugasan Master Area dari Super Admin. Mohon hubungi Super Admin untuk menetapkan wilayah kerja agar data penagihan customer dan faktur tersinkronisasi dengan benar.
+            </div>
+          )}
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
             <div className="rounded-lg border border-slate-200 bg-white p-2.5">
               <div className="text-slate-500 font-medium">Nama Kolektor</div>
               <div className="mt-0.5 text-sm font-extrabold text-slate-950">{user.fullName}</div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="text-slate-500 font-medium">Wilayah / Area</div>
+              <div className="mt-0.5 text-xs font-extrabold text-orange-700">
+                {user.areaName ? `Area ${user.areaName}` : 'Belum Ditugaskan'}
+              </div>
             </div>
             <div className="rounded-lg border border-slate-200 bg-white p-2.5">
               <div className="text-slate-500 font-medium">Waktu Kunjungan</div>
@@ -405,7 +416,7 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
               Belum ada data customer/invoice di database.{' '}
               {canManageMaster
                 ? 'Klik tombol "+ Customer & Invoice" di atas untuk menambahkan data.'
-                : 'Minta Admin menambahkan master customer & invoice terlebih dahulu.'}
+                : 'Minta Super Admin menambahkan master customer & invoice terlebih dahulu.'}
             </p>
           )}
         </div>
@@ -623,16 +634,16 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
             </h3>
             <CreditCard className="h-5 w-5 text-orange-600" />
           </div>
-          <div className="mt-4 grid grid-cols-2 gap-3">
-            <div className="rounded-xl bg-slate-900 p-3.5 text-white">
+          <div className="mt-4 grid grid-cols-1 gap-3">
+            <div className="min-w-0 overflow-hidden rounded-xl bg-slate-900 p-3.5 text-white">
               <div className="text-[11px] font-medium text-amber-400">Total Tertagih</div>
-              <div className="mt-1 font-mono text-base sm:text-lg font-extrabold tabular-nums">
+              <div className="mt-1 font-mono text-lg sm:text-xl font-bold tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(todayData?.collectionSummary?.totalCollected ?? 0)}
               </div>
             </div>
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+            <div className="min-w-0 overflow-hidden rounded-xl bg-slate-50 border border-slate-200 p-3.5">
               <div className="text-[11px] font-medium text-slate-600">Total Sisa Tagihan</div>
-              <div className="mt-1 font-mono text-base sm:text-lg font-extrabold text-slate-950 tabular-nums">
+              <div className="mt-1 font-mono text-lg sm:text-xl font-bold text-slate-950 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(todayData?.collectionSummary?.totalRemaining ?? 0)}
               </div>
             </div>

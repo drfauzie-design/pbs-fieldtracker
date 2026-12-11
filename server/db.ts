@@ -25,7 +25,7 @@ db.exec(`
     phone TEXT UNIQUE NOT NULL,
     email_alias TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('Karyawan', 'Leader/SPV', 'Admin')),
+    role TEXT NOT NULL CHECK (role IN ('Karyawan', 'Leader/SPV', 'Area Sales Manager', 'Regional Sales Manager', 'Nasional Sales Manager', 'Super Admin')),
     leader_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
     last_lat REAL,
@@ -68,6 +68,8 @@ db.exec(`
     category TEXT NOT NULL,
     unit TEXT NOT NULL,
     unit_price INTEGER NOT NULL,
+    packs_per_carton INTEGER,
+    gramasi_grams REAL,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
@@ -75,7 +77,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS sales_reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+    product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
     product_sku TEXT NOT NULL,
     product_name TEXT NOT NULL,
     product_category TEXT NOT NULL,
@@ -103,7 +105,9 @@ db.exec(`
     period TEXT NOT NULL CHECK (period IN ('harian', 'mingguan', 'bulanan')),
     target_amount INTEGER NOT NULL DEFAULT 0,
     target_qty INTEGER NOT NULL DEFAULT 0,
+    target_tons REAL NOT NULL DEFAULT 0,
     product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    product_ids_json TEXT NOT NULL DEFAULT '[]',
     category TEXT,
     updated_at TEXT NOT NULL
   );
@@ -275,30 +279,304 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_report_attachments_target ON report_attachments(target_type, target_id);
+
+  CREATE TABLE IF NOT EXISTS areas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT UNIQUE NOT NULL,
+    name TEXT UNIQUE NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sub_areas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    area_id INTEGER NOT NULL REFERENCES areas(id) ON DELETE CASCADE,
+    code TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_sub_areas_area ON sub_areas(area_id);
 `);
 
 // Safe migrations for pre-existing SQLite databases
-const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
-if (!userCols.some((c) => c.name === 'employee_category')) {
-  db.exec("ALTER TABLE users ADD COLUMN employee_category TEXT NOT NULL DEFAULT 'Sales Representatif'");
+const ensureColumn = (table: string, colName: string, definition: string) => {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === colName)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${colName} ${definition}`);
+  }
+};
+
+ensureColumn('products', 'packs_per_carton', 'INTEGER');
+ensureColumn('products', 'gramasi_grams', 'REAL');
+ensureColumn('employee_targets', 'target_tons', 'REAL NOT NULL DEFAULT 0');
+ensureColumn('employee_targets', 'product_ids_json', "TEXT NOT NULL DEFAULT '[]'");
+db.exec(
+  `UPDATE employee_targets
+   SET product_ids_json = '[' || product_id || ']'
+   WHERE product_id IS NOT NULL
+     AND (product_ids_json IS NULL OR product_ids_json = '' OR product_ids_json = '[]')`
+);
+
+ensureColumn('users', 'employee_category', "TEXT NOT NULL DEFAULT 'Sales Representatif'");
+ensureColumn('users', 'area_id', 'INTEGER REFERENCES areas(id) ON DELETE SET NULL');
+
+// Migrate pre-existing users table to support 6-level role hierarchy and new categories
+const usersTableMeta = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+  .get() as { sql?: string } | undefined;
+if (
+  usersTableMeta?.sql &&
+  (!usersTableMeta.sql.includes("'Super Admin'") ||
+    !usersTableMeta.sql.includes("'Nasional Sales Manager'"))
+) {
+  db.pragma('foreign_keys = OFF');
+  db.exec(`
+    BEGIN TRANSACTION;
+    CREATE TABLE users_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL,
+      phone TEXT UNIQUE NOT NULL,
+      email_alias TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('Karyawan', 'Leader/SPV', 'Area Sales Manager', 'Regional Sales Manager', 'Nasional Sales Manager', 'Super Admin')),
+      employee_category TEXT NOT NULL DEFAULT 'Sales Representatif',
+      leader_id INTEGER REFERENCES users_new(id) ON DELETE SET NULL,
+      area_id INTEGER REFERENCES areas(id) ON DELETE SET NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      last_lat REAL,
+      last_lng REAL,
+      last_accuracy REAL,
+      last_gps_at TEXT,
+      last_status_label TEXT,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO users_new (
+      id, full_name, phone, email_alias, password_hash, role, employee_category,
+      leader_id, area_id, is_active, last_lat, last_lng, last_accuracy, last_gps_at, last_status_label, created_at
+    )
+    SELECT
+      id,
+      full_name,
+      phone,
+      email_alias,
+      password_hash,
+      CASE role
+        WHEN 'Admin' THEN 'Super Admin'
+        WHEN 'Super Admin' THEN 'Super Admin'
+        WHEN 'Nasional Sales Manager' THEN 'Nasional Sales Manager'
+        WHEN 'Regional Sales Manager' THEN 'Regional Sales Manager'
+        WHEN 'Area Sales Manager' THEN 'Area Sales Manager'
+        WHEN 'Leader/SPV' THEN 'Leader/SPV'
+        ELSE 'Karyawan'
+      END,
+      CASE
+        WHEN role IN ('Admin', 'Super Admin') THEN 'Super Admin'
+        WHEN role = 'Nasional Sales Manager' THEN 'Nasional Sales Manager'
+        WHEN role = 'Regional Sales Manager' THEN 'Regional Sales Manager'
+        WHEN role = 'Area Sales Manager' THEN 'Area Sales Manager'
+        WHEN role = 'Leader/SPV' THEN 'Leader/SPV'
+        WHEN employee_category = 'SPG Stay' THEN 'SPG/SPB'
+        WHEN employee_category = 'SPG/SMD Mobile' THEN 'SMD'
+        WHEN employee_category IN ('SPG/SPB', 'SMD', 'Event', 'Kolektor', 'Sales Representatif') THEN employee_category
+        ELSE 'Sales Representatif'
+      END,
+      leader_id,
+      area_id,
+      is_active,
+      last_lat,
+      last_lng,
+      last_accuracy,
+      last_gps_at,
+      last_status_label,
+      created_at
+    FROM users;
+    DROP TABLE users;
+    ALTER TABLE users_new RENAME TO users;
+    COMMIT;
+  `);
+  db.pragma('foreign_keys = ON');
 }
 
-const salesCols = db.prepare('PRAGMA table_info(sales_reports)').all() as Array<{ name: string }>;
-if (!salesCols.some((c) => c.name === 'daily_report_id')) {
-  db.exec('ALTER TABLE sales_reports ADD COLUMN daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE');
-}
-if (!salesCols.some((c) => c.name === 'source_type')) {
-  db.exec("ALTER TABLE sales_reports ADD COLUMN source_type TEXT NOT NULL DEFAULT 'direct'");
+ensureColumn('customers', 'area_id', 'INTEGER REFERENCES areas(id) ON DELETE SET NULL');
+ensureColumn('users', 'sub_area_id', 'INTEGER REFERENCES sub_areas(id) ON DELETE SET NULL');
+ensureColumn('customers', 'sub_area_id', 'INTEGER REFERENCES sub_areas(id) ON DELETE SET NULL');
+
+ensureColumn('sales_reports', 'daily_report_id', 'INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE');
+ensureColumn('sales_reports', 'source_type', "TEXT NOT NULL DEFAULT 'direct'");
+ensureColumn('sales_reports', 'area_id', 'INTEGER');
+ensureColumn('sales_reports', 'area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_reports', 'sub_area_id', 'INTEGER');
+ensureColumn('sales_reports', 'sub_area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_reports', 'order_unit', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_reports', 'order_qty', 'INTEGER');
+ensureColumn('sales_reports', 'packs_per_carton', 'INTEGER');
+ensureColumn('sales_reports', 'gramasi_grams', 'REAL');
+
+ensureColumn('attendance_visits', 'area_id', 'INTEGER');
+ensureColumn('attendance_visits', 'area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('attendance_visits', 'sub_area_id', 'INTEGER');
+ensureColumn('attendance_visits', 'sub_area_name', "TEXT NOT NULL DEFAULT ''");
+
+ensureColumn('daily_reports', 'field_notes', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('daily_reports', 'area_id', 'INTEGER');
+ensureColumn('daily_reports', 'area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('daily_reports', 'sub_area_id', 'INTEGER');
+ensureColumn('daily_reports', 'sub_area_name', "TEXT NOT NULL DEFAULT ''");
+
+ensureColumn('sales_rep_reports', 'area_id', 'INTEGER');
+ensureColumn('sales_rep_reports', 'area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_rep_reports', 'sub_area_id', 'INTEGER');
+ensureColumn('sales_rep_reports', 'sub_area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_rep_reports', 'customer_id', 'INTEGER REFERENCES customers(id) ON DELETE SET NULL');
+ensureColumn('sales_rep_reports', 'customer_code', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_rep_reports', 'customer_phone', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_rep_reports', 'customer_address', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_rep_reports', 'customer_area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sales_rep_reports', 'customer_sub_area_name', "TEXT NOT NULL DEFAULT ''");
+
+ensureColumn('collection_reports', 'field_notes', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('collection_reports', 'area_id', 'INTEGER');
+ensureColumn('collection_reports', 'area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('collection_reports', 'sub_area_id', 'INTEGER');
+ensureColumn('collection_reports', 'sub_area_name', "TEXT NOT NULL DEFAULT ''");
+
+ensureColumn('absence_reports', 'area_id', 'INTEGER');
+ensureColumn('absence_reports', 'area_name', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('absence_reports', 'sub_area_id', 'INTEGER');
+ensureColumn('absence_reports', 'sub_area_name', "TEXT NOT NULL DEFAULT ''");
+
+// Migrate pre-existing sales_reports table to ON DELETE SET NULL for product_id
+const salesTableMeta = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sales_reports'")
+  .get() as { sql?: string } | undefined;
+if (salesTableMeta?.sql && salesTableMeta.sql.includes('ON DELETE RESTRICT')) {
+  db.pragma('foreign_keys = OFF');
+  db.exec(`
+    BEGIN TRANSACTION;
+    CREATE TABLE sales_reports_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+      product_sku TEXT NOT NULL,
+      product_name TEXT NOT NULL,
+      product_category TEXT NOT NULL,
+      product_unit TEXT NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_price INTEGER NOT NULL,
+      applied_unit_price INTEGER NOT NULL,
+      total_amount INTEGER NOT NULL,
+      client_name TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      date_key TEXT NOT NULL,
+      reported_at TEXT NOT NULL,
+      daily_report_id INTEGER REFERENCES daily_reports(id) ON DELETE CASCADE,
+      source_type TEXT NOT NULL DEFAULT 'direct',
+      area_id INTEGER,
+      area_name TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO sales_reports_new (
+      id, user_id, product_id, product_sku, product_name, product_category, product_unit,
+      quantity, unit_price, applied_unit_price, total_amount, client_name, notes, date_key, reported_at,
+      daily_report_id, source_type, area_id, area_name
+    )
+    SELECT
+      id, user_id, product_id, product_sku, product_name, product_category, product_unit,
+      quantity, unit_price, applied_unit_price, total_amount, client_name, notes, date_key, reported_at,
+      daily_report_id, source_type, area_id, area_name
+    FROM sales_reports;
+    DROP TABLE sales_reports;
+    ALTER TABLE sales_reports_new RENAME TO sales_reports;
+    CREATE INDEX IF NOT EXISTS idx_sales_date_user ON sales_reports(date_key, user_id);
+    COMMIT;
+  `);
+  db.pragma('foreign_keys = ON');
 }
 
-const dailyCols = db.prepare('PRAGMA table_info(daily_reports)').all() as Array<{ name: string }>;
-if (!dailyCols.some((c) => c.name === 'field_notes')) {
-  db.exec("ALTER TABLE daily_reports ADD COLUMN field_notes TEXT NOT NULL DEFAULT ''");
-}
+ensureColumn('sales_reports', 'transaction_type', "TEXT NOT NULL DEFAULT 'sell_in'");
+ensureColumn('daily_reports', 'transaction_type', "TEXT NOT NULL DEFAULT 'sell_out'");
+ensureColumn('sales_rep_reports', 'transaction_type', "TEXT NOT NULL DEFAULT 'sell_in'");
+db.exec(
+  'CREATE INDEX IF NOT EXISTS idx_sales_tx_date_user ON sales_reports(transaction_type, date_key, user_id)'
+);
 
-const colCols = db.prepare('PRAGMA table_info(collection_reports)').all() as Array<{ name: string }>;
-if (!colCols.some((c) => c.name === 'field_notes')) {
-  db.exec("ALTER TABLE collection_reports ADD COLUMN field_notes TEXT NOT NULL DEFAULT ''");
+// One-time safe backfill of transaction_type for historical reports
+const sellInOutBackfilledRow = db
+  .prepare("SELECT value FROM app_settings WHERE key = 'sell_in_out_backfilled_v1'")
+  .get() as { value: string } | undefined;
+if (!sellInOutBackfilledRow) {
+  const backfillTxTypes = db.transaction(() => {
+    db.exec(`
+      UPDATE sales_reports
+      SET transaction_type = 'sell_out'
+      WHERE source_type IN ('spg_stay', 'event')
+         OR user_id IN (
+           SELECT id FROM users WHERE employee_category IN ('SPG/SPB', 'Event', 'SMD')
+         )
+    `);
+    db.exec(`
+      UPDATE sales_reports
+      SET transaction_type = 'sell_in'
+      WHERE user_id IN (
+        SELECT id FROM users WHERE employee_category = 'Sales Representatif'
+      )
+    `);
+    db.exec(`
+      UPDATE daily_reports
+      SET transaction_type = 'sell_out'
+      WHERE report_type IN ('spg_stay', 'event')
+    `);
+
+    const mobileRows = db
+      .prepare(
+        `SELECT dr.id, dr.sales_items_json, u.employee_category
+         FROM daily_reports dr
+         JOIN users u ON u.id = dr.user_id
+         WHERE dr.report_type = 'spg_mobile'`
+      )
+      .all() as Array<{ id: number; sales_items_json: string; employee_category: string }>;
+    const updDaily = db.prepare(
+      'UPDATE daily_reports SET transaction_type = ?, sales_items_json = ? WHERE id = ?'
+    );
+    for (const row of mobileRows) {
+      let items: Array<Record<string, unknown>> = [];
+      try {
+        const parsed = JSON.parse(row.sales_items_json || '[]');
+        if (Array.isArray(parsed)) items = parsed;
+      } catch {
+        items = [];
+      }
+      if (items.length === 0) {
+        updDaily.run('', '[]', row.id);
+        continue;
+      }
+      const defaultTx = row.employee_category === 'Sales Representatif' ? 'sell_in' : 'sell_out';
+      let hasIn = false;
+      let hasOut = false;
+      const updatedItems = items.map((it) => {
+        const tx =
+          it.transactionType === 'sell_in' || it.transactionType === 'sell_out'
+            ? it.transactionType
+            : defaultTx;
+        if (tx === 'sell_in') hasIn = true;
+        else hasOut = true;
+        return { ...it, transactionType: tx };
+      });
+      const summaryTx = hasIn && hasOut ? 'mixed' : hasIn ? 'sell_in' : 'sell_out';
+      updDaily.run(summaryTx, JSON.stringify(updatedItems), row.id);
+    }
+
+    db.exec(`UPDATE sales_rep_reports SET transaction_type = 'sell_in'`);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('sell_in_out_backfilled_v1', '1')"
+    ).run();
+  });
+  backfillTxTypes();
 }
 
 // Default settings initialization
@@ -307,6 +585,7 @@ const defaultSettings: Record<string, string> = {
   global_target_period: 'bulanan',
   global_target_amount: '50000000',
   global_target_qty: '500',
+  global_target_tons: '0',
   company_logo_filename: '',
   company_logo_updated_at: '',
 };
@@ -316,6 +595,108 @@ const insertSettingStmt = db.prepare(
 );
 for (const [k, v] of Object.entries(defaultSettings)) {
   insertSettingStmt.run(k, v);
+}
+
+// One-time starter areas seed (Admin can edit, deactivate, or delete any area afterwards)
+const seededAreasRow = db
+  .prepare("SELECT value FROM app_settings WHERE key = 'default_areas_seeded'")
+  .get() as { value: string } | undefined;
+if (!seededAreasRow) {
+  const nowIso = new Date().toISOString();
+  const starterAreas = [
+    { code: 'JKT', name: 'Jakarta', description: 'Wilayah operasional DKI Jakarta' },
+    { code: 'BKS', name: 'Bekasi', description: 'Wilayah operasional Bekasi Kota & Kabupaten' },
+    { code: 'BGR', name: 'Bogor', description: 'Wilayah operasional Bogor & sekitarnya' },
+    { code: 'BDG', name: 'Bandung', description: 'Wilayah operasional Bandung Raya' },
+    { code: 'CKR', name: 'Cikarang', description: 'Wilayah operasional Cikarang & Karawang' },
+  ];
+  const insertAreaStmt = db.prepare(
+    `INSERT OR IGNORE INTO areas (code, name, description, is_active, created_at, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?)`
+  );
+  for (const a of starterAreas) {
+    insertAreaStmt.run(a.code, a.name, a.description, nowIso, nowIso);
+  }
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('default_areas_seeded', '1')").run();
+}
+
+export function parseGramasiGrams(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw * 1000) / 1000 : null;
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (/^\d+(?:[.,]\d+)?$/.test(s)) {
+    const n = Number(s.replace(',', '.'));
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) / 1000 : null;
+  }
+  const mKg = /(\d+(?:[.,]\d+)?)\s*(?:kg|kilogram)\b/i.exec(s);
+  if (mKg) {
+    const n = Number(mKg[1].replace(',', '.'));
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 1000 * 1000) / 1000 : null;
+  }
+  const mGr = /(\d+(?:[.,]\d+)?)\s*(?:gr|gram|grm|g)\b/i.exec(s);
+  if (mGr) {
+    const n = Number(mGr[1].replace(',', '.'));
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) / 1000 : null;
+  }
+  return null;
+}
+
+export function resolveProductGramasiGrams(product: {
+  gramasi_grams?: number | null;
+  gramasiGrams?: number | null;
+  category?: string | null;
+  product_category?: string | null;
+  name?: string | null;
+  product_name?: string | null;
+  productName?: string | null;
+}): number | null {
+  const explicit = product.gramasi_grams ?? product.gramasiGrams;
+  if (explicit !== null && explicit !== undefined && Number.isFinite(Number(explicit)) && Number(explicit) > 0) {
+    return Number(explicit);
+  }
+  const cat = product.category ?? product.product_category;
+  const fromCat = parseGramasiGrams(cat);
+  if (fromCat) return fromCat;
+  const nm = product.name ?? product.product_name ?? product.productName;
+  const fromName = parseGramasiGrams(nm);
+  if (fromName) return fromName;
+  return null;
+}
+
+export function gramsToKg(grams: number): number {
+  if (!Number.isFinite(grams) || grams <= 0) return 0;
+  return Math.round((grams / 1000) * 1000) / 1000;
+}
+
+export function gramsToTons(grams: number): number {
+  if (!Number.isFinite(grams) || grams <= 0) return 0;
+  return Math.round((grams / 1_000_000) * 10000) / 10000;
+}
+
+// One-time safe backfill of gramasi_grams for pre-existing products based on category/name
+const gramasiBackfilledRow = db
+  .prepare("SELECT value FROM app_settings WHERE key = 'products_gramasi_backfilled_v1'")
+  .get() as { value: string } | undefined;
+if (!gramasiBackfilledRow) {
+  const existingProds = db
+    .prepare('SELECT id, name, category, gramasi_grams FROM products')
+    .all() as Array<{ id: number; name: string; category: string; gramasi_grams: number | null }>;
+  const updGramasi = db.prepare('UPDATE products SET gramasi_grams = ? WHERE id = ?');
+  const backfillTx = db.transaction(() => {
+    for (const p of existingProds) {
+      if (p.gramasi_grams == null) {
+        const g = parseGramasiGrams(p.category) ?? parseGramasiGrams(p.name);
+        if (g) updGramasi.run(g, p.id);
+      }
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('products_gramasi_backfilled_v1', '1')"
+    ).run();
+  });
+  backfillTx();
 }
 
 // Ephemeral fallback secret per process when SESSION_SECRET env is not set

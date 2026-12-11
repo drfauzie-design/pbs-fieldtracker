@@ -33,7 +33,7 @@ export const AnnouncementBoard: React.FC<AnnouncementBoardProps> = ({
             </h2>
             <p className="text-[11px] text-slate-300">
               {announcements.length > 0
-                ? `${announcements.length} pengumuman aktif dari Admin`
+                ? `${announcements.length} pengumuman aktif dari Super Admin`
                 : 'Belum ada pengumuman aktif saat ini'}
             </p>
           </div>
@@ -47,7 +47,7 @@ export const AnnouncementBoard: React.FC<AnnouncementBoardProps> = ({
         <div className="p-4">
           {announcements.length === 0 ? (
             <p className="text-xs sm:text-sm text-slate-600">
-              Belum ada pengumuman terbaru dari Admin CV. Pangan Berkah Sentosa.
+              Belum ada pengumuman terbaru dari Super Admin CV. Pangan Berkah Sentosa.
             </p>
           ) : (
             <div className="space-y-3">

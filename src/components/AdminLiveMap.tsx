@@ -1,12 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { MapPin, Search } from 'lucide-react';
-import { LightboxPhoto, LivePin } from '../types';
+import { Area, EmployeeCategory, getRoleRank, LightboxPhoto, LivePin, UserRole } from '../types';
 import { formatDateTimeWIB, formatTimeWIB } from '../utils/format';
+
+type MapRoleFilter = 'all' | EmployeeCategory;
 
 interface AdminLiveMapProps {
   pins: LivePin[];
   onOpenPhoto: (photo: LightboxPhoto) => void;
+  areas?: Area[];
+  selectedAreaId?: string;
+  onAreaFilterChange?: (areaId: string) => void;
+  viewerRole?: UserRole;
+  viewerAreaName?: string | null;
 }
 
 function escapeHtml(text: string): string {
@@ -18,26 +25,82 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto }) => {
+export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
+  pins,
+  onOpenPhoto,
+  areas = [],
+  selectedAreaId,
+  onAreaFilterChange,
+  viewerRole = 'Super Admin',
+  viewerAreaName = null,
+}) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const markersByUserIdRef = useRef<Map<number, L.Marker>>(new Map());
 
   const [pinQuery, setPinQuery] = useState('');
-  const [roleFilter, setRoleFilter] = useState<'all' | 'Karyawan' | 'Leader/SPV'>('all');
+  const [roleFilter, setRoleFilter] = useState<MapRoleFilter>('all');
+  const [internalAreaId, setInternalAreaId] = useState('');
+
+  const viewerRank = getRoleRank(viewerRole);
+  const isLeaderViewer = viewerRole === 'Leader/SPV';
+  const effectiveAreaId = selectedAreaId !== undefined ? selectedAreaId : internalAreaId;
+
+  const handleAreaChange = (val: string) => {
+    if (onAreaFilterChange) {
+      onAreaFilterChange(val);
+    } else {
+      setInternalAreaId(val);
+    }
+  };
+
+  const areaOptions = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }>();
+    for (const a of areas) {
+      if (a.isActive || String(a.id) === effectiveAreaId) {
+        map.set(String(a.id), {
+          id: String(a.id),
+          name: `${a.name}${!a.isActive ? ' (Nonaktif)' : ''}`,
+        });
+      }
+    }
+    for (const p of pins) {
+      if (p.areaId && p.areaName && !map.has(String(p.areaId))) {
+        map.set(String(p.areaId), { id: String(p.areaId), name: p.areaName });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [areas, pins, effectiveAreaId]);
 
   const filteredPins = useMemo(() => {
     const q = pinQuery.trim().toLowerCase();
     return pins.filter((p) => {
-      if (roleFilter !== 'all' && p.role !== roleFilter) return false;
+      if (roleFilter !== 'all') {
+        if (
+          roleFilter === 'Leader/SPV' ||
+          roleFilter === 'Area Sales Manager' ||
+          roleFilter === 'Regional Sales Manager'
+        ) {
+          if (p.role !== roleFilter && p.employeeCategory !== roleFilter) return false;
+        } else {
+          if (p.employeeCategory !== roleFilter) return false;
+        }
+      }
+      if (!isLeaderViewer && effectiveAreaId) {
+        if (String(p.areaId || '') !== String(effectiveAreaId)) return false;
+      }
       if (!q) return true;
       return (
         p.fullName.toLowerCase().includes(q) ||
+        (p.employeeCategory || '').toLowerCase().includes(q) ||
+        p.role.toLowerCase().includes(q) ||
         (p.leaderName || '').toLowerCase().includes(q) ||
+        (p.areaName || '').toLowerCase().includes(q) ||
         p.lastStatusLabel.toLowerCase().includes(q)
       );
     });
-  }, [pins, pinQuery, roleFilter]);
+  }, [pins, pinQuery, roleFilter, effectiveAreaId, isLeaderViewer]);
 
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
@@ -70,10 +133,17 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
     if (!map || !group) return;
 
     group.clearLayers();
+    markersByUserIdRef.current.clear();
     const bounds: L.LatLngExpression[] = [];
 
     filteredPins.forEach((pin) => {
-      const bg = pin.role === 'Leader/SPV' ? '#1E3A8A' : '#EA580C';
+      const pinRank = getRoleRank(pin.role);
+      const bg =
+        pinRank >= 3
+          ? '#6D28D9'
+          : pin.role === 'Leader/SPV'
+          ? '#1E3A8A'
+          : '#EA580C';
       const border = pin.checkedInToday ? '#F59E0B' : '#FFFFFF';
       const initials = pin.fullName
         .split(' ')
@@ -92,6 +162,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
       });
 
       const marker = L.marker([pin.lat, pin.lng], { icon });
+      const categoryLabel = pin.employeeCategory || pin.role;
 
       const popupEl = document.createElement('div');
       popupEl.style.minWidth = '220px';
@@ -101,7 +172,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
         <div style="font-family:'Plus Jakarta Sans',sans-serif;color:#0F172A;">
           <div style="font-weight:800;font-size:14px;">${escapeHtml(pin.fullName)}</div>
           <div style="font-size:11px;color:#475569;margin-top:2px;">
-            ${escapeHtml(pin.role)}${pin.leaderName ? ` · SPV: ${escapeHtml(pin.leaderName)}` : ''}
+            ${escapeHtml(categoryLabel)}${pin.areaName ? ` · Area: ${escapeHtml(pin.areaName)}` : ''}${pin.leaderName ? ` · SPV: ${escapeHtml(pin.leaderName)}` : ''}
           </div>
           <div style="margin-top:8px;padding-top:6px;border-top:1px solid #E2E8F0;font-size:12px;">
             <div><strong>Update Terakhir:</strong> ${escapeHtml(formatTimeWIB(pin.lastGpsAt))}</div>
@@ -158,6 +229,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
 
       marker.bindPopup(popupEl);
       marker.addTo(group);
+      markersByUserIdRef.current.set(pin.userId, marker);
       bounds.push([pin.lat, pin.lng]);
     });
 
@@ -171,6 +243,10 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
   const handleFocusPin = (pin: LivePin) => {
     if (mapRef.current) {
       mapRef.current.setView([pin.lat, pin.lng], 16, { animate: true });
+      const marker = markersByUserIdRef.current.get(pin.userId);
+      if (marker) {
+        marker.openPopup();
+      }
     }
   };
 
@@ -178,19 +254,24 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
     <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-900 px-4 py-3 text-white">
         <div className="flex items-center gap-2">
-          <MapPin className="h-5 w-5 text-amber-400" />
+          <MapPin className="h-5 w-5 text-amber-400 shrink-0" />
           <div>
             <h2 className="text-sm sm:text-base font-extrabold">
               Peta Monitoring GPS Real-Time
             </h2>
             <p className="text-xs text-slate-300">
               {filteredPins.length} posisi karyawan aktif ditampilkan (OpenStreetMap)
+              {isLeaderViewer
+                ? ' · Khusus Tim Downline Anda'
+                : viewerRank < 6
+                ? ' · Sesuai Hirarki & Wilayah Pengawasan'
+                : ''}
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-56">
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+          <div className="relative flex-1 min-w-[170px] sm:w-52">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
@@ -202,14 +283,41 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
           </div>
 
           <select
+            aria-label="Filter Peran Lapangan"
             value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value as any)}
+            onChange={(e) => setRoleFilter(e.target.value as MapRoleFilter)}
             className="min-h-[38px] rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-xs font-bold text-white focus:border-orange-500 focus:outline-none"
           >
             <option value="all">Semua Peran</option>
-            <option value="Karyawan">Karyawan</option>
-            <option value="Leader/SPV">Leader/SPV</option>
+            <option value="Sales Representatif">Sales Representatif</option>
+            <option value="SMD">SMD</option>
+            <option value="SPG/SPB">SPG/SPB</option>
+            <option value="Event">Event</option>
+            <option value="Kolektor">Kolektor</option>
+            {viewerRank >= 3 && <option value="Leader/SPV">Leader/SPV</option>}
+            {viewerRank >= 4 && <option value="Area Sales Manager">Area Sales Manager (ASM)</option>}
+            {viewerRank >= 5 && <option value="Regional Sales Manager">Regional Sales Manager (RSM)</option>}
           </select>
+
+          {isLeaderViewer ? (
+            <span className="inline-flex min-h-[38px] items-center rounded-lg border border-blue-500/40 bg-blue-950/70 px-3 text-xs font-bold text-blue-200">
+              {viewerAreaName ? `Area ${viewerAreaName}` : 'Area Wilayah Anda'}
+            </span>
+          ) : (
+            <select
+              aria-label="Filter Area Wilayah"
+              value={effectiveAreaId}
+              onChange={(e) => handleAreaChange(e.target.value)}
+              className="min-h-[38px] rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-xs font-bold text-white focus:border-orange-500 focus:outline-none"
+            >
+              <option value="">Semua Area</option>
+              {areaOptions.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
       </div>
 
@@ -236,10 +344,18 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({ pins, onOpenPhoto })
             >
               <span
                 className={`h-2 w-2 rounded-full ${
-                  pin.role === 'Leader/SPV' ? 'bg-blue-900' : 'bg-orange-600'
+                  getRoleRank(pin.role) >= 3
+                    ? 'bg-violet-700'
+                    : pin.role === 'Leader/SPV'
+                    ? 'bg-blue-900'
+                    : 'bg-orange-600'
                 }`}
               />
-              <span>{pin.fullName}</span>
+              <span>
+                {pin.fullName}
+                {pin.employeeCategory ? ` · ${pin.employeeCategory}` : ''}
+                {pin.areaName ? ` (${pin.areaName})` : ''}
+              </span>
             </button>
           ))}
         </div>

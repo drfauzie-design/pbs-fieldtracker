@@ -67,13 +67,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
             <h1 className="mt-5 text-2xl sm:text-3xl font-extrabold leading-tight tracking-tight text-balance">
               {needsAdminSetup
-                ? 'Aktivasi Akun Admin Utama'
+                ? 'Aktivasi Akun Super Admin'
                 : 'Masuk Portal Karyawan & Monitoring'}
             </h1>
             <p className="mt-3 text-sm leading-relaxed text-slate-300">
               {needsAdminSetup
-                ? 'Buat akun Admin pertama untuk mengelola karyawan lapangan, master produk, target penjualan, dan pemantauan GPS real-time.'
-                : 'Masuk menggunakan Nomor HP dan Kata Sandi yang telah didaftarkan Admin. Tanpa OTP SMS, cepat dan siap digunakan di lapangan.'}
+                ? 'Buat akun Super Admin pertama untuk mengelola karyawan lapangan, struktur hirarki, master produk, target penjualan, dan pemantauan GPS real-time.'
+                : 'Masuk menggunakan Nomor HP dan Kata Sandi yang telah didaftarkan Super Admin. Tanpa OTP SMS, cepat dan siap digunakan di lapangan.'}
             </p>
           </div>
 
@@ -88,7 +88,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         {/* Right Form Panel */}
         <div className="p-6 sm:p-8 lg:col-span-7">
           <h2 className="text-xl font-extrabold text-slate-950">
-            {needsAdminSetup ? 'Registrasi Admin Pertama' : 'Login Nomor HP'}
+            {needsAdminSetup ? 'Registrasi Super Admin Pertama' : 'Login Nomor HP'}
           </h2>
           <p className="mt-1 text-sm text-slate-600">
             {needsAdminSetup
@@ -106,7 +106,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {needsAdminSetup && (
               <div>
                 <label className="block text-sm font-bold text-slate-900">
-                  Nama Lengkap Admin
+                  Nama Lengkap Super Admin
                 </label>
                 <div className="relative mt-1.5">
                   <UserIcon className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
@@ -171,7 +171,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {loading
                 ? 'Memproses...'
                 : needsAdminSetup
-                ? 'Aktifkan Akun Admin & Masuk'
+                ? 'Aktifkan Akun Super Admin & Masuk'
                 : 'Masuk Sekarang'}
             </button>
           </form>

@@ -4,7 +4,7 @@ import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
 import { FieldWorkspace } from './components/FieldWorkspace';
 import { PhotoLightboxModal } from './components/PhotoLightboxModal';
-import { LightboxPhoto, User } from './types';
+import { getRoleRank, LightboxPhoto, User } from './types';
 import { apiFetch, setAuthToken } from './utils/api';
 
 export default function App() {
@@ -69,7 +69,7 @@ export default function App() {
             setUser(loggedInUser);
           }}
         />
-      ) : user.role === 'Admin' ? (
+      ) : getRoleRank(user.role) >= 3 ? (
         <AdminDashboard
           currentUser={user}
           logoUrl={customLogoUrl}
