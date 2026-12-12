@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS public.users (
   leader_id BIGINT REFERENCES public.users(id) ON DELETE SET NULL,
   area_id BIGINT REFERENCES public.areas(id) ON DELETE SET NULL,
   sub_area_id BIGINT REFERENCES public.sub_areas(id) ON DELETE SET NULL,
+  area_ids_json TEXT NOT NULL DEFAULT '[]',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   last_lat DOUBLE PRECISION,
   last_lng DOUBLE PRECISION,
@@ -179,6 +180,7 @@ CREATE TABLE IF NOT EXISTS public.attendance_visits (
   lng DOUBLE PRECISION NOT NULL,
   accuracy DOUBLE PRECISION,
   photo_filename TEXT NOT NULL,
+  photo_url TEXT NOT NULL DEFAULT '',
   area_id BIGINT,
   area_name TEXT NOT NULL DEFAULT '',
   sub_area_id BIGINT,
@@ -186,6 +188,10 @@ CREATE TABLE IF NOT EXISTS public.attendance_visits (
   captured_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Pastikan kolom tambahan tersedia pada database yang sudah ada sebelumnya
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS area_ids_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE public.attendance_visits ADD COLUMN IF NOT EXISTS photo_url TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_attendance_date_user ON public.attendance_visits(date_key, user_id);
 
@@ -458,6 +464,7 @@ GRANT SELECT (
   leader_id,
   area_id,
   sub_area_id,
+  area_ids_json,
   is_active,
   last_lat,
   last_lng,
@@ -473,7 +480,8 @@ GRANT UPDATE (
   last_gps_at,
   last_status_label,
   area_id,
-  sub_area_id
+  sub_area_id,
+  area_ids_json
 ) ON public.users TO anon, authenticated;
 
 REVOKE ALL ON TABLE public.sessions FROM anon, authenticated;
@@ -568,6 +576,7 @@ BEGIN
     a.name AS area_name,
     u.sub_area_id,
     sa.name AS sub_area_name,
+    u.area_ids_json,
     u.is_active
   INTO rec
   FROM public.users u
@@ -589,6 +598,7 @@ BEGIN
     'leaderId', rec.leader_id,
     'areaId', rec.area_id,
     'areaName', rec.area_name,
+    'areaIds', COALESCE(rec.area_ids_json::jsonb, '[]'::jsonb),
     'subAreaId', rec.sub_area_id,
     'subAreaName', rec.sub_area_name,
     'isActive', rec.is_active
@@ -783,7 +793,8 @@ CREATE OR REPLACE FUNCTION public.app_create_user(
   p_employee_category TEXT,
   p_leader_id BIGINT DEFAULT NULL,
   p_area_id BIGINT DEFAULT NULL,
-  p_sub_area_id BIGINT DEFAULT NULL
+  p_sub_area_id BIGINT DEFAULT NULL,
+  p_area_ids_json TEXT DEFAULT '[]'
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -828,6 +839,7 @@ BEGIN
     leader_id,
     area_id,
     sub_area_id,
+    area_ids_json,
     is_active
   )
   VALUES (
@@ -840,6 +852,7 @@ BEGIN
     p_leader_id,
     p_area_id,
     CASE WHEN p_role = 'Super Admin' THEN NULL ELSE p_sub_area_id END,
+    COALESCE(NULLIF(trim(p_area_ids_json), ''), '[]'),
     TRUE
   )
   RETURNING id INTO v_new_id;
@@ -862,7 +875,8 @@ CREATE OR REPLACE FUNCTION public.app_update_user(
   p_clear_area BOOLEAN DEFAULT FALSE,
   p_sub_area_id BIGINT DEFAULT NULL,
   p_clear_sub_area BOOLEAN DEFAULT FALSE,
-  p_is_active BOOLEAN DEFAULT NULL
+  p_is_active BOOLEAN DEFAULT NULL,
+  p_area_ids_json TEXT DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -880,6 +894,7 @@ DECLARE
   v_new_leader BIGINT;
   v_new_area BIGINT;
   v_new_sub_area BIGINT;
+  v_new_area_ids TEXT;
   v_new_active BOOLEAN;
   v_new_hash TEXT;
 BEGIN
@@ -925,6 +940,7 @@ BEGIN
     WHEN p_clear_sub_area THEN NULL
     ELSE COALESCE(p_sub_area_id, v_existing.sub_area_id)
   END;
+  v_new_area_ids := COALESCE(NULLIF(trim(p_area_ids_json), ''), v_existing.area_ids_json);
   v_new_active := COALESCE(p_is_active, v_existing.is_active);
 
   IF p_password IS NOT NULL AND char_length(p_password) > 0 THEN
@@ -947,6 +963,7 @@ BEGIN
     leader_id = v_new_leader,
     area_id = v_new_area,
     sub_area_id = v_new_sub_area,
+    area_ids_json = v_new_area_ids,
     is_active = v_new_active
   WHERE id = p_target_user_id;
 
@@ -963,5 +980,35 @@ GRANT EXECUTE ON FUNCTION public.app_bootstrap_admin(TEXT, TEXT, TEXT) TO anon, 
 GRANT EXECUTE ON FUNCTION public.app_login(TEXT, TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.app_verify_session(TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.app_logout(TEXT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.app_create_user(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, BIGINT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.app_update_user(TEXT, BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BOOLEAN, BIGINT, BOOLEAN, BIGINT, BOOLEAN, BOOLEAN) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.app_create_user(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, BIGINT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.app_update_user(TEXT, BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BOOLEAN, BIGINT, BOOLEAN, BIGINT, BOOLEAN, BOOLEAN, TEXT) TO anon, authenticated;
+
+-- ==================== 10. SUPABASE REALTIME UNTUK DASHBOARD MONITORING ====================
+DO $$
+DECLARE
+  rt_tbl TEXT;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    FOREACH rt_tbl IN ARRAY ARRAY[
+      'attendance_visits',
+      'daily_reports',
+      'sales_reports',
+      'sales_rep_reports',
+      'collection_reports',
+      'absence_reports',
+      'report_attachments'
+    ]
+    LOOP
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_publication_tables
+        WHERE pubname = 'supabase_realtime'
+          AND schemaname = 'public'
+          AND tablename = rt_tbl
+      ) THEN
+        EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I;', rt_tbl);
+      END IF;
+    END LOOP;
+  END IF;
+END
+$$;

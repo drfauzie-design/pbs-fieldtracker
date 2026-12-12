@@ -109,6 +109,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   }>({ open: false, target: 'stay_activity', title: '', label: '' });
 
   // ===== 1. SPG/SPB STAY STATE =====
+  const [stayActivityKind, setStayActivityKind] = useState<'selling' | 'sampling' | 'display'>('selling');
   const [stayOutlet, setStayOutlet] = useState('');
   const [stayNotes, setStayNotes] = useState('');
   const [stayFieldNotes, setStayFieldNotes] = useState('');
@@ -357,8 +358,13 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         };
       });
 
-    if (validItems.length === 0) {
-      onFeedback({ type: 'err', text: 'Pilih minimal 1 produk terjual dengan Qty minimal 1.' });
+    const isNonSelling = stayActivityKind === 'sampling' || stayActivityKind === 'display';
+
+    if (validItems.length === 0 && !isNonSelling && !stayNotes.trim() && !stayFieldNotes.trim() && stayPhotos.length === 0) {
+      onFeedback({
+        type: 'err',
+        text: 'Mohon isi catatan kegiatan / foto dokumentasi jika laporan tanpa produk terjual (Sampling / Event / Icip-icip Rp 0).',
+      });
       return;
     }
 
@@ -367,12 +373,25 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       pos = await refreshPosition().catch(() => null);
     }
 
+    const activityPrefix =
+      stayActivityKind === 'sampling'
+        ? '[Sampling / Icip-icip]'
+        : stayActivityKind === 'display'
+        ? '[Display & Cek Stok]'
+        : '';
+    const finalNotes = [activityPrefix, stayNotes.trim()].filter(Boolean).join(' ');
+
+    const labelText =
+      validItems.length > 0
+        ? `Laporan SPG/SPB (${validItems.length} item · ${formatRupiah(stayTotals.totalAmount)})`
+        : `Laporan SPG/SPB: ${stayActivityKind === 'sampling' ? 'Sampling (Icip-icip)' : 'Display / Kegiatan'} (Rp 0)`;
+
     await dispatchDailyReport(
       {
         reportType: 'spg_stay',
         transactionType: 'sell_out',
-        clientName: stayOutlet.trim() || 'Outlet / Stand SPG/SPB',
-        notes: stayNotes.trim(),
+        clientName: stayOutlet.trim() || (stayActivityKind === 'sampling' ? 'Stand Sampling / Icip-icip' : 'Outlet / Stand SPG/SPB'),
+        notes: finalNotes,
         fieldNotes: stayFieldNotes.trim(),
         items: validItems,
         activityPhotos: stayPhotos,
@@ -381,7 +400,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         accuracy: pos?.accuracy ?? null,
         reportedAt: new Date().toISOString(),
       },
-      `Laporan SPG/SPB (${validItems.length} item · ${formatRupiah(stayTotals.totalAmount)})`,
+      labelText,
       () => {
         setStayNotes('');
         setStayFieldNotes('');
@@ -443,6 +462,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
           transactionType: txType,
         };
       });
+
+    if (validItems.length === 0 && !mobNotes.trim() && !mobOfferNotes.trim() && !mobFieldNotes.trim() && mobPhotos.length === 0) {
+      onFeedback({ type: 'err', text: 'Mohon isi catatan / foto dokumentasi jika laporan tanpa produk terjual (Sampling / Kunjungan / Icip-icip Rp 0).' });
+      return;
+    }
 
     await dispatchDailyReport(
       {
@@ -854,6 +878,61 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               </div>
 
               <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
+                  Jenis Kegiatan SPG/SPB
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStayActivityKind('selling')}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl p-3 text-xs font-extrabold border transition ${
+                      stayActivityKind === 'selling'
+                        ? 'border-orange-600 bg-orange-50 text-orange-950 ring-2 ring-orange-500'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>Penjualan Stand (Sell Out)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStayActivityKind('sampling')}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl p-3 text-xs font-extrabold border transition ${
+                      stayActivityKind === 'sampling'
+                        ? 'border-amber-600 bg-amber-50 text-amber-950 ring-2 ring-amber-500'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>Event / Sampling (Icip-icip) Rp 0</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStayActivityKind('display')}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl p-3 text-xs font-extrabold border transition ${
+                      stayActivityKind === 'display'
+                        ? 'border-blue-600 bg-blue-50 text-blue-950 ring-2 ring-blue-500'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>Display &amp; Cek Stok Rp 0</span>
+                  </button>
+                </div>
+              </div>
+
+              {stayActivityKind !== 'selling' && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 flex items-start gap-2.5">
+                  <span className="text-base leading-none">✨</span>
+                  <div>
+                    <strong className="font-extrabold block">
+                      Mode {stayActivityKind === 'sampling' ? 'Event / Sampling (Icip-icip)' : 'Display & Cek Stok'} (Penjualan Rp 0):
+                    </strong>
+                    <span>
+                      Input produk terjual bersifat opsional. Anda dapat langsung mengirim laporan dengan melampirkan foto dokumentasi serta respon konsumen/outlet di catatan lapangan di bawah.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div>
                 <label className="block text-sm font-bold text-slate-900">
                   Nama Outlet / Lokasi Stand
                 </label>
@@ -869,7 +948,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-sm font-bold text-slate-900">
-                    Daftar Produk Terjual (Multi-Item)
+                    Daftar Produk Terjual (Multi-Item) {stayActivityKind !== 'selling' ? '(Opsional)' : ''}
                   </span>
                   <span className="font-mono text-xs font-bold text-orange-700">
                     {stayTotals.totalQty} pack
@@ -961,7 +1040,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
               <button
                 type="submit"
-                disabled={submitting || products.length === 0}
+                disabled={submitting}
                 className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
               >
                 <Send className="h-4 w-4" />

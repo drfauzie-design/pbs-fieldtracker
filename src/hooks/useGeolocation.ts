@@ -44,16 +44,37 @@ export function useGeolocation(enabled: boolean, autoPingEnabled: boolean) {
   }, []);
 
   const refreshPosition = useCallback((): Promise<GpsPosition> => {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
       if (typeof navigator === 'undefined' || !navigator.geolocation) {
         setStatus('unavailable');
         setErrorMessage('Perangkat/browser ini tidak mendukung GPS.');
-        reject(new Error('GPS tidak didukung oleh perangkat.'));
+        if (latestPosRef.current) {
+          resolve(latestPosRef.current);
+        } else {
+          resolve({ lat: 0, lng: 0, accuracy: null, updatedAt: new Date().toISOString() });
+        }
         return;
       }
+
       setStatus((prev) => (prev === 'active' ? 'active' : 'locating'));
+      let resolved = false;
+
+      const fallbackTimer = setTimeout(() => {
+        if (!resolved) {
+          resolved = true;
+          if (latestPosRef.current) {
+            resolve(latestPosRef.current);
+          } else {
+            resolve({ lat: 0, lng: 0, accuracy: null, updatedAt: new Date().toISOString() });
+          }
+        }
+      }, 10000);
+
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          if (resolved) return;
+          resolved = true;
+          clearTimeout(fallbackTimer);
           const next: GpsPosition = {
             lat: Number(pos.coords.latitude.toFixed(6)),
             lng: Number(pos.coords.longitude.toFixed(6)),
@@ -67,14 +88,17 @@ export function useGeolocation(enabled: boolean, autoPingEnabled: boolean) {
           resolve(next);
         },
         (err) => {
+          if (resolved) return;
+          resolved = true;
+          clearTimeout(fallbackTimer);
           handleError(err);
           if (latestPosRef.current) {
             resolve(latestPosRef.current);
           } else {
-            reject(new Error('Gagal mengambil koordinat GPS.'));
+            resolve({ lat: 0, lng: 0, accuracy: null, updatedAt: new Date().toISOString() });
           }
         },
-        { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 }
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
       );
     });
   }, [handleError]);
@@ -91,8 +115,8 @@ export function useGeolocation(enabled: boolean, autoPingEnabled: boolean) {
     setStatus('locating');
     const watchId = navigator.geolocation.watchPosition(handleSuccess, handleError, {
       enableHighAccuracy: true,
-      timeout: 15000,
-      maximumAge: 10000,
+      timeout: 10000,
+      maximumAge: 60000,
     });
 
     return () => {

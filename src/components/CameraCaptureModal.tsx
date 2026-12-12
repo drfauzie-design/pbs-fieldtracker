@@ -114,15 +114,19 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
   const handleImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        stampImageOnCanvas(img, img.naturalWidth, img.naturalHeight);
-      };
-      img.src = String(reader.result || '');
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
     };
-    reader.readAsDataURL(file);
+    img.onload = () => {
+      try {
+        stampImageOnCanvas(img, img.naturalWidth, img.naturalHeight);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.src = objectUrl;
     e.target.value = '';
   };
 

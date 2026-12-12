@@ -60,7 +60,10 @@ export function gramsToTons(grams: number): number {
   return Math.round((grams / 1_000_000) * 10000) / 10000;
 }
 
-export async function uploadDataUrlToStorage(dataUrl: string, folder = 'visit-photos'): Promise<string> {
+export async function uploadDataUrlWithPublicUrl(
+  dataUrl: string,
+  folder = 'visit-photos'
+): Promise<{ storagePath: string; publicUrl: string }> {
   const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(
     String(dataUrl || '').trim()
   );
@@ -81,25 +84,40 @@ export async function uploadDataUrlToStorage(dataUrl: string, folder = 'visit-ph
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const rand = Math.random().toString(16).slice(2, 10);
-  const filename = `${folder}/photo_${stamp}_${rand}.${ext}`;
+  const storagePath = `${folder}/photo_${stamp}_${rand}.${ext}`;
 
   const supabase = getSupabaseClient();
-  const { error } = await supabase.storage.from('photos').upload(filename, bytes, {
+  const { error } = await supabase.storage.from('photos').upload(storagePath, bytes, {
     contentType: `image/${ext === 'jpg' ? 'jpeg' : ext}`,
+    cacheControl: '3600',
     upsert: false,
   });
   if (error) {
     throw new Error(error.message || 'Gagal mengunggah foto ke Storage Supabase.');
   }
-  return filename;
+
+  const { data: pubData } = supabase.storage.from('photos').getPublicUrl(storagePath);
+  const publicUrl = pubData?.publicUrl ? String(pubData.publicUrl).trim() : '';
+  if (!publicUrl || !/^https?:\/\//i.test(publicUrl)) {
+    throw new Error('Gagal mendapatkan URL publik foto dari bucket Storage "photos".');
+  }
+
+  return { storagePath, publicUrl };
+}
+
+export async function uploadDataUrlToStorage(dataUrl: string, folder = 'visit-photos'): Promise<string> {
+  const { storagePath } = await uploadDataUrlWithPublicUrl(dataUrl, folder);
+  return storagePath;
 }
 
 export function resolveStorageUrl(pathOrFilename: string): string {
   if (!pathOrFilename) return '';
-  if (pathOrFilename.startsWith('http://') || pathOrFilename.startsWith('https://')) {
-    return pathOrFilename;
+  const trimmed = String(pathOrFilename).trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('data:')) {
+    return trimmed;
   }
-  const normalized = pathOrFilename.includes('/') ? pathOrFilename : `visit-photos/${pathOrFilename}`;
+  const normalized = trimmed.includes('/') ? trimmed : `visit-photos/${trimmed}`;
   const supabase = getSupabaseClient();
   const { data } = supabase.storage.from('photos').getPublicUrl(normalized);
   return data.publicUrl;

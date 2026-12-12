@@ -64,9 +64,12 @@ import { SalesRepPanel } from './SalesRepPanel';
 import { TargetEvaluationPanel } from './TargetEvaluationPanel';
 import { WhatsAppReportPanel } from './WhatsAppReportPanel';
 
+import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
+
 interface FieldWorkspaceProps {
   user: User;
   onOpenPhoto: (photo: LightboxPhoto) => void;
+  onAttendanceRecorded?: () => void;
 }
 
 type FieldTab = 'home' | 'report' | 'absence' | 'team' | 'history';
@@ -86,7 +89,11 @@ function quickReportLabel(cat?: EmployeeCategory): string {
   return 'Laporan Kerja →';
 }
 
-export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhoto }) => {
+export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
+  user,
+  onOpenPhoto,
+  onAttendanceRecorded,
+}) => {
   const isLeader = user.role === 'Leader/SPV';
   const [activeTab, setActiveTab] = useState<FieldTab>('home');
   const [leaderPreviewCategory, setLeaderPreviewCategory] = useState<EmployeeCategory>(
@@ -229,11 +236,57 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
     };
     refreshLeaderPins();
     const timer = window.setInterval(refreshLeaderPins, 30000);
+
+    let realtimeDebounce: number | null = null;
+    let channel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null = null;
+    const scheduleRefresh = () => {
+      if (realtimeDebounce !== null) window.clearTimeout(realtimeDebounce);
+      realtimeDebounce = window.setTimeout(() => {
+        if (!cancelled) {
+          void refreshLeaderPins();
+          void loadWorkspaceData();
+        }
+      }, 350);
+    };
+
+    if (isSupabaseConfigured()) {
+      try {
+        const supabase = getSupabaseClient();
+        channel = supabase
+          .channel(`pbs-leader-team-${user.id}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'attendance_visits' },
+            scheduleRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'daily_reports' },
+            scheduleRefresh
+          )
+          .subscribe();
+      } catch {
+        // Ignore realtime init failure and rely on 30s polling
+      }
+    }
+
+    const onLocalUpdate = () => scheduleRefresh();
+    window.addEventListener('pbs:monitoring-updated', onLocalUpdate);
+
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.removeEventListener('pbs:monitoring-updated', onLocalUpdate);
+      if (realtimeDebounce !== null) window.clearTimeout(realtimeDebounce);
+      if (channel && isSupabaseConfigured()) {
+        try {
+          void getSupabaseClient().removeChannel(channel);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
     };
-  }, [isLeader, activeTab]);
+  }, [isLeader, activeTab, user.id, loadWorkspaceData]);
 
   const offline = useOfflineQueue(user.id, loadWorkspaceData);
 
@@ -326,6 +379,12 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({ user, onOpenPhot
               : 'Check-Out berhasil dicatat dengan foto GPS berstempel!',
         });
         await loadWorkspaceData();
+        onAttendanceRecorded?.();
+        window.dispatchEvent(
+          new CustomEvent('pbs:monitoring-updated', {
+            detail: { source: 'field-workspace', recordType: purpose },
+          })
+        );
       }
     } catch (err: any) {
       if (!err?.status) {

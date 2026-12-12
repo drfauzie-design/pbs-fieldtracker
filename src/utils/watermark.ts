@@ -8,7 +8,8 @@ export function stampCanvasWithWatermark(
   activityLabel: string,
   gpsPosition: GpsPosition | null
 ): { dataUrl: string; capturedAt: string } {
-  const maxWidth = 1080;
+  // Constrain to maximum 960px width to keep performance smooth and data URL payload light (<150KB)
+  const maxWidth = 960;
   const scale = srcWidth > maxWidth ? maxWidth / srcWidth : 1;
   const w = Math.max(1, Math.round(srcWidth * scale));
   const h = Math.max(1, Math.round(srcHeight * scale));
@@ -43,7 +44,7 @@ export function stampCanvasWithWatermark(
       }`
     : 'GPS: Koordinat sedang diperbarui';
 
-  const barHeight = Math.max(96, Math.round(h * 0.16));
+  const barHeight = Math.max(90, Math.round(h * 0.16));
   ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
   ctx.fillRect(0, h - barHeight, w, barHeight);
 
@@ -51,7 +52,7 @@ export function stampCanvasWithWatermark(
   ctx.fillRect(0, h - barHeight, w, 4);
 
   const padX = Math.round(w * 0.03);
-  const baseFontSize = Math.max(14, Math.round(w * 0.022));
+  const baseFontSize = Math.max(13, Math.round(w * 0.022));
 
   ctx.fillStyle = '#F59E0B';
   ctx.font = `700 ${baseFontSize}px "Plus Jakarta Sans", sans-serif`;
@@ -74,7 +75,7 @@ export function stampCanvasWithWatermark(
   );
 
   return {
-    dataUrl: canvas.toDataURL('image/jpeg', 0.82),
+    dataUrl: canvas.toDataURL('image/jpeg', 0.76),
     capturedAt: iso,
   };
 }
@@ -86,29 +87,29 @@ export function stampImageFileWithWatermark(
   gpsPosition: GpsPosition | null
 ): Promise<{ dataUrl: string; capturedAt: string }> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Format gambar tidak valid.'));
-      img.onload = () => {
-        try {
-          resolve(
-            stampCanvasWithWatermark(
-              img,
-              img.naturalWidth,
-              img.naturalHeight,
-              userName,
-              activityLabel,
-              gpsPosition
-            )
-          );
-        } catch (err) {
-          reject(err);
-        }
-      };
-      img.src = String(reader.result || '');
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Format gambar tidak valid.'));
     };
-    reader.readAsDataURL(file);
+    img.onload = () => {
+      try {
+        const result = stampCanvasWithWatermark(
+          img,
+          img.naturalWidth,
+          img.naturalHeight,
+          userName,
+          activityLabel,
+          gpsPosition
+        );
+        URL.revokeObjectURL(objectUrl);
+        resolve(result);
+      } catch (err) {
+        URL.revokeObjectURL(objectUrl);
+        reject(err);
+      }
+    };
+    img.src = objectUrl;
   });
 }

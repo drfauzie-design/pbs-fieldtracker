@@ -193,6 +193,7 @@ export interface User {
   leaderName?: string | null;
   areaId?: number | null;
   areaName?: string | null;
+  areaIds?: number[];
   subAreaId?: number | null;
   subAreaName?: string | null;
   isActive: boolean;

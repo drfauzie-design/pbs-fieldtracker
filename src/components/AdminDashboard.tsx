@@ -71,6 +71,7 @@ import {
   WhatsAppStoreDetailMode,
 } from '../types';
 import { apiFetch, getAuthToken } from '../utils/api';
+import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
 import {
   calculatePoLineItemWeightGrams,
   detectQuickPeriodMode,
@@ -275,7 +276,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [uRole, setURole] = useState<UserRole>('Karyawan');
   const [uCategory, setUCategory] = useState<EmployeeCategory>('Sales Representatif');
   const [uLeaderId, setULeaderId] = useState('');
-  const [uAreaId, setUAreaId] = useState('');
+  const [uAreaIds, setUAreaIds] = useState<string[]>([]);
   const [uSubAreaId, setUSubAreaId] = useState('');
   const [showQuickAreaInput, setShowQuickAreaInput] = useState(false);
   const [quickAreaName, setQuickAreaName] = useState('');
@@ -387,8 +388,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [savingLogo, setSavingLogo] = useState(false);
   const logoFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const loadMonitoring = useCallback(async () => {
-    setLoadingMonitoring(true);
+  const loadMonitoring = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
+    if (!silent) {
+      setLoadingMonitoring(true);
+    }
     try {
       const params = new URLSearchParams({
         startDate,
@@ -408,9 +412,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       );
       setMonitoring(data);
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err.message || 'Gagal memuat data monitoring.' });
+      if (!silent) {
+        setFeedback({ type: 'err', text: err.message || 'Gagal memuat data monitoring.' });
+      }
     } finally {
-      setLoadingMonitoring(false);
+      if (!silent) {
+        setLoadingMonitoring(false);
+      }
     }
   }, [
     startDate,
@@ -533,14 +541,94 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     loadAdminMasterData();
   }, [loadAdminMasterData]);
 
-  // Auto refresh live map every 30s on Monitoring tab
+  // Auto refresh live map & monitoring every 30s + immediately when returning to Monitoring tab
   useEffect(() => {
     if (activeTab !== 'monitoring') return;
-    const timer = setInterval(() => {
-      loadMonitoring();
+    void loadMonitoring({ silent: true });
+    const timer = window.setInterval(() => {
+      void loadMonitoring({ silent: true });
     }, 30000);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [activeTab, loadMonitoring]);
+
+  // Supabase Realtime subscription + local event invalidation so Check-In/Check-Out photos appear immediately
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const triggerSilentRefresh = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        void loadMonitoring({ silent: true });
+      }, 300);
+    };
+
+    const handleLocalUpdate = () => {
+      triggerSilentRefresh();
+    };
+    window.addEventListener('pbs:monitoring-updated', handleLocalUpdate);
+
+    let channel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null = null;
+    if (isSupabaseConfigured()) {
+      try {
+        const supabase = getSupabaseClient();
+        channel = supabase
+          .channel(`pbs-monitoring-realtime-${currentUser.id}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'attendance_visits' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'daily_reports' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'sales_reports' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'sales_rep_reports' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'collection_reports' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'absence_reports' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'report_attachments' },
+            triggerSilentRefresh
+          )
+          .subscribe();
+      } catch {
+        // Fallback to 30s polling if realtime channel is unavailable
+      }
+    }
+
+    return () => {
+      window.removeEventListener('pbs:monitoring-updated', handleLocalUpdate);
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      if (channel && isSupabaseConfigured()) {
+        try {
+          void getSupabaseClient().removeChannel(channel);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [currentUser.id, loadMonitoring]);
 
   const activeQuickPeriod: QuickPeriodMode = useMemo(
     () => detectQuickPeriodMode(draftStartDate, draftEndDate, todayKey),
@@ -593,9 +681,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [effectiveSubAreas, filterAreaId]);
 
   const userModalSubAreaCandidates = useMemo(() => {
-    if (!uAreaId) return [];
-    return subAreas.filter((sa) => String(sa.areaId) === String(uAreaId));
-  }, [subAreas, uAreaId]);
+    if (!uAreaIds || uAreaIds.length === 0) return [];
+    return subAreas.filter((sa) => uAreaIds.includes(String(sa.areaId)));
+  }, [subAreas, uAreaIds]);
 
   const customerModalSubAreaCandidates = useMemo(() => {
     if (!cAreaId) return [];
@@ -1047,12 +1135,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return str;
     };
 
+    const formatPhotoLink = (url?: string | null) => {
+      if (!url) return '';
+      if (/^https?:\/\//i.test(url) || url.startsWith('data:')) return url;
+      return `${origin}${url.startsWith('/') ? '' : '/'}${url}`;
+    };
+
     const rows: string[] = [];
 
     for (const r of records) {
       const mapsUrl = `https://www.google.com/maps?q=${r.lat},${r.lng}`;
-      const adminAttLinks = (r.adminAttachments || []).map((a) => `${origin}${a.photoUrl}`);
-      const photoCombined = [r.photoUrl ? `${origin}${r.photoUrl}` : '', ...adminAttLinks]
+      const adminAttLinks = (r.adminAttachments || []).map((a) => formatPhotoLink(a.photoUrl));
+      const photoCombined = [formatPhotoLink(r.photoUrl), ...adminAttLinks]
         .filter(Boolean)
         .join(' | ');
       const stMeta = resolveStoreMeta(null, r.clientName);
@@ -1092,8 +1186,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           0,
           `${r.lat}, ${r.lng}`,
           mapsUrl,
-          r.checkInPhotoUrl ? `${origin}${r.checkInPhotoUrl}` : '-',
-          r.checkOutPhotoUrl ? `${origin}${r.checkOutPhotoUrl}` : '-',
+          formatPhotoLink(r.checkInPhotoUrl) || '-',
+          formatPhotoLink(r.checkOutPhotoUrl) || '-',
           photoCombined || '-',
           stMeta?.customerCode || '-',
           stMeta?.totalAmount ?? 0,
@@ -1130,9 +1224,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               .join(' | ')
           : dr.notes || '-';
       const photoLinks = [
-        ...dr.photos.map((p) => `${origin}${p.photoUrl}`),
-        ...(dr.adminAttachments || []).map((a) => `${origin}${a.photoUrl}`),
+        ...dr.photos.map((p) => formatPhotoLink(p.photoUrl)),
+        ...(dr.adminAttachments || []).map((a) => formatPhotoLink(a.photoUrl)),
       ]
+        .filter(Boolean)
         .join(' | ') || '-';
 
       const drTxLabel =
@@ -1229,9 +1324,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )
           : 0;
       const photoLinks = [
-        ...sr.photos.map((p) => `${origin}${p.photoUrl}`),
-        ...(sr.adminAttachments || []).map((a) => `${origin}${a.photoUrl}`),
+        ...sr.photos.map((p) => formatPhotoLink(p.photoUrl)),
+        ...(sr.adminAttachments || []).map((a) => formatPhotoLink(a.photoUrl)),
       ]
+        .filter(Boolean)
         .join(' | ') || '-';
       const srStoreName = sr.subType === 'noo' ? sr.outletName : sr.clientName;
       const stMeta = resolveStoreMeta(sr.customerId, srStoreName);
@@ -1289,8 +1385,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const hasGps = cr.lat !== null && cr.lng !== null;
       const mapsUrl = hasGps ? `https://www.google.com/maps?q=${cr.lat},${cr.lng}` : '-';
       const photoLinks = [
-        cr.photoUrl ? `${origin}${cr.photoUrl}` : '',
-        ...(cr.adminAttachments || []).map((a) => `${origin}${a.photoUrl}`),
+        formatPhotoLink(cr.photoUrl),
+        ...(cr.adminAttachments || []).map((a) => formatPhotoLink(a.photoUrl)),
       ]
         .filter(Boolean)
         .join(' | ') || '-';
@@ -1344,8 +1440,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const hasGps = ab.lat !== null && ab.lng !== null;
       const mapsUrl = hasGps ? `https://www.google.com/maps?q=${ab.lat},${ab.lng}` : '-';
       const photoLinks = [
-        ab.photoUrl ? `${origin}${ab.photoUrl}` : '',
-        ...(ab.adminAttachments || []).map((a) => `${origin}${a.photoUrl}`),
+        formatPhotoLink(ab.photoUrl),
+        ...(ab.adminAttachments || []).map((a) => formatPhotoLink(a.photoUrl)),
       ]
         .filter(Boolean)
         .join(' | ') || '-';
@@ -1769,7 +1865,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleDeleteArea = (area: Area) => {
-    const userCount = users.filter((u) => u.areaId === area.id).length;
+    const userCount = users.filter((u) => u.areaId === area.id || (u.areaIds && u.areaIds.includes(area.id))).length;
     const custCount = customers.filter((c) => c.areaId === area.id).length;
     const subCount = subAreas.filter((sa) => sa.areaId === area.id).length;
     if (userCount > 0 || custCount > 0 || subCount > 0) {
@@ -1908,7 +2004,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }),
       });
       await loadAdminMasterData();
-      setUAreaId(String(res.area.id));
+      setUAreaIds((prev) => Array.from(new Set([...prev, String(res.area.id)])));
       setUSubAreaId('');
       setQuickAreaName('');
       setShowQuickAreaInput(false);
@@ -1932,7 +2028,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setURole('Karyawan');
     setUCategory('Sales Representatif');
     setULeaderId('');
-    setUAreaId('');
+    setUAreaIds([]);
     setUSubAreaId('');
     setShowQuickAreaInput(false);
     setQuickAreaName('');
@@ -1948,7 +2044,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setURole(u.role);
     setUCategory(u.employeeCategory || getDefaultCategoryForRole(u.role));
     setULeaderId(u.leaderId ? String(u.leaderId) : '');
-    setUAreaId(u.areaId ? String(u.areaId) : '');
+    setUAreaIds(u.areaIds ? u.areaIds.map(String) : (u.areaId ? [String(u.areaId)] : []));
     setUSubAreaId(u.subAreaId ? String(u.subAreaId) : '');
     setShowQuickAreaInput(false);
     setQuickAreaName('');
@@ -1964,8 +2060,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       uRole === 'Karyawan' ? uCategory : getDefaultCategoryForRole(uRole);
     const resolvedLeaderId =
       getRoleRank(uRole) < 5 && uLeaderId ? Number(uLeaderId) : null;
-    const resolvedAreaId =
-      uRole !== 'Super Admin' && uAreaId ? Number(uAreaId) : null;
+    const resolvedAreaIds = uRole !== 'Super Admin' ? uAreaIds.map(Number) : [];
+    if (uRole !== 'Super Admin' && getRoleRank(uRole) <= 3 && resolvedAreaIds.length === 0) {
+      setFeedback({ type: 'err', text: 'Pilih minimal satu area penugasan untuk karyawan.' });
+      setSavingUser(false);
+      return;
+    }
+    const resolvedAreaId = resolvedAreaIds[0] || null;
     const resolvedSubAreaId =
       resolvedAreaId && uSubAreaId ? Number(uSubAreaId) : null;
     try {
@@ -1980,6 +2081,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             employeeCategory: resolvedCategory,
             leaderId: resolvedLeaderId,
             areaId: resolvedAreaId,
+            areaIds: resolvedAreaIds,
             subAreaId: resolvedSubAreaId,
             isActive: uActive,
           }),
@@ -1996,6 +2098,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             employeeCategory: resolvedCategory,
             leaderId: resolvedLeaderId,
             areaId: resolvedAreaId,
+            areaIds: resolvedAreaIds,
             subAreaId: resolvedSubAreaId,
           }),
         });
@@ -5047,22 +5150,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-3 text-xs space-y-1">
-                      {u.areaName ? (
-                        <div className="flex flex-wrap items-center gap-1">
-                          <span className="inline-block rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 font-bold text-blue-900">
-                            {u.areaName}
-                          </span>
-                          {u.subAreaName && (
-                            <span className="inline-block rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 font-bold text-indigo-900">
-                              {u.subAreaName}
-                            </span>
-                          )}
-                        </div>
-                      ) : u.role === 'Super Admin' ? (
-                        <span className="text-slate-500 font-semibold">Semua Wilayah</span>
-                      ) : (
-                        <span className="text-amber-700 italic font-medium">Belum Ditugaskan</span>
-                      )}
+                      {(() => {
+                        const areaList = (u.areaIds && u.areaIds.length > 0)
+                          ? u.areaIds.map((id) => areas.find((a) => a.id === id)?.name || (id === u.areaId ? u.areaName : null)).filter(Boolean) as string[]
+                          : (u.areaName ? [u.areaName] : []);
+
+                        if (areaList.length > 0) {
+                          return (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {areaList.map((an, i) => (
+                                <span key={i} className="inline-block rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 font-bold text-blue-900">
+                                  {an}
+                                </span>
+                              ))}
+                              {u.subAreaName && (
+                                <span className="inline-block rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 font-bold text-indigo-900">
+                                  {u.subAreaName}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        if (u.role === 'Super Admin') {
+                          return <span className="text-slate-500 font-semibold">Semua Wilayah</span>;
+                        }
+                        return <span className="text-amber-700 italic font-medium">Belum Ditugaskan</span>;
+                      })()}
                     </td>
                     <td className="px-4 py-3 text-xs space-y-0.5">
                       {uRank < 5 && (
@@ -5159,7 +5273,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   ) : (
                     areas.map((a) => {
-                      const assignedUsers = users.filter((u) => u.areaId === a.id);
+                      const assignedUsers = users.filter((u) => u.areaId === a.id || (u.areaIds && u.areaIds.includes(a.id)));
                       const assignedCustomers = customers.filter((c) => c.areaId === a.id);
                       const childSubAreasCount = subAreas.filter((sa) => sa.areaId === a.id).length;
                       return (
@@ -6549,268 +6663,344 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ==================== TAB 6: ABSENSI & DATA SAYA (ASM / RSM / NSM) ==================== */}
       {activeTab === 'my_workspace' && !isSuperAdmin && (
-        <FieldWorkspace user={currentUser} onOpenPhoto={onOpenPhoto} />
+        <FieldWorkspace
+          user={currentUser}
+          onOpenPhoto={onOpenPhoto}
+          onAttendanceRecorded={() => {
+            void loadMonitoring({ silent: true });
+          }}
+        />
       )}
 
       {/* ==================== MODAL: TAMBAH / EDIT KARYAWAN ==================== */}
       {userModalOpen && isSuperAdmin && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-slate-950">
-                {editingUser ? 'Edit / Mutasi Akun Karyawan' : 'Tambah Karyawan Baru'}
-              </h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-lg max-h-[85vh] sm:max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden my-auto">
+            {/* Header Sticky */}
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 bg-white shrink-0">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-950">
+                  {editingUser ? 'Edit / Mutasi Akun Karyawan' : 'Tambah Karyawan Baru'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Atur profil, hak akses wilayah kerja (multi-area), dan struktur atasan
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setUserModalOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveUser} className="mt-4 space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Nama Lengkap</label>
-                <input
-                  type="text"
-                  required
-                  value={uName}
-                  onChange={(e) => setUName(e.target.value)}
-                  placeholder="Contoh: Ahmad Fauzi"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
-                />
-              </div>
+            <form onSubmit={handleSaveUser} className="flex flex-col flex-1 min-h-0">
+              {/* Scrollable Form Body */}
+              <div className="overflow-y-auto px-6 py-4 space-y-4 flex-1">
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Nama Lengkap</label>
+                  <input
+                    type="text"
+                    required
+                    value={uName}
+                    onChange={(e) => setUName(e.target.value)}
+                    placeholder="Contoh: Ahmad Fauzi"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
+                  />
+                </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Nomor HP</label>
-                <input
-                  type="tel"
-                  required
-                  value={uPhone}
-                  onChange={(e) => setUPhone(e.target.value)}
-                  placeholder="Contoh: 081234567890"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-medium"
-                />
-                {phoneToDummyEmailClient(uPhone) && (
-                  <p className="mt-1 text-[11px] font-mono text-slate-600">
-                    Email internal otomatis: <strong>{phoneToDummyEmailClient(uPhone)}</strong>
-                  </p>
-                )}
-              </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Nomor HP</label>
+                  <input
+                    type="tel"
+                    required
+                    value={uPhone}
+                    onChange={(e) => setUPhone(e.target.value)}
+                    placeholder="Contoh: 081234567890"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-medium"
+                  />
+                  {phoneToDummyEmailClient(uPhone) && (
+                    <p className="mt-1 text-[11px] font-mono text-slate-600">
+                      Email internal otomatis: <strong>{phoneToDummyEmailClient(uPhone)}</strong>
+                    </p>
+                  )}
+                </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-900">
-                  {editingUser ? 'Kata Sandi Baru (Kosongkan jika tetap)' : 'Kata Sandi'}
-                </label>
-                <input
-                  type="password"
-                  required={!editingUser}
-                  minLength={6}
-                  value={uPassword}
-                  onChange={(e) => setUPassword(e.target.value)}
-                  placeholder="Minimal 6 karakter"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Peran Karyawan</label>
-                <select
-                  value={uRole}
-                  onChange={(e) => {
-                    const nextRole = e.target.value as UserRole;
-                    setURole(nextRole);
-                    if (nextRole === 'Karyawan') {
-                      setUCategory((prev) =>
-                        KARYAWAN_CATEGORY_OPTIONS.some((opt) => opt.value === prev)
-                          ? prev
-                          : 'Sales Representatif'
-                      );
-                    } else {
-                      setUCategory(getDefaultCategoryForRole(nextRole));
-                    }
-                    if (getRoleRank(nextRole) >= 5) {
-                      setULeaderId('');
-                    }
-                    if (nextRole === 'Super Admin') {
-                      setUAreaId('');
-                      setUSubAreaId('');
-                    }
-                  }}
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
-                >
-                  {USER_ROLE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {uRole === 'Karyawan' ? (
                 <div>
                   <label className="block text-xs font-bold text-slate-900">
-                    Kategori Karyawan
+                    {editingUser ? 'Kata Sandi Baru (Kosongkan jika tetap)' : 'Kata Sandi'}
                   </label>
+                  <input
+                    type="password"
+                    required={!editingUser}
+                    minLength={6}
+                    value={uPassword}
+                    onChange={(e) => setUPassword(e.target.value)}
+                    placeholder="Minimal 6 karakter"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Peran Karyawan</label>
                   <select
-                    value={uCategory}
-                    onChange={(e) => setUCategory(e.target.value as EmployeeCategory)}
+                    value={uRole}
+                    onChange={(e) => {
+                      const nextRole = e.target.value as UserRole;
+                      setURole(nextRole);
+                      if (nextRole === 'Karyawan') {
+                        setUCategory((prev) =>
+                          KARYAWAN_CATEGORY_OPTIONS.some((opt) => opt.value === prev)
+                            ? prev
+                            : 'Sales Representatif'
+                        );
+                      } else {
+                        setUCategory(getDefaultCategoryForRole(nextRole));
+                      }
+                      if (getRoleRank(nextRole) >= 5) {
+                        setULeaderId('');
+                      }
+                      if (nextRole === 'Super Admin') {
+                        setUAreaIds([]);
+                        setUSubAreaId('');
+                      }
+                    }}
                     className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
                   >
-                    {KARYAWAN_CATEGORY_OPTIONS.map((cat) => (
-                      <option key={cat.value} value={cat.value}>
-                        {cat.label}
+                    {USER_ROLE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
                       </option>
                     ))}
                   </select>
                 </div>
-              ) : (
-                <div>
-                  <label className="block text-xs font-bold text-slate-900">
-                    Kategori Karyawan
-                  </label>
-                  <div className="mt-1 flex min-h-[44px] items-center rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-semibold text-slate-700">
-                    {getDefaultCategoryForRole(uRole)}
-                  </div>
-                </div>
-              )}
 
-              {uRole !== 'Super Admin' && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
+                {uRole === 'Karyawan' ? (
+                  <div>
                     <label className="block text-xs font-bold text-slate-900">
-                      Pilih Area Kerja (Wilayah){' '}
-                      {getRoleRank(uRole) <= 3 ? '*' : '(Opsional untuk RSM / NSM)'}
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setShowQuickAreaInput((prev) => !prev)}
-                      className="text-[11px] font-bold text-orange-600 hover:underline"
-                    >
-                      {showQuickAreaInput ? 'Tutup' : '+ Tambah Area Baru'}
-                    </button>
-                  </div>
-                  <select
-                    required={getRoleRank(uRole) <= 3}
-                    value={uAreaId}
-                    onChange={(e) => {
-                      setUAreaId(e.target.value);
-                      setUSubAreaId('');
-                    }}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
-                  >
-                    <option value="">-- Pilih Area Kerja --</option>
-                    {areas.map((a) => (
-                      <option key={a.id} value={String(a.id)}>
-                        {a.name}{!a.isActive ? ' (Nonaktif)' : ''}
-                      </option>
-                    ))}
-                  </select>
-
-                  {showQuickAreaInput && (
-                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 mt-2">
-                      <div className="text-xs font-extrabold text-amber-950">
-                        Buat &amp; Pilih Area Baru Cepat
-                      </div>
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={quickAreaName}
-                          onChange={(e) => setQuickAreaName(e.target.value)}
-                          placeholder="Nama Area (e.g. Cikarang)"
-                          className="flex-1 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
-                        />
-                        <button
-                          type="button"
-                          disabled={savingQuickArea || !quickAreaName.trim()}
-                          onClick={handleQuickCreateArea}
-                          className="min-h-[38px] rounded-lg bg-orange-600 px-3 text-xs font-bold text-white hover:bg-orange-700 disabled:opacity-50"
-                        >
-                          {savingQuickArea ? 'Menyimpan...' : 'Simpan & Pilih'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="pt-1">
-                    <label className="block text-xs font-bold text-slate-900">
-                      Pilih Sub Area / Cakupan (Opsional)
+                      Kategori Karyawan
                     </label>
                     <select
-                      value={uSubAreaId}
-                      disabled={!uAreaId}
-                      onChange={(e) => setUSubAreaId(e.target.value)}
-                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100 disabled:text-slate-400"
+                      value={uCategory}
+                      onChange={(e) => setUCategory(e.target.value as EmployeeCategory)}
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
                     >
-                      <option value="">
-                        {!uAreaId
-                          ? '-- Pilih Area Kerja Terlebih Dahulu --'
-                          : userModalSubAreaCandidates.length === 0
-                          ? '-- Tanpa Sub Area Khusus (Area Induk Saja) --'
-                          : '-- Semua / Tidak Spesifik Sub Area --'}
-                      </option>
-                      {userModalSubAreaCandidates.map((sa) => (
-                        <option key={sa.id} value={String(sa.id)}>
-                          {sa.name}
-                          {sa.code ? ` (${sa.code})` : ''}
-                          {!sa.isActive ? ' (Nonaktif)' : ''}
+                      {KARYAWAN_CATEGORY_OPTIONS.map((cat) => (
+                        <option key={cat.value} value={cat.value}>
+                          {cat.label}
                         </option>
                       ))}
                     </select>
                   </div>
-                </div>
-              )}
+                ) : (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">
+                      Kategori Karyawan
+                    </label>
+                    <div className="mt-1 flex min-h-[44px] items-center rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-semibold text-slate-700">
+                      {getDefaultCategoryForRole(uRole)}
+                    </div>
+                  </div>
+                )}
 
-              {getRoleRank(uRole) < 5 && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-900">
-                    Atasan Langsung (Hirarki Pengawasan)
+                {uRole !== 'Super Admin' && (
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-900">
+                          Pilih Area Kerja (Multi-Wilayah){' '}
+                          {getRoleRank(uRole) <= 3 ? (
+                            <span className="text-red-500">*</span>
+                          ) : (
+                            <span className="text-slate-500 font-normal">(Opsional untuk RSM / NSM)</span>
+                          )}
+                        </label>
+                        <span className="text-[11px] font-semibold text-blue-700">
+                          {uAreaIds.length} area dipilih
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const allIds = areas.map((a) => String(a.id));
+                            setUAreaIds(allIds);
+                          }}
+                          className="text-[11px] font-bold text-blue-600 hover:underline"
+                        >
+                          Pilih Semua
+                        </button>
+                        <span className="text-slate-300">|</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUAreaIds([]);
+                            setUSubAreaId('');
+                          }}
+                          className="text-[11px] font-bold text-slate-500 hover:underline"
+                        >
+                          Hapus Semua
+                        </button>
+                        <span className="text-slate-300">|</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowQuickAreaInput((prev) => !prev)}
+                          className="text-[11px] font-bold text-orange-600 hover:underline"
+                        >
+                          {showQuickAreaInput ? 'Tutup' : '+ Area Baru'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Multi-Area Checkbox List */}
+                    <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 divide-y divide-slate-100">
+                      {areas.length === 0 ? (
+                        <p className="p-2 text-xs text-slate-500 italic">Belum ada data area master.</p>
+                      ) : (
+                        areas.map((a) => {
+                          const strId = String(a.id);
+                          const isSelected = uAreaIds.includes(strId);
+                          return (
+                            <label
+                              key={a.id}
+                              className={`flex items-center gap-2.5 p-2 rounded-md cursor-pointer transition select-none ${
+                                isSelected ? 'bg-orange-50/80 font-bold text-orange-950' : 'hover:bg-slate-50 text-slate-700'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setUAreaIds((prev) => [...prev, strId]);
+                                  } else {
+                                    setUAreaIds((prev) => prev.filter((id) => id !== strId));
+                                  }
+                                }}
+                                className="h-4 w-4 rounded accent-orange-600 cursor-pointer"
+                              />
+                              <span className="text-xs flex-1">
+                                {a.name}
+                                {a.code ? <span className="ml-1 text-[11px] font-mono text-slate-400">({a.code})</span> : null}
+                                {!a.isActive ? <span className="ml-1 text-[10px] text-red-500 font-semibold">[Nonaktif]</span> : null}
+                              </span>
+                              {isSelected && (
+                                <span className="text-[10px] font-extrabold text-orange-600 bg-orange-100 px-1.5 py-0.5 rounded">
+                                  Terpilih
+                                </span>
+                              )}
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {showQuickAreaInput && (
+                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 mt-2">
+                        <div className="text-xs font-extrabold text-amber-950">
+                          Buat &amp; Pilih Area Baru Cepat
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={quickAreaName}
+                            onChange={(e) => setQuickAreaName(e.target.value)}
+                            placeholder="Nama Area (e.g. Cikarang)"
+                            className="flex-1 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingQuickArea || !quickAreaName.trim()}
+                            onClick={handleQuickCreateArea}
+                            className="min-h-[38px] rounded-lg bg-orange-600 px-3 text-xs font-bold text-white hover:bg-orange-700 disabled:opacity-50"
+                          >
+                            {savingQuickArea ? 'Menyimpan...' : 'Simpan & Pilih'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="pt-2">
+                      <label className="block text-xs font-bold text-slate-900">
+                        Pilih Sub Area / Cakupan Khusus (Opsional)
+                      </label>
+                      <select
+                        value={uSubAreaId}
+                        disabled={uAreaIds.length === 0}
+                        onChange={(e) => setUSubAreaId(e.target.value)}
+                        className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100 disabled:text-slate-400"
+                      >
+                        <option value="">
+                          {uAreaIds.length === 0
+                            ? '-- Pilih Minimal Satu Area Terlebih Dahulu --'
+                            : userModalSubAreaCandidates.length === 0
+                            ? '-- Tanpa Sub Area Khusus (Semua Cakupan Area) --'
+                            : '-- Semua Sub Area Terkait --'}
+                        </option>
+                        {userModalSubAreaCandidates.map((sa) => (
+                          <option key={sa.id} value={String(sa.id)}>
+                            {sa.areaName ? `${sa.areaName} › ` : ''}{sa.name}
+                            {sa.code ? ` (${sa.code})` : ''}
+                            {!sa.isActive ? ' (Nonaktif)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {getRoleRank(uRole) < 5 && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">
+                      Atasan Langsung (Hirarki Pengawasan)
+                    </label>
+                    <select
+                      value={uLeaderId}
+                      onChange={(e) => setULeaderId(e.target.value)}
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
+                    >
+                      <option value="">-- Tanpa Atasan Langsung --</option>
+                      {superiorCandidatesForModal.map((l) => (
+                        <option key={l.id} value={String(l.id)}>
+                          {l.fullName} · {getRoleDisplayLabel(l.role)} ({l.phone}){l.areaName ? ` · ${l.areaName}` : ''}{!l.isActive ? ' [Nonaktif]' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {superiorCandidatesForModal.length === 0 && (
+                      <p className="mt-1 text-[11px] font-medium text-amber-700">
+                        Belum ada akun atasan dengan peran hirarki lebih tinggi (Leader/SPV, ASM, RSM, atau NSM).
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {editingUser && editingUser.id !== currentUser.id && (
+                  <label className="flex items-center gap-2.5 pt-1 text-sm font-bold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={uActive}
+                      onChange={(e) => setUActive(e.target.checked)}
+                      className="h-4 w-4 accent-orange-600"
+                    />
+                    <span>Akun Aktif (dapat login)</span>
                   </label>
-                  <select
-                    value={uLeaderId}
-                    onChange={(e) => setULeaderId(e.target.value)}
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
-                  >
-                    <option value="">-- Tanpa Atasan Langsung --</option>
-                    {superiorCandidatesForModal.map((l) => (
-                      <option key={l.id} value={String(l.id)}>
-                        {l.fullName} · {getRoleDisplayLabel(l.role)} ({l.phone}){l.areaName ? ` · ${l.areaName}` : ''}{!l.isActive ? ' [Nonaktif]' : ''}
-                      </option>
-                    ))}
-                  </select>
-                  {superiorCandidatesForModal.length === 0 && (
-                    <p className="mt-1 text-[11px] font-medium text-amber-700">
-                      Belum ada akun atasan dengan peran hirarki lebih tinggi (Leader/SPV, ASM, RSM, atau NSM).
-                    </p>
-                  )}
-                </div>
-              )}
+                )}
+              </div>
 
-              {editingUser && editingUser.id !== currentUser.id && (
-                <label className="flex items-center gap-2.5 pt-1 text-sm font-bold text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={uActive}
-                    onChange={(e) => setUActive(e.target.checked)}
-                    className="h-4 w-4 accent-orange-600"
-                  />
-                  <span>Akun Aktif (dapat login)</span>
-                </label>
-              )}
-
-              <div className="flex items-center gap-2.5 pt-2">
+              {/* Sticky Footer */}
+              <div className="flex items-center gap-3 border-t border-slate-200 px-6 py-4 bg-slate-50 shrink-0">
                 <button
                   type="button"
                   onClick={() => setUserModalOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 text-sm font-bold text-slate-700 hover:bg-slate-100"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={savingUser}
-                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700"
+                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 shadow-sm"
                 >
                   {savingUser ? 'Menyimpan...' : 'Simpan Akun'}
                 </button>
@@ -6822,143 +7012,145 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ==================== MODAL: TAMBAH / EDIT PRODUK ==================== */}
       {productModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-md max-h-[85vh] sm:max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden my-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 bg-white shrink-0">
               <h3 className="text-lg font-extrabold text-slate-950">
                 {editingProduct ? 'Edit Produk' : 'Tambah Produk Baru'}
               </h3>
               <button
                 type="button"
                 onClick={() => setProductModalOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveProduct} className="mt-4 space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Kode / SKU Barang</label>
-                <input
-                  type="text"
-                  required
-                  value={pSku}
-                  onChange={(e) => setPSku(e.target.value)}
-                  placeholder="Contoh: BRS-001"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold uppercase"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Nama Produk</label>
-                <input
-                  type="text"
-                  required
-                  value={pName}
-                  onChange={(e) => setPName(e.target.value)}
-                  placeholder="Contoh: Beras Premium 5kg"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={handleSaveProduct} className="flex flex-col flex-1 min-h-0">
+              <div className="overflow-y-auto px-6 py-4 space-y-3.5 flex-1">
                 <div>
-                  <label className="block text-xs font-bold text-slate-900">Kategori</label>
+                  <label className="block text-xs font-bold text-slate-900">Kode / SKU Barang</label>
                   <input
                     type="text"
                     required
-                    value={pCategory}
-                    onChange={(e) => setPCategory(e.target.value)}
-                    placeholder="Sembako"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
+                    value={pSku}
+                    onChange={(e) => setPSku(e.target.value)}
+                    placeholder="Contoh: BRS-001"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold uppercase"
                   />
                 </div>
+
                 <div>
-                  <label className="block text-xs font-bold text-slate-900">Satuan</label>
+                  <label className="block text-xs font-bold text-slate-900">Nama Produk</label>
                   <input
                     type="text"
                     required
-                    value={pUnit}
-                    onChange={(e) => setPUnit(e.target.value)}
-                    placeholder="pcs / karton / sak"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
+                    value={pName}
+                    onChange={(e) => setPName(e.target.value)}
+                    placeholder="Contoh: Beras Premium 5kg"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-900">Harga Satuan / Pack (Rp)</label>
-                  <input
-                    type="number"
-                    required
-                    min={0}
-                    value={pPrice}
-                    onChange={(e) => setPPrice(e.target.value)}
-                    placeholder="75000"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold"
-                  />
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Kategori</label>
+                    <input
+                      type="text"
+                      required
+                      value={pCategory}
+                      onChange={(e) => setPCategory(e.target.value)}
+                      placeholder="Sembako"
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Satuan</label>
+                    <input
+                      type="text"
+                      required
+                      value={pUnit}
+                      onChange={(e) => setPUnit(e.target.value)}
+                      placeholder="pcs / karton / sak"
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
+                    />
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Harga Satuan / Pack (Rp)</label>
+                    <input
+                      type="number"
+                      required
+                      min={0}
+                      value={pPrice}
+                      onChange={(e) => setPPrice(e.target.value)}
+                      placeholder="75000"
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">
+                      Isi per Ctn (Opsional)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={pPacksPerCarton}
+                      onChange={(e) => setPPacksPerCarton(e.target.value)}
+                      placeholder="Contoh: 15"
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Jumlah pack dalam 1 ctn.
+                    </p>
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-bold text-slate-900">
-                    Isi per Ctn (Opsional)
+                    Gramasi per Pack (Opsional)
                   </label>
                   <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    value={pPacksPerCarton}
-                    onChange={(e) => setPPacksPerCarton(e.target.value)}
-                    placeholder="Contoh: 15"
+                    type="text"
+                    value={pGramasi}
+                    onChange={(e) => setPGramasi(e.target.value)}
+                    placeholder="Contoh: 500 gr atau 1 kg"
                     className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold"
                   />
                   <p className="mt-1 text-[11px] text-slate-500">
-                    Jumlah pack dalam 1 ctn.
+                    Digunakan untuk menghitung otomatis tonase penjualan (kg &amp; ton). Format: 375, 500 gr, atau 1 kg.
                   </p>
                 </div>
+
+                {editingProduct && (
+                  <label className="flex items-center gap-2.5 pt-1 text-sm font-bold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={pActive}
+                      onChange={(e) => setPActive(e.target.checked)}
+                      className="h-4 w-4 accent-orange-600"
+                    />
+                    <span>Produk Aktif</span>
+                  </label>
+                )}
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-900">
-                  Gramasi per Pack (Opsional)
-                </label>
-                <input
-                  type="text"
-                  value={pGramasi}
-                  onChange={(e) => setPGramasi(e.target.value)}
-                  placeholder="Contoh: 500 gr atau 1 kg"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold"
-                />
-                <p className="mt-1 text-[11px] text-slate-500">
-                  Digunakan untuk menghitung otomatis tonase penjualan (kg &amp; ton). Format: 375, 500 gr, atau 1 kg.
-                </p>
-              </div>
-
-              {editingProduct && (
-                <label className="flex items-center gap-2.5 pt-1 text-sm font-bold text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={pActive}
-                    onChange={(e) => setPActive(e.target.checked)}
-                    className="h-4 w-4 accent-orange-600"
-                  />
-                  <span>Produk Aktif</span>
-                </label>
-              )}
-
-              <div className="flex items-center gap-2.5 pt-2">
+              <div className="flex items-center gap-2.5 border-t border-slate-200 px-6 py-4 bg-slate-50 shrink-0">
                 <button
                   type="button"
                   onClick={() => setProductModalOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 text-sm font-bold text-slate-700 hover:bg-slate-100"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={savingProduct}
-                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700"
+                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 shadow-sm"
                 >
                   {savingProduct ? 'Menyimpan...' : 'Simpan Produk'}
                 </button>
@@ -7082,135 +7274,138 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ==================== MODAL: TAMBAH / EDIT CUSTOMER ==================== */}
       {customerModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-md max-h-[85vh] sm:max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden my-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 bg-white shrink-0">
               <h3 className="text-lg font-extrabold text-slate-950">
                 {editingCustomer ? 'Edit Customer' : 'Tambah Customer Baru'}
               </h3>
               <button
                 type="button"
                 onClick={() => setCustomerModalOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveCustomer} className="mt-4 space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-900">
-                  Kode Customer (Opsional, otomatis jika kosong)
-                </label>
-                <input
-                  type="text"
-                  value={cCode}
-                  onChange={(e) => setCCode(e.target.value)}
-                  placeholder="CUST-001"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm uppercase"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-900">
-                  Nama Customer / Toko *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={cName}
-                  onChange={(e) => setCName(e.target.value)}
-                  placeholder="Contoh: Toko Sembako Berkah"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Nomor HP</label>
-                <input
-                  type="tel"
-                  value={cPhone}
-                  onChange={(e) => setCPhone(e.target.value)}
-                  placeholder="0812..."
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Alamat</label>
-                <textarea
-                  rows={2}
-                  value={cAddress}
-                  onChange={(e) => setCAddress(e.target.value)}
-                  placeholder="Alamat toko / customer"
-                  className="mt-1 w-full rounded-xl border border-slate-300 p-3 text-sm"
-                />
+            <form onSubmit={handleSaveCustomer} className="flex flex-col flex-1 min-h-0">
+              <div className="overflow-y-auto px-6 py-4 space-y-3.5 flex-1">
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">
+                    Kode Customer (Opsional, otomatis jika kosong)
+                  </label>
+                  <input
+                    type="text"
+                    value={cCode}
+                    onChange={(e) => setCCode(e.target.value)}
+                    placeholder="CUST-001"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">
+                    Nama Customer / Toko *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={cName}
+                    onChange={(e) => setCName(e.target.value)}
+                    placeholder="Contoh: Toko Sembako Berkah"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Nomor HP</label>
+                  <input
+                    type="tel"
+                    value={cPhone}
+                    onChange={(e) => setCPhone(e.target.value)}
+                    placeholder="0812..."
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Alamat</label>
+                  <textarea
+                    rows={2}
+                    value={cAddress}
+                    onChange={(e) => setCAddress(e.target.value)}
+                    placeholder="Alamat toko / customer"
+                    className="mt-1 w-full rounded-xl border border-slate-300 p-3 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Area / Wilayah</label>
+                  <select
+                    value={cAreaId}
+                    onChange={(e) => {
+                      setCAreaId(e.target.value);
+                      setCSubAreaId('');
+                    }}
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
+                  >
+                    <option value="">-- Pilih Area Kerja --</option>
+                    {effectiveAreas.map((a) => (
+                      <option key={a.id} value={String(a.id)}>
+                        {a.name}{!a.isActive ? ' (Nonaktif)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">
+                    Sub Area / Zona Cakupan (Opsional)
+                  </label>
+                  <select
+                    value={cSubAreaId}
+                    disabled={!cAreaId}
+                    onChange={(e) => setCSubAreaId(e.target.value)}
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100 disabled:text-slate-400"
+                  >
+                    <option value="">
+                      {!cAreaId
+                        ? '-- Pilih Area Terlebih Dahulu --'
+                        : customerModalSubAreaCandidates.length === 0
+                        ? '-- Tanpa Sub Area Khusus --'
+                        : '-- Semua / Tidak Spesifik Sub Area --'}
+                    </option>
+                    {customerModalSubAreaCandidates.map((sa) => (
+                      <option key={sa.id} value={String(sa.id)}>
+                        {sa.name}
+                        {sa.code ? ` (${sa.code})` : ''}
+                        {!sa.isActive ? ' (Nonaktif)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {editingCustomer && (
+                  <label className="flex items-center gap-2 text-sm font-bold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={cActive}
+                      onChange={(e) => setCActive(e.target.checked)}
+                      className="h-4 w-4 accent-orange-600"
+                    />
+                    <span>Customer Aktif</span>
+                  </label>
+                )}
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Area / Wilayah</label>
-                <select
-                  value={cAreaId}
-                  onChange={(e) => {
-                    setCAreaId(e.target.value);
-                    setCSubAreaId('');
-                  }}
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
-                >
-                  <option value="">-- Pilih Area Kerja --</option>
-                  {effectiveAreas.map((a) => (
-                    <option key={a.id} value={String(a.id)}>
-                      {a.name}{!a.isActive ? ' (Nonaktif)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-900">
-                  Sub Area / Zona Cakupan (Opsional)
-                </label>
-                <select
-                  value={cSubAreaId}
-                  disabled={!cAreaId}
-                  onChange={(e) => setCSubAreaId(e.target.value)}
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100 disabled:text-slate-400"
-                >
-                  <option value="">
-                    {!cAreaId
-                      ? '-- Pilih Area Terlebih Dahulu --'
-                      : customerModalSubAreaCandidates.length === 0
-                      ? '-- Tanpa Sub Area Khusus --'
-                      : '-- Semua / Tidak Spesifik Sub Area --'}
-                  </option>
-                  {customerModalSubAreaCandidates.map((sa) => (
-                    <option key={sa.id} value={String(sa.id)}>
-                      {sa.name}
-                      {sa.code ? ` (${sa.code})` : ''}
-                      {!sa.isActive ? ' (Nonaktif)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {editingCustomer && (
-                <label className="flex items-center gap-2 text-sm font-bold text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={cActive}
-                    onChange={(e) => setCActive(e.target.checked)}
-                    className="h-4 w-4 accent-orange-600"
-                  />
-                  <span>Customer Aktif</span>
-                </label>
-              )}
-              <div className="flex items-center gap-2.5 pt-2">
+              <div className="flex items-center gap-2.5 border-t border-slate-200 px-6 py-4 bg-slate-50 shrink-0">
                 <button
                   type="button"
                   onClick={() => setCustomerModalOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 text-sm font-bold text-slate-700"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={savingCustomer}
-                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700"
+                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 shadow-sm"
                 >
                   {savingCustomer ? 'Menyimpan...' : 'Simpan Customer'}
                 </button>
@@ -7222,81 +7417,95 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ==================== MODAL: TAMBAH / EDIT INVOICE ==================== */}
       {invoiceModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-md max-h-[85vh] sm:max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden my-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 bg-white shrink-0">
               <h3 className="text-lg font-extrabold text-slate-950">
                 {editingInvoice ? 'Edit Invoice Tagihan' : 'Tambah Invoice Baru'}
               </h3>
               <button
                 type="button"
                 onClick={() => setInvoiceModalOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveInvoice} className="mt-4 space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Customer *</label>
-                <select
-                  required
-                  disabled={Boolean(editingInvoice)}
-                  value={iCustomerId}
-                  onChange={(e) => setICustomerId(e.target.value)}
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100"
-                >
-                  <option value="">-- Pilih Customer --</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={String(c.id)}>
-                      [{c.code}] {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Nomor Invoice *</label>
-                <input
-                  type="text"
-                  required
-                  value={iNumber}
-                  onChange={(e) => setINumber(e.target.value)}
-                  placeholder="INV-2026-001"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold uppercase"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={handleSaveInvoice} className="flex flex-col flex-1 min-h-0">
+              <div className="overflow-y-auto px-6 py-4 space-y-3.5 flex-1">
                 <div>
-                  <label className="block text-xs font-bold text-slate-900">
-                    Total Tagihan (Rp) *
-                  </label>
-                  <input
-                    type="number"
+                  <label className="block text-xs font-bold text-slate-900">Customer *</label>
+                  <select
                     required
-                    min={1}
-                    value={iTotalAmount}
-                    onChange={(e) => setITotalAmount(e.target.value)}
-                    placeholder="2500000"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3 font-mono text-sm font-bold"
+                    disabled={Boolean(editingInvoice)}
+                    value={iCustomerId}
+                    onChange={(e) => setICustomerId(e.target.value)}
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100"
+                  >
+                    <option value="">-- Pilih Customer --</option>
+                    {customers.map((c) => (
+                      <option key={c.id} value={String(c.id)}>
+                        [{c.code}] {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Nomor Invoice *</label>
+                  <input
+                    type="text"
+                    required
+                    value={iNumber}
+                    onChange={(e) => setINumber(e.target.value)}
+                    placeholder="INV-2026-001"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold uppercase"
                   />
                 </div>
-                {editingInvoice ? (
+
+                <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-bold text-slate-900">
-                      Sudah Dibayar (Rp)
+                      Total Tagihan (Rp) *
                     </label>
                     <input
                       type="number"
-                      min={0}
-                      value={iPaidAmount}
-                      onChange={(e) => setIPaidAmount(e.target.value)}
+                      required
+                      min={1}
+                      value={iTotalAmount}
+                      onChange={(e) => setITotalAmount(e.target.value)}
+                      placeholder="2500000"
                       className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3 font-mono text-sm font-bold"
                     />
                   </div>
-                ) : (
+                  {editingInvoice ? (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-900">
+                        Sudah Dibayar (Rp)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={iPaidAmount}
+                        onChange={(e) => setIPaidAmount(e.target.value)}
+                        className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3 font-mono text-sm font-bold"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-900">Jatuh Tempo</label>
+                      <input
+                        type="date"
+                        value={iDueDate}
+                        onChange={(e) => setIDueDate(e.target.value)}
+                        className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {editingInvoice && (
                   <div>
                     <label className="block text-xs font-bold text-slate-900">Jatuh Tempo</label>
                     <input
@@ -7307,43 +7516,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     />
                   </div>
                 )}
-              </div>
 
-              {editingInvoice && (
                 <div>
-                  <label className="block text-xs font-bold text-slate-900">Jatuh Tempo</label>
+                  <label className="block text-xs font-bold text-slate-900">Catatan</label>
                   <input
-                    type="date"
-                    value={iDueDate}
-                    onChange={(e) => setIDueDate(e.target.value)}
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm"
+                    type="text"
+                    value={iNotes}
+                    onChange={(e) => setINotes(e.target.value)}
+                    placeholder="Keterangan tagihan (opsional)"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
                   />
                 </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-bold text-slate-900">Catatan</label>
-                <input
-                  type="text"
-                  value={iNotes}
-                  onChange={(e) => setINotes(e.target.value)}
-                  placeholder="Keterangan tagihan (opsional)"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 text-sm"
-                />
               </div>
 
-              <div className="flex items-center gap-2.5 pt-2">
+              <div className="flex items-center gap-2.5 border-t border-slate-200 px-6 py-4 bg-slate-50 shrink-0">
                 <button
                   type="button"
                   onClick={() => setInvoiceModalOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 text-sm font-bold text-slate-700"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={savingInvoice}
-                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700"
+                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 shadow-sm"
                 >
                   {savingInvoice ? 'Menyimpan...' : 'Simpan Invoice'}
                 </button>
