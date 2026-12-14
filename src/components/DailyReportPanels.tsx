@@ -1746,9 +1746,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                     <div className="font-bold text-slate-950">
                       {dr.eventName || dr.clientName}
                     </div>
-                    {dr.salesItems.length > 0 && (
+                    {(dr.salesItems?.length ?? 0) > 0 && (
                       <div className="space-y-0.5 font-mono text-[11px] text-slate-700">
-                        {dr.salesItems.map((it, idx) => (
+                        {(dr.salesItems || []).map((it, idx) => (
                           <div key={idx} className="flex items-center justify-between gap-1.5">
                             <span>
                               • {it.productName} ({formatLineItemQtyText(it)})
@@ -1771,9 +1771,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                         Catatan Lapangan: {dr.fieldNotes}
                       </div>
                     )}
-                    {(dr.photos.length > 0 || (dr.adminAttachments?.length ?? 0) > 0) && (
+                    {((dr.photos?.length ?? 0) > 0 || (dr.adminAttachments?.length ?? 0) > 0) && (
                       <div className="flex gap-1.5 pt-1 overflow-x-auto">
-                        {dr.photos.map((p) => (
+                        {(dr.photos || []).map((p) => (
                           <button
                             key={p.id}
                             type="button"

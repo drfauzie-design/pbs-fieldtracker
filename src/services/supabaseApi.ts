@@ -218,75 +218,342 @@ export async function handleSupabaseApiRequest<T>(
     if (!user) throw new ApiError('Unauthorized', 401);
     const todayKey = getJakartaDateKey();
 
-    const [visitsRes, salesRes, dailyRes, salesRepRes, colRes, absRes, invRes, prodRes] = await Promise.all([
+    const [visitsRes, salesRes, dailyRes, salesRepRes, colRes, absRes, prodRes, settingsRes] = await Promise.all([
       supabase.from('attendance_visits').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('captured_at', { ascending: false }),
       supabase.from('sales_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
       supabase.from('daily_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
       supabase.from('sales_rep_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
       supabase.from('collection_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('visited_at', { ascending: false }),
       supabase.from('absence_reports').select('*').eq('user_id', user.id).or(`date_key.eq.${todayKey},and(start_date.lte.${todayKey},end_date.gte.${todayKey})`).order('submitted_at', { ascending: false }),
-      supabase.from('invoices').select('*'),
-      supabase.from('products').select('*'),
+      supabase.from('products').select('id, gramasi_grams, packs_per_carton'),
+      supabase.from('app_settings').select('key, value'),
     ]);
 
+    const rawDaily = dailyRes.data || [];
+    const dailyIds = rawDaily.map((d: any) => Number(d.id)).filter(Boolean);
+    const [dailyPhotosRes, attachmentsRes] = await Promise.all([
+      dailyIds.length > 0
+        ? supabase.from('daily_report_photos').select('*').in('report_id', dailyIds)
+        : Promise.resolve({ data: [] as any[], error: null }),
+      supabase.from('report_attachments').select('*').order('created_at', { ascending: false }),
+    ]);
+
+    const photosByDailyId = new Map<number, any[]>();
+    for (const p of dailyPhotosRes.data || []) {
+      const rid = Number(p.report_id);
+      const list = photosByDailyId.get(rid) || [];
+      list.push({
+        id: Number(p.id),
+        photoKind: p.photo_kind || 'activity',
+        photoFilename: p.photo_filename || '',
+        photoUrl: resolveStorageUrl(p.photo_filename || ''),
+        capturedAt: p.captured_at || '',
+      });
+      photosByDailyId.set(rid, list);
+    }
+
+    const attachmentsByTarget = new Map<string, any[]>();
+    for (const att of attachmentsRes.data || []) {
+      const key = `${att.target_type}:${att.target_id}`;
+      const list = attachmentsByTarget.get(key) || [];
+      list.push({
+        id: Number(att.id),
+        targetType: att.target_type,
+        targetId: Number(att.target_id),
+        photoFilename: att.photo_filename || '',
+        photoUrl: resolveStorageUrl(att.photo_filename || ''),
+        note: att.note || '',
+        uploadedByName: att.uploaded_by_name || 'Admin',
+        createdAt: att.created_at || '',
+      });
+      attachmentsByTarget.set(key, list);
+    }
+
+    const prodLookup = new Map<number, any>();
+    for (const p of prodRes.data || []) {
+      prodLookup.set(Number(p.id), p);
+    }
+
+    const settingsMap: Record<string, string> = {};
+    for (const s of settingsRes.data || []) {
+      settingsMap[s.key] = s.value;
+    }
+
     const visits = (visitsRes.data || []).map((v: any) => ({
-      id: v.id,
+      id: Number(v.id),
+      userId: Number(v.user_id),
       recordType: v.record_type,
       dateKey: v.date_key,
-      clientName: v.client_name,
-      visitStatus: v.visit_status,
-      notes: v.notes,
-      lat: v.lat,
-      lng: v.lng,
-      accuracy: v.accuracy,
-      photoFilename: v.photo_filename,
+      clientName: v.client_name || '',
+      visitStatus: v.visit_status || '',
+      notes: v.notes || '',
+      lat: Number(v.lat || 0),
+      lng: Number(v.lng || 0),
+      accuracy: v.accuracy !== null && v.accuracy !== undefined ? Number(v.accuracy) : null,
+      photoFilename: v.photo_filename || '',
       photoUrl: v.photo_url || resolveStorageUrl(v.photo_filename),
-      areaId: v.area_id,
-      areaName: v.area_name,
-      subAreaId: v.sub_area_id,
-      subAreaName: v.sub_area_name,
+      areaId: v.area_id ? Number(v.area_id) : null,
+      areaName: v.area_name || null,
+      subAreaId: v.sub_area_id ? Number(v.sub_area_id) : null,
+      subAreaName: v.sub_area_name || null,
+      adminAttachments: attachmentsByTarget.get(`attendance:${v.id}`) || [],
       capturedAt: v.captured_at,
     }));
 
-    const sales = (salesRes.data || []).map((s: any) => ({
-      id: s.id,
-      productId: s.product_id,
-      productSku: s.product_sku,
-      productName: s.product_name,
-      productCategory: s.product_category,
-      productUnit: s.product_unit,
-      quantity: s.quantity,
-      orderUnit: s.order_unit || '',
-      orderQty: s.order_qty ?? null,
-      unitPrice: s.unit_price,
-      appliedUnitPrice: s.applied_unit_price,
-      totalAmount: s.total_amount,
-      clientName: s.client_name,
-      notes: s.notes,
-      reportedAt: s.reported_at,
-      transactionType: s.transaction_type,
+    const sales = (salesRes.data || []).map((s: any) => {
+      const prod = prodLookup.get(Number(s.product_id));
+      return {
+        id: Number(s.id),
+        productId: Number(s.product_id),
+        productSku: s.product_sku || '',
+        productName: s.product_name || '',
+        productCategory: s.product_category || '',
+        productUnit: s.product_unit || 'pack',
+        quantity: Number(s.quantity || 0),
+        orderUnit: s.order_unit || '',
+        orderQty: s.order_qty !== null && s.order_qty !== undefined ? Number(s.order_qty) : null,
+        packsPerCarton: prod?.packs_per_carton ?? null,
+        gramasiGrams: prod?.gramasi_grams ?? null,
+        unitPrice: Number(s.unit_price || 0),
+        appliedUnitPrice: Number(s.applied_unit_price || s.unit_price || 0),
+        totalAmount: Number(s.total_amount || 0),
+        clientName: s.client_name || '',
+        notes: s.notes || '',
+        reportedAt: s.reported_at,
+        dailyReportId: s.daily_report_id ? Number(s.daily_report_id) : null,
+        sourceType: s.source_type || 'direct',
+        transactionType: s.transaction_type || 'sell_in',
+      };
+    });
+
+    const dailyReports = rawDaily.map((dr: any) => {
+      const parsedItems = safeJsonParse<any[]>(dr.sales_items_json, []);
+      const parsedExpenses = safeJsonParse<any[]>(dr.expenses_json, []);
+      return {
+        id: Number(dr.id),
+        userId: Number(dr.user_id),
+        userName: user.fullName,
+        userPhone: user.phone,
+        userRole: user.role,
+        employeeCategory: user.employeeCategory,
+        areaId: dr.area_id ? Number(dr.area_id) : null,
+        areaName: dr.area_name || null,
+        subAreaId: dr.sub_area_id ? Number(dr.sub_area_id) : null,
+        subAreaName: dr.sub_area_name || null,
+        reportType: dr.report_type || 'spg_stay',
+        transactionType: dr.transaction_type || undefined,
+        dateKey: dr.date_key || todayKey,
+        lat: dr.lat !== null && dr.lat !== undefined ? Number(dr.lat) : null,
+        lng: dr.lng !== null && dr.lng !== undefined ? Number(dr.lng) : null,
+        accuracy: dr.accuracy !== null && dr.accuracy !== undefined ? Number(dr.accuracy) : null,
+        clientName: dr.client_name || '',
+        visitStatus: dr.visit_status || '',
+        offerNotes: dr.offer_notes || '',
+        notes: dr.notes || '',
+        fieldNotes: dr.field_notes || '',
+        eventName: dr.event_name || '',
+        targetSalesAmount: Number(dr.target_sales_amount || 0),
+        realizedSalesAmount: Number(dr.realized_sales_amount || 0),
+        targetVisitors: Number(dr.target_visitors || 0),
+        realizedVisitors: Number(dr.realized_visitors || 0),
+        expenses: Array.isArray(parsedExpenses) ? parsedExpenses : [],
+        totalExpense: Number(dr.total_expense || 0),
+        obstacles: dr.obstacles || '',
+        suggestions: dr.suggestions || '',
+        totalQty: Number(dr.total_qty || 0),
+        totalSalesAmount: Number(dr.total_sales_amount || 0),
+        salesItems: Array.isArray(parsedItems) ? parsedItems : [],
+        photos: photosByDailyId.get(Number(dr.id)) || [],
+        adminAttachments: attachmentsByTarget.get(`daily:${dr.id}`) || [],
+        reportedAt: dr.reported_at || '',
+      };
+    });
+
+    const salesRepReports = (salesRepRes.data || []).map((sr: any) => {
+      const parsedPoItems = safeJsonParse<any[]>(sr.po_items_json, []);
+      const parsedPhotos = safeJsonParse<any[]>(sr.photos_json, []);
+      const photos = (Array.isArray(parsedPhotos) ? parsedPhotos : [])
+        .map((ph: any) => {
+          const fn = typeof ph === 'string' ? ph : ph?.photoFilename || ph?.filename || ph?.photo_filename || '';
+          const url = fn ? resolveStorageUrl(fn) : ph?.photoUrl || '';
+          if (!url) return null;
+          return {
+            photoFilename: fn,
+            photoUrl: url,
+            capturedAt: (typeof ph === 'object' && ph?.capturedAt) || sr.reported_at || '',
+          };
+        })
+        .filter(Boolean);
+      return {
+        id: Number(sr.id),
+        userId: Number(sr.user_id),
+        userName: user.fullName,
+        userPhone: user.phone,
+        userRole: user.role,
+        employeeCategory: user.employeeCategory,
+        areaId: sr.area_id ? Number(sr.area_id) : null,
+        areaName: sr.area_name || null,
+        subAreaId: sr.sub_area_id ? Number(sr.sub_area_id) : null,
+        subAreaName: sr.sub_area_name || null,
+        subType: sr.sub_type || 'penawaran',
+        transactionType: sr.transaction_type || undefined,
+        dateKey: sr.date_key || todayKey,
+        lat: sr.lat !== null && sr.lat !== undefined ? Number(sr.lat) : null,
+        lng: sr.lng !== null && sr.lng !== undefined ? Number(sr.lng) : null,
+        accuracy: sr.accuracy !== null && sr.accuracy !== undefined ? Number(sr.accuracy) : null,
+        clientName: sr.client_name || '',
+        offerNotes: sr.offer_notes || '',
+        offerStatus: sr.offer_status || '',
+        followUpDate: sr.follow_up_date || '',
+        poItems: Array.isArray(parsedPoItems) ? parsedPoItems : [],
+        poTotalQty: Number(sr.po_total_qty || 0),
+        poTotalAmount: Number(sr.po_total_amount || 0),
+        customerId: sr.customer_id ? Number(sr.customer_id) : null,
+        customerCode: sr.customer_code || '',
+        customerPhone: sr.customer_phone || '',
+        customerAddress: sr.customer_address || '',
+        customerAreaName: sr.customer_area_name || '',
+        customerSubAreaName: sr.customer_sub_area_name || '',
+        outletName: sr.outlet_name || '',
+        outletAddress: sr.outlet_address || '',
+        outletOwner: sr.outlet_owner || '',
+        outletPhone: sr.outlet_phone || '',
+        outletType: sr.outlet_type || '',
+        outletPotential: sr.outlet_potential || '',
+        notes: sr.notes || '',
+        fieldNotes: sr.field_notes || '',
+        photos,
+        adminAttachments: attachmentsByTarget.get(`sales_rep:${sr.id}`) || [],
+        reportedAt: sr.reported_at || '',
+      };
+    });
+
+    const collectionReports = (colRes.data || []).map((c: any) => ({
+      id: Number(c.id),
+      userId: Number(c.user_id),
+      userName: user.fullName,
+      userPhone: user.phone,
+      userRole: user.role,
+      employeeCategory: user.employeeCategory,
+      areaId: c.area_id ? Number(c.area_id) : null,
+      areaName: c.area_name || null,
+      subAreaId: c.sub_area_id ? Number(c.sub_area_id) : null,
+      subAreaName: c.sub_area_name || null,
+      customerId: Number(c.customer_id || 0),
+      customerName: c.customer_name || '',
+      invoiceId: Number(c.invoice_id || 0),
+      invoiceNumber: c.invoice_number || '',
+      invoiceTotal: Number(c.invoice_total || 0),
+      visitStatus: c.visit_status || 'Bayar Lunas',
+      collectedAmount: Number(c.collected_amount || 0),
+      remainingAmount: Number(c.remaining_amount || 0),
+      paymentMethod: c.payment_method || 'Tunai',
+      promiseDate: c.promise_date || '',
+      reason: c.reason || '',
+      notes: c.notes || '',
+      fieldNotes: c.field_notes || '',
+      lat: c.lat !== null && c.lat !== undefined ? Number(c.lat) : null,
+      lng: c.lng !== null && c.lng !== undefined ? Number(c.lng) : null,
+      accuracy: c.accuracy !== null && c.accuracy !== undefined ? Number(c.accuracy) : null,
+      photoFilename: c.photo_filename || '',
+      photoUrl: c.photo_filename ? resolveStorageUrl(c.photo_filename) : '',
+      adminAttachments: attachmentsByTarget.get(`collection:${c.id}`) || [],
+      dateKey: c.date_key || todayKey,
+      visitedAt: c.visited_at || '',
     }));
 
-    const totalQty = sales.reduce((sum: number, s: any) => sum + Number(s.quantity || 0), 0);
-    const totalAmount = sales.reduce((sum: number, s: any) => sum + Number(s.total_amount || 0), 0);
+    const absenceReports = (absRes.data || []).map((a: any) => ({
+      id: Number(a.id),
+      userId: Number(a.user_id),
+      userName: user.fullName,
+      userPhone: user.phone,
+      userRole: user.role,
+      employeeCategory: user.employeeCategory,
+      areaId: a.area_id ? Number(a.area_id) : null,
+      areaName: a.area_name || null,
+      subAreaId: a.sub_area_id ? Number(a.sub_area_id) : null,
+      subAreaName: a.sub_area_name || null,
+      absenceType: a.absence_type || 'Izin',
+      startDate: a.start_date || todayKey,
+      endDate: a.end_date || todayKey,
+      reason: a.reason || '',
+      fieldNotes: a.field_notes || '',
+      lat: a.lat !== null && a.lat !== undefined ? Number(a.lat) : null,
+      lng: a.lng !== null && a.lng !== undefined ? Number(a.lng) : null,
+      accuracy: a.accuracy !== null && a.accuracy !== undefined ? Number(a.accuracy) : null,
+      photoFilename: a.photo_filename || '',
+      photoUrl: a.photo_filename ? resolveStorageUrl(a.photo_filename) : '',
+      adminAttachments: attachmentsByTarget.get(`absence:${a.id}`) || [],
+      dateKey: a.date_key || todayKey,
+      submittedAt: a.submitted_at || '',
+    }));
+
+    let sellInAmount = 0;
+    let sellInQty = 0;
+    let sellInGrams = 0;
+    let sellOutAmount = 0;
+    let sellOutQty = 0;
+    let sellOutGrams = 0;
+
+    for (const s of sales) {
+      const qty = Number(s.quantity || 0);
+      const amt = Number(s.totalAmount || 0);
+      const grams = qty * Number(s.gramasiGrams || 0);
+      if (s.transactionType === 'sell_out') {
+        sellOutAmount += amt;
+        sellOutQty += qty;
+        sellOutGrams += grams;
+      } else {
+        sellInAmount += amt;
+        sellInQty += qty;
+        sellInGrams += grams;
+      }
+    }
+
+    const totalQty = sellInQty + sellOutQty;
+    const totalAmount = sellInAmount + sellOutAmount;
+    const totalWeightGrams = sellInGrams + sellOutGrams;
 
     const collectionSummary = {
-      count: (colRes.data || []).length,
-      totalCollected: (colRes.data || []).reduce((sum: number, c: any) => sum + Number(c.collected_amount || 0), 0),
-      totalRemaining: (colRes.data || []).reduce((sum: number, c: any) => sum + Number(c.remaining_amount || 0), 0),
+      count: collectionReports.length,
+      totalCollected: collectionReports.reduce((sum: number, c: any) => sum + Number(c.collectedAmount || 0), 0),
+      totalRemaining: collectionReports.reduce((sum: number, c: any) => sum + Number(c.remainingAmount || 0), 0),
     };
 
     return {
       dateKey: todayKey,
       visits,
       sales,
-      dailyReports: dailyRes.data || [],
-      salesRepReports: salesRepRes.data || [],
-      collectionReports: colRes.data || [],
-      absenceReports: absRes.data || [],
-      salesSummary: { totalQty, totalAmount, totalWeightGrams: 0, totalWeightKg: 0, totalWeightTons: 0, sellIn: { amount: 0, qty: 0 }, sellOut: { amount: 0, qty: 0 } },
+      dailyReports,
+      salesRepReports,
+      collectionReports,
+      absenceReports,
+      salesSummary: {
+        totalQty,
+        totalAmount,
+        totalWeightGrams,
+        totalWeightKg: totalWeightGrams / 1000,
+        totalWeightTons: totalWeightGrams / 1_000_000,
+        sellIn: {
+          amount: sellInAmount,
+          qty: sellInQty,
+          weightGrams: sellInGrams,
+          weightKg: sellInGrams / 1000,
+          weightTons: sellInGrams / 1_000_000,
+        },
+        sellOut: {
+          amount: sellOutAmount,
+          qty: sellOutQty,
+          weightGrams: sellOutGrams,
+          weightKg: sellOutGrams / 1000,
+          weightTons: sellOutGrams / 1_000_000,
+        },
+      },
       collectionSummary,
-      targets: { specificTargets: [] },
+      targets: {
+        allowPriceAdjustment: settingsMap.allow_price_adjustment === 'true',
+        specificTargets: [],
+      },
     } as T;
   }
 
@@ -1987,59 +2254,208 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/daily-reports' && method === 'POST') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
-    const { reportType, transactionType, clientName, visitStatus, notes, offerNotes, fieldNotes, eventName, targetSalesAmount, realizedSalesAmount, targetVisitors, realizedVisitors, expenses, totalExpense, obstacles, suggestions, items, photos, lat, lng, accuracy, dateKey } = bodyObj || {};
-    const dKey = dateKey || getJakartaDateKey();
-    const reportedIso = new Date().toISOString();
+    const {
+      reportType,
+      transactionType,
+      clientName,
+      visitStatus,
+      notes,
+      offerNotes,
+      fieldNotes,
+      eventName,
+      targetSalesAmount,
+      realizedSalesAmount,
+      targetVisitors,
+      realizedVisitors,
+      expenses,
+      totalExpense,
+      obstacles,
+      suggestions,
+      items,
+      photos,
+      activityPhotos,
+      transactionProofPhoto,
+      lat,
+      lng,
+      accuracy,
+      dateKey,
+      reportedAt,
+    } = bodyObj || {};
+    const reportedIso = reportedAt ? new Date(reportedAt).toISOString() : new Date().toISOString();
+    const dKey = dateKey || getJakartaDateKey(reportedIso);
 
-    const totalQty = (items || []).reduce((s: number, i: any) => s + Number(i.quantity || 0), 0);
-    const totalSalesAmount = (items || []).reduce((s: number, i: any) => s + Number(i.totalAmount || 0), 0);
+    const rawItems = Array.isArray(items) ? items : [];
+    const productIds = Array.from(
+      new Set(rawItems.map((i: any) => Number(i.productId)).filter((id: number) => Number.isInteger(id) && id > 0))
+    );
+    const prodMap = new Map<number, any>();
+    if (productIds.length > 0) {
+      const { data: prodRows } = await supabase.from('products').select('*').in('id', productIds);
+      for (const p of prodRows || []) prodMap.set(Number(p.id), p);
+    }
 
-    const { data: reportData, error: reportErr } = await supabase.from('daily_reports').insert({
-      user_id: user.id,
-      report_type: reportType || 'spg_stay',
-      transaction_type: transactionType || 'sell_out',
-      date_key: dKey,
-      lat: lat ? Number(lat) : null,
-      lng: lng ? Number(lng) : null,
-      accuracy: accuracy ? Number(accuracy) : null,
-      client_name: clientName || '',
-      visit_status: visitStatus || '',
-      offer_notes: offerNotes || '',
-      notes: notes || '',
-      field_notes: fieldNotes || '',
-      event_name: eventName || '',
-      target_sales_amount: Number(targetSalesAmount || 0),
-      realized_sales_amount: Number(realizedSalesAmount || 0),
-      target_visitors: Number(targetVisitors || 0),
-      realized_visitors: Number(realizedVisitors || 0),
-      expenses_json: JSON.stringify(expenses || []),
-      total_expense: Number(totalExpense || 0),
-      obstacles: obstacles || '',
-      suggestions: suggestions || '',
-      total_qty: totalQty,
-      total_sales_amount: totalSalesAmount,
-      sales_items_json: JSON.stringify(items || []),
-      area_id: user.areaId,
-      area_name: user.areaName || '',
-      sub_area_id: user.subAreaId,
-      sub_area_name: user.subAreaName || '',
-      reported_at: reportedIso,
-    }).select().single();
+    const enrichedItems = rawItems
+      .map((it: any) => {
+        const pid = Number(it.productId || 0);
+        const prod = prodMap.get(pid);
+        const orderUnit = it.orderUnit === 'ctn' || it.orderUnit === 'dus' ? it.orderUnit : 'pack';
+        const rawQty = Math.max(0, Math.round(Number(it.quantity || 0)));
+        if (!pid || rawQty <= 0) return null;
+        const packsPerCarton = prod?.packs_per_carton ? Number(prod.packs_per_carton) : null;
+        const equivalentPacks =
+          (orderUnit === 'ctn' || orderUnit === 'dus') && packsPerCarton && packsPerCarton > 0
+            ? rawQty * packsPerCarton
+            : rawQty;
+        const unitPrice =
+          it.unitPrice !== undefined && it.unitPrice !== null && it.unitPrice !== ''
+            ? Number(it.unitPrice)
+            : Number(prod?.unit_price || 0);
+        const totalAmount =
+          it.totalAmount !== undefined && it.totalAmount !== null
+            ? Number(it.totalAmount)
+            : equivalentPacks * unitPrice;
+        const itemTxType = it.transactionType || transactionType || (reportType === 'spg_stay' || reportType === 'event' ? 'sell_out' : 'sell_out');
+        return {
+          productId: pid,
+          productSku: it.productSku || prod?.sku || '',
+          productName: it.productName || prod?.name || `Produk #${pid}`,
+          productCategory: prod?.category || 'Umum',
+          productUnit: it.productUnit || prod?.unit || 'pack',
+          baseUnit: prod?.unit || 'pack',
+          orderUnit,
+          packsPerCarton,
+          quantity: rawQty,
+          equivalentPacks,
+          gramasiGrams: prod?.gramasi_grams ?? null,
+          unitPrice,
+          totalAmount,
+          transactionType: itemTxType,
+        };
+      })
+      .filter(Boolean) as any[];
+
+    const totalQty = enrichedItems.reduce((s, i) => s + Number(i.equivalentPacks || i.quantity || 0), 0);
+    const totalSalesAmount = enrichedItems.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
+    const cleanExpenses = Array.isArray(expenses) ? expenses : [];
+    const computedTotalExpense =
+      totalExpense !== undefined && totalExpense !== null
+        ? Number(totalExpense)
+        : cleanExpenses.reduce((s: number, e: any) => s + Number(e?.amount || 0), 0);
+
+    const txTypes = new Set(enrichedItems.map((i) => i.transactionType));
+    const resolvedReportTx =
+      txTypes.size > 1
+        ? 'mixed'
+        : txTypes.size === 1
+        ? Array.from(txTypes)[0]
+        : transactionType || (reportType === 'spg_stay' || reportType === 'event' ? 'sell_out' : 'sell_out');
+
+    const { data: reportData, error: reportErr } = await supabase
+      .from('daily_reports')
+      .insert({
+        user_id: user.id,
+        report_type: reportType || 'spg_stay',
+        transaction_type: resolvedReportTx,
+        date_key: dKey,
+        lat: lat !== undefined && lat !== null ? Number(lat) : null,
+        lng: lng !== undefined && lng !== null ? Number(lng) : null,
+        accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
+        client_name: clientName || '',
+        visit_status: visitStatus || '',
+        offer_notes: offerNotes || '',
+        notes: notes || '',
+        field_notes: fieldNotes || '',
+        event_name: eventName || '',
+        target_sales_amount: Number(targetSalesAmount || 0),
+        realized_sales_amount: Number(realizedSalesAmount || 0),
+        target_visitors: Number(targetVisitors || 0),
+        realized_visitors: Number(realizedVisitors || 0),
+        expenses_json: JSON.stringify(cleanExpenses),
+        total_expense: computedTotalExpense,
+        obstacles: obstacles || '',
+        suggestions: suggestions || '',
+        total_qty: totalQty,
+        total_sales_amount: totalSalesAmount,
+        sales_items_json: JSON.stringify(enrichedItems),
+        area_id: user.areaId,
+        area_name: user.areaName || '',
+        sub_area_id: user.subAreaId,
+        sub_area_name: user.subAreaName || '',
+        reported_at: reportedIso,
+      })
+      .select()
+      .single();
 
     if (reportErr) throw new ApiError(reportErr.message, 400);
 
+    // Upload photos from activityPhotos, transactionProofPhoto, and/or legacy photos array
+    const photoQueue: Array<{ dataUrl: string; kind: 'activity' | 'transaction_proof'; capturedAt?: string }> = [];
+    if (Array.isArray(activityPhotos)) {
+      for (const ph of activityPhotos) {
+        if (ph?.dataUrl) photoQueue.push({ dataUrl: ph.dataUrl, kind: 'activity', capturedAt: ph.capturedAt });
+      }
+    }
+    if (transactionProofPhoto?.dataUrl) {
+      photoQueue.push({
+        dataUrl: transactionProofPhoto.dataUrl,
+        kind: 'transaction_proof',
+        capturedAt: transactionProofPhoto.capturedAt,
+      });
+    }
     if (Array.isArray(photos)) {
       for (const ph of photos) {
-        if (ph.dataUrl) {
-          const filename = await uploadDataUrlToStorage(ph.dataUrl, 'daily-photos');
-          await supabase.from('daily_report_photos').insert({
-            report_id: reportData.id,
-            photo_kind: ph.kind || 'activity',
-            photo_filename: filename,
-            captured_at: reportedIso,
+        if (ph?.dataUrl) {
+          photoQueue.push({
+            dataUrl: ph.dataUrl,
+            kind: ph.kind === 'transaction_proof' ? 'transaction_proof' : 'activity',
+            capturedAt: ph.capturedAt,
           });
         }
       }
+    }
+
+    for (const ph of photoQueue) {
+      const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
+      await supabase.from('daily_report_photos').insert({
+        report_id: reportData.id,
+        photo_kind: ph.kind,
+        photo_filename: storagePath,
+        captured_at: ph.capturedAt || reportedIso,
+      });
+    }
+
+    // Insert corresponding sales_reports rows for accurate daily accumulation & monitoring
+    if (enrichedItems.length > 0) {
+      const salesRows = enrichedItems.map((it) => ({
+        user_id: user.id,
+        product_id: it.productId,
+        product_sku: it.productSku,
+        product_name: it.productName,
+        product_category: it.productCategory || 'Umum',
+        product_unit: it.productUnit || 'pack',
+        quantity: it.equivalentPacks,
+        order_unit: it.orderUnit,
+        order_qty: it.quantity,
+        unit_price: it.unitPrice,
+        applied_unit_price: it.unitPrice,
+        total_amount: it.totalAmount,
+        client_name: clientName || eventName || '',
+        notes: notes || '',
+        date_key: dKey,
+        daily_report_id: reportData.id,
+        source_type: reportType || 'spg_stay',
+        transaction_type: it.transactionType || 'sell_out',
+        area_id: user.areaId,
+        area_name: user.areaName || '',
+        sub_area_id: user.subAreaId,
+        sub_area_name: user.subAreaName || '',
+        reported_at: reportedIso,
+      }));
+      await supabase.from('sales_reports').insert(salesRows);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'daily-report' } }));
     }
 
     return { report: reportData } as T;
@@ -2048,63 +2464,191 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/sales-rep/reports' && method === 'POST') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
-    const { subType, transactionType, clientName, customerId, customerCode, customerPhone, customerAddress, offerNotes, offerStatus, followUpDate, items, outletName, outletAddress, outletOwner, outletPhone, outletType, outletPotential, notes, fieldNotes, photos, lat, lng, accuracy, dateKey } = bodyObj || {};
-    const dKey = dateKey || getJakartaDateKey();
-    const reportedIso = new Date().toISOString();
+    const {
+      subType,
+      transactionType,
+      clientName,
+      customerId,
+      customerCode,
+      customerPhone,
+      customerAddress,
+      offerNotes,
+      offerStatus,
+      followUpDate,
+      items,
+      outletName,
+      outletAddress,
+      outletOwner,
+      outletPhone,
+      outletType,
+      outletPotential,
+      notes,
+      fieldNotes,
+      photos,
+      lat,
+      lng,
+      accuracy,
+      dateKey,
+      reportedAt,
+    } = bodyObj || {};
+    const reportedIso = reportedAt ? new Date(reportedAt).toISOString() : new Date().toISOString();
+    const dKey = dateKey || getJakartaDateKey(reportedIso);
 
-    const poTotalQty = (items || []).reduce((s: number, i: any) => s + Number(i.quantity || 0), 0);
-    const poTotalAmount = (items || []).reduce((s: number, i: any) => s + Number(i.totalAmount || 0), 0);
+    const rawItems = Array.isArray(items) ? items : [];
+    const productIds = Array.from(
+      new Set(rawItems.map((i: any) => Number(i.productId)).filter((id: number) => Number.isInteger(id) && id > 0))
+    );
+    const prodMap = new Map<number, any>();
+    if (productIds.length > 0) {
+      const { data: prodRows } = await supabase.from('products').select('*').in('id', productIds);
+      for (const p of prodRows || []) prodMap.set(Number(p.id), p);
+    }
 
-    const uploadedPhotos = [];
+    let resolvedCustomer: any = null;
+    if (customerId) {
+      const { data: cust } = await supabase
+        .from('customers')
+        .select('*, areas(name), sub_areas(name)')
+        .eq('id', Number(customerId))
+        .maybeSingle();
+      resolvedCustomer = cust;
+    }
+
+    const enrichedPoItems = rawItems
+      .map((it: any) => {
+        const pid = Number(it.productId || 0);
+        const prod = prodMap.get(pid);
+        const orderUnit = it.orderUnit === 'ctn' || it.orderUnit === 'dus' ? it.orderUnit : 'pack';
+        const rawQty = Math.max(0, Math.round(Number(it.quantity || 0)));
+        if (!pid || rawQty <= 0) return null;
+        const packsPerCarton = prod?.packs_per_carton ? Number(prod.packs_per_carton) : null;
+        const equivalentPacks =
+          (orderUnit === 'ctn' || orderUnit === 'dus') && packsPerCarton && packsPerCarton > 0
+            ? rawQty * packsPerCarton
+            : rawQty;
+        const unitPrice =
+          it.unitPrice !== undefined && it.unitPrice !== null && it.unitPrice !== ''
+            ? Number(it.unitPrice)
+            : Number(prod?.unit_price || 0);
+        const totalAmount =
+          it.totalAmount !== undefined && it.totalAmount !== null
+            ? Number(it.totalAmount)
+            : equivalentPacks * unitPrice;
+        return {
+          productId: pid,
+          productSku: it.productSku || prod?.sku || '',
+          productName: it.productName || prod?.name || `Produk #${pid}`,
+          productCategory: prod?.category || 'Umum',
+          productUnit: it.productUnit || prod?.unit || 'pack',
+          baseUnit: prod?.unit || 'pack',
+          orderUnit,
+          packsPerCarton,
+          quantity: rawQty,
+          equivalentPacks,
+          gramasiGrams: prod?.gramasi_grams ?? null,
+          unitPrice,
+          totalAmount,
+          transactionType: 'sell_in',
+        };
+      })
+      .filter(Boolean) as any[];
+
+    const poTotalQty = enrichedPoItems.reduce((s, i) => s + Number(i.equivalentPacks || i.quantity || 0), 0);
+    const poTotalAmount = enrichedPoItems.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
+
+    const uploadedPhotos: Array<{ photoFilename: string; capturedAt: string }> = [];
     if (Array.isArray(photos)) {
       for (const ph of photos) {
         if (typeof ph === 'string' && ph.startsWith('data:')) {
-          const fn = await uploadDataUrlToStorage(ph, 'sales-rep-photos');
-          uploadedPhotos.push(fn);
-        } else if (ph.filename) {
-          uploadedPhotos.push(ph.filename);
+          const { storagePath } = await uploadDataUrlWithPublicUrl(ph, 'sales-rep-photos');
+          uploadedPhotos.push({ photoFilename: storagePath, capturedAt: reportedIso });
+        } else if (ph?.dataUrl) {
+          const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'sales-rep-photos');
+          uploadedPhotos.push({ photoFilename: storagePath, capturedAt: ph.capturedAt || reportedIso });
+        } else if (ph?.photoFilename || ph?.filename) {
+          uploadedPhotos.push({
+            photoFilename: ph.photoFilename || ph.filename,
+            capturedAt: ph.capturedAt || reportedIso,
+          });
         }
       }
     }
 
-    const { data, error } = await supabase.from('sales_rep_reports').insert({
-      user_id: user.id,
-      sub_type: subType || 'penawaran',
-      transaction_type: transactionType || 'sell_in',
-      date_key: dKey,
-      lat: lat ? Number(lat) : null,
-      lng: lng ? Number(lng) : null,
-      accuracy: accuracy ? Number(accuracy) : null,
-      client_name: clientName || '',
-      customer_id: customerId ? Number(customerId) : null,
-      customer_code: customerCode || '',
-      customer_phone: customerPhone || '',
-      customer_address: customerAddress || '',
-      customer_area_name: user.areaName || '',
-      customer_sub_area_name: user.subAreaName || '',
-      offer_notes: offerNotes || '',
-      offer_status: offerStatus || '',
-      follow_up_date: followUpDate || '',
-      po_items_json: JSON.stringify(items || []),
-      po_total_qty: poTotalQty,
-      po_total_amount: poTotalAmount,
-      outlet_name: outletName || '',
-      outlet_address: outletAddress || '',
-      outlet_owner: outletOwner || '',
-      outlet_phone: outletPhone || '',
-      outlet_type: outletType || '',
-      outlet_potential: outletPotential || '',
-      notes: notes || '',
-      field_notes: fieldNotes || '',
-      photos_json: JSON.stringify(uploadedPhotos),
-      area_id: user.areaId,
-      area_name: user.areaName || '',
-      sub_area_id: user.subAreaId,
-      sub_area_name: user.subAreaName || '',
-      reported_at: reportedIso,
-    }).select().single();
+    const { data, error } = await supabase
+      .from('sales_rep_reports')
+      .insert({
+        user_id: user.id,
+        sub_type: subType || 'penawaran',
+        transaction_type: transactionType || 'sell_in',
+        date_key: dKey,
+        lat: lat !== undefined && lat !== null ? Number(lat) : null,
+        lng: lng !== undefined && lng !== null ? Number(lng) : null,
+        accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
+        client_name: clientName || resolvedCustomer?.name || '',
+        customer_id: customerId ? Number(customerId) : null,
+        customer_code: customerCode || resolvedCustomer?.code || '',
+        customer_phone: customerPhone || resolvedCustomer?.phone || '',
+        customer_address: customerAddress || resolvedCustomer?.address || '',
+        customer_area_name: resolvedCustomer?.areas?.name || user.areaName || '',
+        customer_sub_area_name: resolvedCustomer?.sub_areas?.name || user.subAreaName || '',
+        offer_notes: offerNotes || '',
+        offer_status: offerStatus || '',
+        follow_up_date: followUpDate || '',
+        po_items_json: JSON.stringify(enrichedPoItems),
+        po_total_qty: poTotalQty,
+        po_total_amount: poTotalAmount,
+        outlet_name: outletName || '',
+        outlet_address: outletAddress || '',
+        outlet_owner: outletOwner || '',
+        outlet_phone: outletPhone || '',
+        outlet_type: outletType || '',
+        outlet_potential: outletPotential || '',
+        notes: notes || '',
+        field_notes: fieldNotes || '',
+        photos_json: JSON.stringify(uploadedPhotos),
+        area_id: user.areaId,
+        area_name: user.areaName || '',
+        sub_area_id: user.subAreaId,
+        sub_area_name: user.subAreaName || '',
+        reported_at: reportedIso,
+      })
+      .select()
+      .single();
 
     if (error) throw new ApiError(error.message, 400);
+
+    if ((subType || 'penawaran') === 'po' && enrichedPoItems.length > 0) {
+      const salesRows = enrichedPoItems.map((it) => ({
+        user_id: user.id,
+        product_id: it.productId,
+        product_sku: it.productSku,
+        product_name: it.productName,
+        product_category: it.productCategory || 'Umum',
+        product_unit: it.productUnit || 'pack',
+        quantity: it.equivalentPacks,
+        order_unit: it.orderUnit,
+        order_qty: it.quantity,
+        unit_price: it.unitPrice,
+        applied_unit_price: it.unitPrice,
+        total_amount: it.totalAmount,
+        client_name: clientName || resolvedCustomer?.name || '',
+        notes: notes || '',
+        date_key: dKey,
+        source_type: 'sales_rep_po',
+        transaction_type: 'sell_in',
+        area_id: user.areaId,
+        area_name: user.areaName || '',
+        sub_area_id: user.subAreaId,
+        sub_area_name: user.subAreaName || '',
+        reported_at: reportedIso,
+      }));
+      await supabase.from('sales_reports').insert(salesRows);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'sales-rep' } }));
+    }
+
     return { report: data } as T;
   }
 
@@ -2117,7 +2661,8 @@ export async function handleSupabaseApiRequest<T>(
 
     let filename = '';
     if (photoBase64) {
-      filename = await uploadDataUrlToStorage(photoBase64, 'collection-photos');
+      const uploaded = await uploadDataUrlWithPublicUrl(photoBase64, 'collection-photos');
+      filename = uploaded.storagePath;
     }
 
     const { data, error } = await supabase.from('collection_reports').insert({
@@ -2164,6 +2709,10 @@ export async function handleSupabaseApiRequest<T>(
       }
     }
 
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'collector' } }));
+    }
+
     return { report: data } as T;
   }
 
@@ -2176,7 +2725,8 @@ export async function handleSupabaseApiRequest<T>(
 
     let filename = '';
     if (photoBase64) {
-      filename = await uploadDataUrlToStorage(photoBase64, 'absence-photos');
+      const uploaded = await uploadDataUrlWithPublicUrl(photoBase64, 'absence-photos');
+      filename = uploaded.storagePath;
     }
 
     const { data, error } = await supabase.from('absence_reports').insert({
@@ -2199,6 +2749,11 @@ export async function handleSupabaseApiRequest<T>(
     }).select().single();
 
     if (error) throw new ApiError(error.message, 400);
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'absence' } }));
+    }
+
     return { report: data } as T;
   }
 
