@@ -80,6 +80,16 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
     loadEvaluation();
   }, [loadEvaluation, refreshKey]);
 
+  useEffect(() => {
+    const handleUpdated = () => {
+      void loadEvaluation();
+    };
+    window.addEventListener('pbs:monitoring-updated', handleUpdated);
+    return () => {
+      window.removeEventListener('pbs:monitoring-updated', handleUpdated);
+    };
+  }, [loadEvaluation]);
+
   const viewerRank = getRoleRank(viewerRole);
 
   const categoryOptions = useMemo<EmployeeCategory[]>(() => {
@@ -303,10 +313,10 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
         </div>
       )}
 
-      {/* Leader missing area notice */}
+      {/* Leader / ASM missing area notice */}
       {data?.leaderAreaMissing && (
         <div className="m-4 sm:m-6 rounded-xl border border-amber-400 bg-amber-50 px-4 py-4 text-xs sm:text-sm font-semibold text-amber-950">
-          Area kerja Leader/SPV belum ditetapkan oleh Super Admin. Evaluasi target downline akan muncul setelah Super Admin menetapkan area kerja Anda.
+          Area kerja {viewerRole} belum ditetapkan oleh Super Admin. Evaluasi target bawahan akan muncul setelah Super Admin menetapkan area kerja atau tim bawahan Anda.
         </div>
       )}
 
@@ -598,9 +608,22 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
                                 className="rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs space-y-0.5"
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="font-bold text-slate-800">
-                                    {t.period} · {formatTargetScopeLabel(t)}
-                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-slate-800">
+                                      {t.period} · {formatTargetScopeLabel(t)}
+                                    </span>
+                                    {t.transactionType && t.transactionType !== 'all' && (
+                                      <span
+                                        className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                          t.transactionType === 'sell_in'
+                                            ? 'border-blue-200 bg-blue-50 text-blue-800'
+                                            : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                        }`}
+                                      >
+                                        {t.transactionType === 'sell_in' ? 'Sell In' : 'Sell Out'}
+                                      </span>
+                                    )}
+                                  </div>
                                   <span
                                     className={`font-mono font-extrabold tabular-nums whitespace-nowrap shrink-0 ${
                                       t.isAchieved ? 'text-emerald-700' : 'text-red-700'

@@ -9,6 +9,7 @@ import {
   gramsToTons,
 } from './supabaseHelpers';
 import { getRoleRank } from '../types';
+import { buildWhatsAppMonitoringReportText } from '../utils/whatsappReport';
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
   if (raw === null || raw === undefined) return fallback;
@@ -92,6 +93,372 @@ async function verifySessionUser(token: string | null) {
   const { data, error } = await supabase.rpc('app_verify_session', { p_token: token });
   if (error || !data) return null;
   return data as any;
+}
+
+type TargetPeriod = 'harian' | 'mingguan' | 'bulanan';
+type TargetTxType = 'all' | 'sell_in' | 'sell_out';
+
+const MONTH_NAMES_ID = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+function normalizeTargetPeriod(val: unknown): TargetPeriod {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'harian' || s === 'mingguan' || s === 'bulanan') return s;
+  return 'bulanan';
+}
+
+function normalizeTargetTxType(val: unknown): TargetTxType {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'sell_in' || s === 'sell_out' || s === 'all') return s;
+  return 'all';
+}
+
+function normalizeSaleTxType(val: unknown): 'sell_in' | 'sell_out' {
+  return String(val || '').trim().toLowerCase() === 'sell_out' ? 'sell_out' : 'sell_in';
+}
+
+function formatUtcDateKey(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseDateKeyParts(dateKey: string): { year: number; month: number; day: number } {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || '').trim());
+  if (match) {
+    return {
+      year: Number(match[1]),
+      month: Number(match[2]),
+      day: Number(match[3]),
+    };
+  }
+  const now = new Date();
+  return {
+    year: now.getUTCFullYear(),
+    month: now.getUTCMonth() + 1,
+    day: now.getUTCDate(),
+  };
+}
+
+function getTargetPeriodRange(period: TargetPeriod, todayKey: string): { startDate: string; endDate: string } {
+  const { year, month, day } = parseDateKeyParts(todayKey);
+  if (period === 'harian') {
+    return { startDate: todayKey, endDate: todayKey };
+  }
+  if (period === 'mingguan') {
+    const cur = new Date(Date.UTC(year, month - 1, day));
+    const dow = cur.getUTCDay(); // 0=Sun..6=Sat
+    const diffToMon = dow === 0 ? -6 : 1 - dow;
+    const mon = new Date(Date.UTC(year, month - 1, day + diffToMon));
+    const sun = new Date(Date.UTC(year, month - 1, day + diffToMon + 6));
+    return {
+      startDate: formatUtcDateKey(mon),
+      endDate: formatUtcDateKey(sun),
+    };
+  }
+  const firstDay = new Date(Date.UTC(year, month - 1, 1));
+  const lastDay = new Date(Date.UTC(year, month, 0));
+  return {
+    startDate: formatUtcDateKey(firstDay),
+    endDate: formatUtcDateKey(lastDay),
+  };
+}
+
+function getEarliestTargetWindow(todayKey: string): { startDate: string; endDate: string } {
+  const weekRange = getTargetPeriodRange('mingguan', todayKey);
+  const monthRange = getTargetPeriodRange('bulanan', todayKey);
+  return {
+    startDate: weekRange.startDate < monthRange.startDate ? weekRange.startDate : monthRange.startDate,
+    endDate: weekRange.endDate > monthRange.endDate ? weekRange.endDate : monthRange.endDate,
+  };
+}
+
+function buildClosingStatus(todayKey: string, closingReminderDaysRaw: unknown) {
+  const { year, month, day } = parseDateKeyParts(todayKey);
+  const lastDayDate = new Date(Date.UTC(year, month, 0));
+  const lastDayNum = lastDayDate.getUTCDate();
+  const monthEndDateKey = formatUtcDateKey(lastDayDate);
+  const parsedReminder = Number(closingReminderDaysRaw);
+  const closingReminderDays =
+    Number.isFinite(parsedReminder) && parsedReminder >= 1 && parsedReminder <= 15
+      ? Math.round(parsedReminder)
+      : 5;
+  const daysRemaining = Math.max(0, lastDayNum - day);
+  const monthLabel = `${MONTH_NAMES_ID[Math.max(0, Math.min(11, month - 1))]} ${year}`;
+  return {
+    todayKey,
+    monthEndDateKey,
+    monthLabel,
+    daysRemaining,
+    closingReminderDays,
+    isClosingWindow: daysRemaining <= closingReminderDays,
+  };
+}
+
+function parseTargetProductIds(productIdsJson: unknown, fallbackProductId?: unknown): number[] {
+  const parsed = safeJsonParse<unknown[]>(productIdsJson, []);
+  const ids = Array.isArray(parsed)
+    ? parsed.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  if (ids.length === 0 && fallbackProductId !== null && fallbackProductId !== undefined) {
+    const fb = Number(fallbackProductId);
+    if (Number.isFinite(fb) && fb > 0) ids.push(fb);
+  }
+  return Array.from(new Set(ids));
+}
+
+function dispatchMonitoringUpdated(source: string) {
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source } }));
+    } catch {
+      // Ignore event dispatch errors in restricted contexts
+    }
+  }
+}
+
+interface ScopedTargetUser {
+  id: number;
+  fullName: string;
+  phone: string;
+  role: string;
+  employeeCategory: string;
+  leaderId: number | null;
+  leaderName: string | null;
+  areaId: number | null;
+  areaName: string;
+  areaIds: number[];
+  isActive: boolean;
+}
+
+function resolveScopedUsersForTargets(
+  viewer: any,
+  rawUsers: any[],
+  areaMap: Map<number, any>
+): {
+  allUsers: ScopedTargetUser[];
+  manageableSubordinates: ScopedTargetUser[];
+  manageableUserIdSet: Set<number>;
+  leaderAreaMissing: boolean;
+} {
+  const userNameById = new Map<number, string>(
+    (rawUsers || []).map((u: any) => [Number(u.id), String(u.full_name || '')])
+  );
+  const allUsers: ScopedTargetUser[] = (rawUsers || []).map((u: any) => {
+    const areaIds = parseUserAreaIds(u.area_ids_json, u.area_id);
+    const primaryAreaId = u.area_id ? Number(u.area_id) : areaIds[0] || null;
+    const primaryAreaName =
+      u.areas?.name || (primaryAreaId ? areaMap.get(primaryAreaId)?.name : null) || '-';
+    return {
+      id: Number(u.id),
+      fullName: String(u.full_name || ''),
+      phone: String(u.phone || ''),
+      role: String(u.role || 'Karyawan'),
+      employeeCategory: String(u.employee_category || 'Sales Representatif'),
+      leaderId: u.leader_id ? Number(u.leader_id) : null,
+      leaderName: u.leader_id ? userNameById.get(Number(u.leader_id)) || null : null,
+      areaId: primaryAreaId,
+      areaName: String(primaryAreaName || '-'),
+      areaIds,
+      isActive: Boolean(u.is_active),
+    };
+  });
+
+  const viewerId = Number(viewer.id);
+  const viewerRank = getRoleRank(viewer.role);
+  const viewerRow = allUsers.find((u) => u.id === viewerId);
+  const viewerAreaIds = parseUserAreaIds(
+    viewerRow ? viewerRow.areaIds : viewer.areaIds,
+    viewerRow ? viewerRow.areaId : viewer.areaId
+  );
+
+  // Recursive downline tree (excluding viewer itself)
+  const treeVisited = new Set<number>([viewerId]);
+  const strictDownlineSet = new Set<number>();
+  let added = true;
+  while (added) {
+    added = false;
+    for (const u of allUsers) {
+      if (u.leaderId && treeVisited.has(u.leaderId) && !treeVisited.has(u.id)) {
+        treeVisited.add(u.id);
+        strictDownlineSet.add(u.id);
+        added = true;
+      }
+    }
+  }
+
+  const leaderAreaMissing =
+    (viewer.role === 'Leader/SPV' || viewer.role === 'Area Sales Manager') &&
+    viewerAreaIds.length === 0 &&
+    strictDownlineSet.size === 0;
+
+  let manageableSubordinates: ScopedTargetUser[] = [];
+  if (viewerRank >= 6) {
+    // Super Admin can manage all non-Super-Admin users
+    manageableSubordinates = allUsers.filter((u) => getRoleRank(u.role) < 6);
+  } else if (viewerRank === 5) {
+    // Nasional Sales Manager: all users below NSM (if specific areas set, filter by them; otherwise national)
+    manageableSubordinates = allUsers.filter((u) => {
+      if (u.id === viewerId || getRoleRank(u.role) >= viewerRank) return false;
+      if (strictDownlineSet.has(u.id)) return true;
+      if (viewerAreaIds.length === 0) return true;
+      return u.areaIds.some((aid) => viewerAreaIds.includes(aid));
+    });
+  } else if (viewerRank >= 2) {
+    // Leader/SPV (2), Area Sales Manager (3), Regional Sales Manager (4)
+    manageableSubordinates = allUsers.filter((u) => {
+      if (u.id === viewerId || getRoleRank(u.role) >= viewerRank) return false;
+      if (strictDownlineSet.has(u.id)) return true;
+      if (viewerAreaIds.length > 0 && u.areaIds.some((aid) => viewerAreaIds.includes(aid))) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  const manageableUserIdSet = new Set<number>(manageableSubordinates.map((u) => u.id));
+  return {
+    allUsers,
+    manageableSubordinates,
+    manageableUserIdSet,
+    leaderAreaMissing,
+  };
+}
+
+function computeSpecificTargetProgress(
+  targetRow: any,
+  allSalesRows: any[],
+  productMap: Map<number, any>,
+  todayKey: string,
+  txFilterOverride: TargetTxType = 'all'
+) {
+  const period = normalizeTargetPeriod(targetRow.period);
+  const targetTxType = normalizeTargetTxType(targetRow.transaction_type);
+  const { startDate, endDate } = getTargetPeriodRange(period, todayKey);
+  const productIds = parseTargetProductIds(targetRow.product_ids_json, targetRow.product_id);
+  const category = targetRow.category ? String(targetRow.category).trim() : null;
+
+  const targetProducts = productIds
+    .map((pid) => {
+      const p = productMap.get(pid);
+      if (!p) return null;
+      return {
+        id: Number(p.id),
+        name: String(p.name || ''),
+        sku: String(p.sku || ''),
+        unit: String(p.unit || 'pack'),
+      };
+    })
+    .filter((x): x is { id: number; name: string; sku: string; unit: string } => Boolean(x));
+
+  const primaryProd = targetProducts[0] || null;
+  const targetUserId = Number(targetRow.user_id);
+
+  let actualAmount = 0;
+  let actualQty = 0;
+  let actualGrams = 0;
+
+  for (const s of allSalesRows || []) {
+    if (Number(s.user_id) !== targetUserId) continue;
+    const dk = String(s.date_key || '');
+    if (!dk || dk < startDate || dk > endDate) continue;
+
+    const saleTx = normalizeSaleTxType(s.transaction_type);
+    if (targetTxType !== 'all' && saleTx !== targetTxType) continue;
+    if (txFilterOverride !== 'all' && saleTx !== txFilterOverride) continue;
+
+    const salePid = Number(s.product_id || 0);
+    if (productIds.length > 0) {
+      if (!productIds.includes(salePid)) continue;
+    } else if (category) {
+      const prodCat = String(
+        s.product_category || productMap.get(salePid)?.category || ''
+      ).trim();
+      if (prodCat.toLowerCase() !== category.toLowerCase()) continue;
+    }
+
+    const qty = Number(s.quantity || 0);
+    const amt = Number(s.total_amount || 0);
+    const gramasi = Number(productMap.get(salePid)?.gramasi_grams || 0);
+    if (Number.isFinite(amt)) actualAmount += amt;
+    if (Number.isFinite(qty)) actualQty += qty;
+    if (Number.isFinite(qty) && Number.isFinite(gramasi) && gramasi > 0) {
+      actualGrams += qty * gramasi;
+    }
+  }
+
+  const actualKg = gramsToKg(actualGrams);
+  const actualTons = gramsToTons(actualGrams);
+
+  const targetAmount = Math.max(0, Number(targetRow.target_amount || 0) || 0);
+  const targetQty = Math.max(0, Number(targetRow.target_qty || 0) || 0);
+  const targetTons = Math.max(0, Number(targetRow.target_tons || 0) || 0);
+
+  const pctAmount =
+    targetAmount > 0 ? Math.min(999, Math.round((actualAmount / targetAmount) * 100)) : null;
+  const pctQty =
+    targetQty > 0 ? Math.min(999, Math.round((actualQty / targetQty) * 100)) : null;
+  const pctTonnage =
+    targetTons > 0 ? Math.min(999, Math.round((actualTons / targetTons) * 100)) : null;
+
+  const shortfallAmount = targetAmount > 0 ? Math.max(0, Math.round(targetAmount - actualAmount)) : 0;
+  const shortfallQty = targetQty > 0 ? Math.max(0, Math.round(targetQty - actualQty)) : 0;
+  const shortfallTons =
+    targetTons > 0 ? Math.max(0, Number((targetTons - actualTons).toFixed(4))) : 0;
+
+  const activePcts = [pctAmount, pctQty, pctTonnage].filter((v): v is number => v !== null);
+  const effectivePct = activePcts.length > 0 ? Math.min(...activePcts) : 0;
+  const isAchieved = activePcts.length > 0 && activePcts.every((v) => v >= 100);
+
+  return {
+    id: Number(targetRow.id),
+    period,
+    transactionType: targetTxType,
+    startDate,
+    endDate,
+    targetAmount,
+    targetQty,
+    targetTons,
+    productId: productIds[0] || (targetRow.product_id ? Number(targetRow.product_id) : null),
+    productIds,
+    targetProducts,
+    productName: primaryProd?.name || null,
+    productSku: primaryProd?.sku || null,
+    productUnit: primaryProd?.unit || null,
+    category,
+    actualAmount,
+    actualQty,
+    actualGrams,
+    actualKg,
+    actualTons,
+    pctAmount,
+    pctQty,
+    pctTonnage,
+    shortfallAmount,
+    shortfallQty,
+    shortfallTons,
+    effectivePct,
+    isAchieved,
+    createdBy: targetRow.created_by ? Number(targetRow.created_by) : null,
+  };
+}
+
+function isMissingTargetOptionalColumnError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('transaction_type') || msg.includes('created_by');
 }
 
 export async function handleSupabaseApiRequest<T>(
@@ -217,16 +584,34 @@ export async function handleSupabaseApiRequest<T>(
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
     const todayKey = getJakartaDateKey();
+    const targetWindow = getEarliestTargetWindow(todayKey);
 
-    const [visitsRes, salesRes, dailyRes, salesRepRes, colRes, absRes, prodRes, settingsRes] = await Promise.all([
+    const [
+      visitsRes,
+      salesRes,
+      dailyRes,
+      salesRepRes,
+      colRes,
+      absRes,
+      prodRes,
+      settingsRes,
+      myTargetsRes,
+      windowSalesRes,
+    ] = await Promise.all([
       supabase.from('attendance_visits').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('captured_at', { ascending: false }),
       supabase.from('sales_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
       supabase.from('daily_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
       supabase.from('sales_rep_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
       supabase.from('collection_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('visited_at', { ascending: false }),
       supabase.from('absence_reports').select('*').eq('user_id', user.id).or(`date_key.eq.${todayKey},and(start_date.lte.${todayKey},end_date.gte.${todayKey})`).order('submitted_at', { ascending: false }),
-      supabase.from('products').select('id, gramasi_grams, packs_per_carton'),
+      supabase.from('products').select('id, sku, name, category, unit, gramasi_grams, packs_per_carton'),
       supabase.from('app_settings').select('key, value'),
+      supabase.from('employee_targets').select('*').eq('user_id', user.id).order('id', { ascending: false }),
+      supabase
+        .from('sales_reports')
+        .select('user_id, product_id, product_category, quantity, total_amount, date_key, transaction_type')
+        .gte('date_key', targetWindow.startDate)
+        .lte('date_key', targetWindow.endDate),
     ]);
 
     const rawDaily = dailyRes.data || [];
@@ -532,6 +917,76 @@ export async function handleSupabaseApiRequest<T>(
       totalRemaining: collectionReports.reduce((sum: number, c: any) => sum + Number(c.remainingAmount || 0), 0),
     };
 
+    const windowSales = windowSalesRes.data || [];
+    const closingStatus = buildClosingStatus(todayKey, settingsMap.closing_reminder_days);
+    const specificTargets = (myTargetsRes.data || []).map((t: any) =>
+      computeSpecificTargetProgress(t, windowSales, prodLookup, todayKey, 'all')
+    );
+
+    const gPeriod = normalizeTargetPeriod(settingsMap.global_target_period);
+    const gTargetAmount = Math.max(0, Number(settingsMap.global_target_amount || 0) || 0);
+    const gTargetQty = Math.max(0, Number(settingsMap.global_target_qty || 0) || 0);
+    const gTargetTons = Math.max(0, Number(settingsMap.global_target_tons || 0) || 0);
+    let globalTarget: any = null;
+    if (gTargetAmount > 0 || gTargetQty > 0 || gTargetTons > 0) {
+      const gRange = getTargetPeriodRange(gPeriod, todayKey);
+      let teamAmt = 0;
+      let teamQty = 0;
+      let teamGrams = 0;
+      let myAmt = 0;
+      let myQty = 0;
+      let myGrams = 0;
+      for (const s of windowSales) {
+        const dk = String(s.date_key || '');
+        if (!dk || dk < gRange.startDate || dk > gRange.endDate) continue;
+        const amt = Number(s.total_amount || 0) || 0;
+        const qty = Number(s.quantity || 0) || 0;
+        const grams = qty * Number(prodLookup.get(Number(s.product_id))?.gramasi_grams || 0);
+        teamAmt += amt;
+        teamQty += qty;
+        teamGrams += grams;
+        if (Number(s.user_id) === Number(user.id)) {
+          myAmt += amt;
+          myQty += qty;
+          myGrams += grams;
+        }
+      }
+      const teamKg = gramsToKg(teamGrams);
+      const teamTons = gramsToTons(teamGrams);
+      const myKg = gramsToKg(myGrams);
+      const myTons = gramsToTons(myGrams);
+      const pctAmt = gTargetAmount > 0 ? Math.min(999, Math.round((teamAmt / gTargetAmount) * 100)) : null;
+      const pctQtyVal = gTargetQty > 0 ? Math.min(999, Math.round((teamQty / gTargetQty) * 100)) : null;
+      const pctTonVal = gTargetTons > 0 ? Math.min(999, Math.round((teamTons / gTargetTons) * 100)) : null;
+      const activePcts = [pctAmt, pctQtyVal, pctTonVal].filter((v): v is number => v !== null);
+      const effectivePct = activePcts.length > 0 ? Math.min(...activePcts) : 0;
+      globalTarget = {
+        period: gPeriod,
+        startDate: gRange.startDate,
+        endDate: gRange.endDate,
+        targetAmount: gTargetAmount,
+        targetQty: gTargetQty,
+        targetTons: gTargetTons,
+        teamActualAmount: teamAmt,
+        teamActualQty: teamQty,
+        teamActualGrams: teamGrams,
+        teamActualKg: teamKg,
+        teamActualTons: teamTons,
+        myActualAmount: myAmt,
+        myActualQty: myQty,
+        myActualGrams: myGrams,
+        myActualKg: myKg,
+        myActualTons: myTons,
+        pct: pctAmt ?? pctQtyVal ?? pctTonVal ?? 0,
+        pctTonnage: pctTonVal,
+        shortfallAmount: gTargetAmount > 0 ? Math.max(0, Math.round(gTargetAmount - teamAmt)) : 0,
+        shortfallQty: gTargetQty > 0 ? Math.max(0, Math.round(gTargetQty - teamQty)) : 0,
+        shortfallTons: gTargetTons > 0 ? Math.max(0, Number((gTargetTons - teamTons).toFixed(4))) : 0,
+        effectivePct,
+        isAchieved: activePcts.length > 0 && activePcts.every((v) => v >= 100),
+      };
+    }
+
     return {
       dateKey: todayKey,
       visits,
@@ -564,7 +1019,9 @@ export async function handleSupabaseApiRequest<T>(
       collectionSummary,
       targets: {
         allowPriceAdjustment: settingsMap.allow_price_adjustment === 'true',
-        specificTargets: [],
+        closingStatus,
+        globalTarget,
+        specificTargets,
       },
     } as T;
   }
@@ -1100,6 +1557,339 @@ export async function handleSupabaseApiRequest<T>(
     const { error } = await supabase.from('announcements').delete().eq('id', annId);
     if (error) throw new ApiError(error.message, 400);
     return { ok: true } as T;
+  }
+
+  if (pathname === '/api/monitoring/whatsapp-report' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const todayKey = getJakartaDateKey();
+    const startDate = searchParams.get('startDate') || todayKey;
+    const endDate = searchParams.get('endDate') || startDate;
+    const recapMode = (searchParams.get('recapMode') || 'person') as any;
+    const detailMode = (searchParams.get('detailMode') || 'both') as any;
+    const groupBy = (searchParams.get('groupBy') || 'area') as any;
+    const transactionTypeFilter = (searchParams.get('transactionType') || 'all') as any;
+    const sortBy = (searchParams.get('sortBy') || 'latest') as any;
+    const storeDetailMode = (searchParams.get('storeDetailMode') || 'detail') as any;
+    const storeSortBy = (searchParams.get('storeSortBy') || 'omzet_desc') as any;
+    const storeSearch = searchParams.get('storeSearch') || '';
+    const filterAreaId = searchParams.get('areaId') ? Number(searchParams.get('areaId')) : null;
+    const filterSubAreaId = searchParams.get('subAreaId') ? Number(searchParams.get('subAreaId')) : null;
+    const filterLeaderId = searchParams.get('leaderId') ? Number(searchParams.get('leaderId')) : null;
+    const filterCategory = searchParams.get('category') || '';
+    const userIdsParam = searchParams.get('userIds') || '';
+    const specificUserIds = userIdsParam ? new Set(userIdsParam.split(',').map(Number)) : null;
+
+    const [
+      usersRes,
+      areasRes,
+      subAreasRes,
+      productsRes,
+      attendanceRes,
+      dailyRes,
+      salesRes,
+      salesRepRes,
+      collectionRes,
+      absenceRes,
+    ] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, email_alias, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, areas(name), sub_areas(name)').order('full_name', { ascending: true }),
+      supabase.from('areas').select('*').order('name', { ascending: true }),
+      supabase.from('sub_areas').select('*, areas(code, name)').order('name', { ascending: true }),
+      supabase.from('products').select('id, sku, name, category, unit, unit_price, packs_per_carton, gramasi_grams'),
+      supabase.from('attendance_visits').select('*').gte('date_key', startDate).lte('date_key', endDate),
+      supabase.from('daily_reports').select('*').gte('date_key', startDate).lte('date_key', endDate),
+      supabase.from('sales_reports').select('*').gte('date_key', startDate).lte('date_key', endDate),
+      supabase.from('sales_rep_reports').select('*').gte('date_key', startDate).lte('date_key', endDate),
+      supabase.from('collection_reports').select('*').gte('date_key', startDate).lte('date_key', endDate),
+      supabase.from('absence_reports').select('*').or(`and(date_key.gte.${startDate},date_key.lte.${endDate}),and(start_date.lte.${endDate},end_date.gte.${startDate})`),
+    ]);
+
+    const rawUsers = usersRes.data || [];
+    const rawAreas = areasRes.data || [];
+    const areaMap = new Map(rawAreas.map((a: any) => [Number(a.id), a]));
+    const productMap = new Map((productsRes.data || []).map((p: any) => [Number(p.id), p]));
+    const userNameById = new Map(rawUsers.map((u: any) => [Number(u.id), u.full_name || '']));
+
+    const allUsers = rawUsers.map((u: any) => {
+      const areaIds = parseUserAreaIds(u.area_ids_json, u.area_id);
+      return {
+        id: Number(u.id),
+        fullName: u.full_name || '',
+        phone: u.phone || '',
+        role: u.role,
+        employeeCategory: u.employee_category || 'Sales Representatif',
+        leaderId: u.leader_id ? Number(u.leader_id) : null,
+        leaderName: u.leader_id ? userNameById.get(Number(u.leader_id)) || null : null,
+        areaId: u.area_id ? Number(u.area_id) : areaIds[0] || null,
+        areaName: u.areas?.name || (areaIds[0] ? areaMap.get(areaIds[0])?.name || null : '-') || '-',
+        areaIds,
+        subAreaId: u.sub_area_id ? Number(u.sub_area_id) : null,
+        subAreaName: u.sub_areas?.name || '-',
+        isActive: Boolean(u.is_active),
+      };
+    });
+
+    const viewerRank = getRoleRank(viewer.role);
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+    let scopedUsers = allUsers;
+    if (viewerRank < 5) {
+      const downlineSet = new Set<number>([Number(viewer.id)]);
+      let added = true;
+      while (added) {
+        added = false;
+        for (const u of allUsers) {
+          if (u.leaderId && downlineSet.has(u.leaderId) && !downlineSet.has(u.id)) {
+            downlineSet.add(u.id);
+            added = true;
+          }
+        }
+      }
+      scopedUsers = allUsers.filter((u) => {
+        if (u.role === 'Super Admin') return false;
+        if (downlineSet.has(u.id)) return true;
+        if (viewerAreaIds.length > 0) return u.areaIds.some((aid) => viewerAreaIds.includes(aid));
+        return false;
+      });
+    }
+
+    const filteredUsers = scopedUsers.filter((u) => {
+      if (filterAreaId && !u.areaIds.includes(filterAreaId)) return false;
+      if (filterSubAreaId && u.subAreaId !== filterSubAreaId) return false;
+      if (filterLeaderId && u.leaderId !== filterLeaderId) return false;
+      if (filterCategory && u.employeeCategory !== filterCategory) return false;
+      if (specificUserIds && specificUserIds.size > 0 && !specificUserIds.has(u.id)) return false;
+      return true;
+    });
+
+    const startDt = new Date(startDate);
+    const endDt = new Date(endDate);
+    const totalDays = Math.max(1, Math.round((endDt.getTime() - startDt.getTime()) / (1000 * 3600 * 24)) + 1);
+
+    const availableEmployees = filteredUsers.map((u) => ({
+      id: u.id,
+      fullName: u.fullName,
+      phone: u.phone || '',
+      role: u.role as any,
+      employeeCategory: u.employeeCategory as any,
+      areaId: u.areaId,
+      areaName: u.areaName,
+      subAreaId: u.subAreaId,
+      subAreaName: u.subAreaName,
+    }));
+
+    const employeesData: any[] = filteredUsers.map((u) => {
+      const userAtt = (attendanceRes.data || []).filter((v: any) => Number(v.user_id) === u.id);
+      const userSales = (salesRes.data || []).filter((s: any) => Number(s.user_id) === u.id);
+      const userCols = (collectionRes.data || []).filter((c: any) => Number(c.user_id) === u.id);
+      const userAbs = (absenceRes.data || []).filter((a: any) => Number(a.user_id) === u.id);
+
+      let daysHadir = 0;
+      let daysIzin = 0;
+      let daysSakit = 0;
+      let daysCuti = 0;
+      let daysLibur = 0;
+      let daysAlpha = 0;
+
+      const presentDates = new Set<string>();
+      for (const v of userAtt) {
+        if (v.date_key) presentDates.add(v.date_key);
+      }
+      daysHadir = presentDates.size;
+
+      for (const ab of userAbs) {
+        if (ab.absence_type === 'Izin') daysIzin++;
+        else if (ab.absence_type === 'Sakit') daysSakit++;
+        else if (ab.absence_type === 'Cuti') daysCuti++;
+        else if (ab.absence_type === 'Libur') daysLibur++;
+      }
+
+      if (daysHadir === 0 && daysIzin === 0 && daysSakit === 0 && daysCuti === 0 && daysLibur === 0) {
+        daysAlpha = Math.max(0, totalDays - (daysHadir + daysIzin + daysSakit + daysCuti + daysLibur));
+      }
+
+      let sellInAmt = 0;
+      let sellInQty = 0;
+      let sellInGrams = 0;
+      let sellOutAmt = 0;
+      let sellOutQty = 0;
+      let sellOutGrams = 0;
+
+      for (const s of userSales) {
+        const qty = Number(s.quantity || 0);
+        const amt = Number(s.total_amount || 0);
+        const prod = s.product_id ? productMap.get(Number(s.product_id)) : null;
+        const grams = qty * Number(s.gramasi_grams || prod?.gramasi_grams || 0);
+        if ((s.transaction_type || 'sell_in') === 'sell_out') {
+          sellOutAmt += amt;
+          sellOutQty += qty;
+          sellOutGrams += grams;
+        } else {
+          sellInAmt += amt;
+          sellInQty += qty;
+          sellInGrams += grams;
+        }
+      }
+
+      const totalCollected = userCols.reduce((sum: number, c: any) => sum + Number(c.collected_amount || 0), 0);
+      const latestAtt = userAtt[0];
+
+      return {
+        userId: u.id,
+        fullName: u.fullName,
+        phone: u.phone,
+        role: u.role,
+        employeeCategory: u.employeeCategory,
+        areaName: u.areaName,
+        subAreaName: u.subAreaName,
+        daysHadir,
+        daysIzin,
+        daysSakit,
+        daysCuti,
+        daysLibur,
+        daysAlpha,
+        attendancePct: totalDays > 0 ? Math.round((daysHadir / totalDays) * 100) : 0,
+        latestStatusLabel: latestAtt?.visit_status || (daysHadir > 0 ? 'Hadir' : daysIzin > 0 ? 'Izin' : 'Belum Absen'),
+        firstCheckInTime: latestAtt?.captured_at || null,
+        lastActivityTime: latestAtt?.captured_at || null,
+        lastLocation: latestAtt?.client_name || '-',
+        lastNote: latestAtt?.notes || '-',
+        sellIn: {
+          amount: sellInAmt,
+          packQty: sellInQty,
+          ctnOrderQty: 0,
+          packOrderQty: 0,
+          weightGrams: sellInGrams,
+          weightKg: gramsToKg(sellInGrams),
+          weightTons: gramsToTons(sellInGrams),
+        },
+        sellOut: {
+          amount: sellOutAmt,
+          packQty: sellOutQty,
+          ctnOrderQty: 0,
+          packOrderQty: 0,
+          weightGrams: sellOutGrams,
+          weightKg: gramsToKg(sellOutGrams),
+          weightTons: gramsToTons(sellOutGrams),
+        },
+        totalAmount: sellInAmt + sellOutAmt,
+        totalQty: sellInQty + sellOutQty,
+        totalCtnOrderQty: 0,
+        totalPackOrderQty: 0,
+        totalPackQty: sellInQty + sellOutQty,
+        totalWeightGrams: sellInGrams + sellOutGrams,
+        totalWeightKg: gramsToKg(sellInGrams + sellOutGrams),
+        totalWeightTons: gramsToTons(sellInGrams + sellOutGrams),
+        collectionCount: userCols.length,
+        totalCollectedAmount: totalCollected,
+      };
+    });
+
+    const totalTeamMembers = filteredUsers.length;
+    const hadirMembers = employeesData.filter((e) => e.daysHadir > 0).length;
+    const izinSakitCutiMembers = employeesData.filter((e) => e.daysIzin + e.daysSakit + e.daysCuti > 0).length;
+    const liburMembers = employeesData.filter((e) => e.daysLibur > 0).length;
+    const alphaMembers = employeesData.filter((e) => e.daysAlpha > 0).length;
+    const totalHadirDays = employeesData.reduce((sum, e) => sum + e.daysHadir, 0);
+
+    const attendanceSummary = {
+      totalTeamMembers,
+      totalDays,
+      hadirMembers,
+      izinSakitCutiMembers,
+      liburMembers,
+      alphaMembers,
+      hadirDays: totalHadirDays,
+      izinDays: employeesData.reduce((sum, e) => sum + e.daysIzin, 0),
+      sakitDays: employeesData.reduce((sum, e) => sum + e.daysSakit, 0),
+      cutiDays: employeesData.reduce((sum, e) => sum + e.daysCuti, 0),
+      liburDays: employeesData.reduce((sum, e) => sum + e.daysLibur, 0),
+      izinSakitCutiDays: employeesData.reduce((sum, e) => sum + e.daysIzin + e.daysSakit + e.daysCuti, 0),
+      alphaDays: employeesData.reduce((sum, e) => sum + e.daysAlpha, 0),
+      attendancePct: totalTeamMembers > 0 && totalDays > 0 ? Math.round((totalHadirDays / (totalTeamMembers * totalDays)) * 100) : 0,
+    };
+
+    const totalSellInAmt = employeesData.reduce((sum, e) => sum + e.sellIn.amount, 0);
+    const totalSellInQty = employeesData.reduce((sum, e) => sum + e.sellIn.qty, 0);
+    const totalSellInGrams = employeesData.reduce((sum, e) => sum + (e.sellIn.weightKg * 1000), 0);
+
+    const totalSellOutAmt = employeesData.reduce((sum, e) => sum + e.sellOut.amount, 0);
+    const totalSellOutQty = employeesData.reduce((sum, e) => sum + e.sellOut.qty, 0);
+    const totalSellOutGrams = employeesData.reduce((sum, e) => sum + (e.sellOut.weightKg * 1000), 0);
+
+    const totalAmount = totalSellInAmt + totalSellOutAmt;
+    const totalPackQty = totalSellInQty + totalSellOutQty;
+    const totalWeightGrams = totalSellInGrams + totalSellOutGrams;
+    const totalCollectedAmount = employeesData.reduce((sum, e) => sum + e.totalCollectedAmount, 0);
+    const totalCollectionCount = employeesData.reduce((sum, e) => sum + e.collectionCount, 0);
+
+    const salesSummary = {
+      sellIn: {
+        amount: totalSellInAmt,
+        packQty: totalSellInQty,
+        ctnOrderQty: 0,
+        packOrderQty: 0,
+        weightGrams: totalSellInGrams,
+        weightKg: gramsToKg(totalSellInGrams),
+        weightTons: gramsToTons(totalSellInGrams),
+      },
+      sellOut: {
+        amount: totalSellOutAmt,
+        packQty: totalSellOutQty,
+        ctnOrderQty: 0,
+        packOrderQty: 0,
+        weightGrams: totalSellOutGrams,
+        weightKg: gramsToKg(totalSellOutGrams),
+        weightTons: gramsToTons(totalSellOutGrams),
+      },
+      totalAmount,
+      totalPackQty,
+      totalCtnOrderQty: 0,
+      totalPackOrderQty: 0,
+      totalWeightGrams,
+      totalWeightKg: gramsToKg(totalWeightGrams),
+      totalWeightTons: gramsToTons(totalWeightGrams),
+      collectionCount: totalCollectionCount,
+      totalCollectedAmount,
+    };
+
+    const areaLabel = filterAreaId ? areaMap.get(filterAreaId)?.name || 'Area Terpilih' : 'Semua Area / Nasional';
+    const subAreaLabel = filterSubAreaId ? 'Sub Area Terpilih' : 'Semua Sub Area';
+    const categoryLabel = filterCategory || 'Semua Jabatan/Peran';
+    const periodText = startDate === endDate ? startDate : `${startDate} s/d ${endDate}`;
+
+    const reportObj = {
+      startDate,
+      endDate,
+      periodText,
+      totalDays,
+      recapMode,
+      storeDetailMode,
+      storeSortBy,
+      storeSearch,
+      detailMode,
+      groupBy,
+      transactionTypeFilter,
+      sortBy,
+      scopeDescription: 'Cakupan Laporan WhatsApp',
+      areaLabel,
+      subAreaLabel,
+      categoryLabel,
+      availableEmployees,
+      attendanceSummary,
+      salesSummary,
+      areaSummary: [],
+      storeSummary: [],
+      groups: [],
+      employees: employeesData,
+    };
+
+    const whatsappText = buildWhatsAppMonitoringReportText(reportObj, '');
+
+    return {
+      ...reportObj,
+      whatsappText,
+    } as T;
   }
 
   // 10. ADMIN MONITORING & SETTINGS-TARGETS
@@ -1953,7 +2743,7 @@ export async function handleSupabaseApiRequest<T>(
     } as T;
   }
 
-  if (pathname === '/api/admin/monitoring/purge' && method === 'POST') {
+  if (pathname === '/api/admin/monitoring/purge' && (method === 'POST' || method === 'DELETE')) {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
     const { startDate, endDate, userId } = bodyObj || {};
@@ -2003,20 +2793,88 @@ export async function handleSupabaseApiRequest<T>(
   }
 
   if (pathname === '/api/admin/settings-targets' && method === 'GET') {
-    const { data: settingsData } = await supabase.from('app_settings').select('*');
-    const settingsMap = new Map((settingsData || []).map((s: any) => [s.key, s.value]));
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    if (getRoleRank(viewer.role) < 3) {
+      throw new ApiError('Akses ditolak. Hanya ASM, RSM, NSM, atau Super Admin yang dapat membuka pengaturan target tim.', 403);
+    }
+
+    const todayKey = getJakartaDateKey();
+    const targetWindow = getEarliestTargetWindow(todayKey);
+
+    const [settingsRes, targetsRes, usersRes, areasRes, productsRes, salesRes] = await Promise.all([
+      supabase.from('app_settings').select('*'),
+      supabase.from('employee_targets').select('*').order('id', { ascending: false }),
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+      supabase.from('products').select('id, sku, name, category, unit, gramasi_grams, is_active'),
+      supabase
+        .from('sales_reports')
+        .select('user_id, product_id, product_category, quantity, total_amount, date_key, transaction_type')
+        .gte('date_key', targetWindow.startDate)
+        .lte('date_key', targetWindow.endDate),
+    ]);
+
+    const settingsMap = new Map((settingsRes.data || []).map((s: any) => [s.key, s.value]));
+    const closingStatus = buildClosingStatus(todayKey, settingsMap.get('closing_reminder_days'));
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const productMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
+    const { allUsers, manageableSubordinates, manageableUserIdSet, leaderAreaMissing } =
+      resolveScopedUsersForTargets(viewer, usersRes.data || [], areaMap);
+    const userById = new Map<number, ScopedTargetUser>(allUsers.map((u) => [u.id, u]));
+
+    const salesRows = salesRes.data || [];
+    const scopedTargets = (targetsRes.data || [])
+      .filter((t: any) => manageableUserIdSet.has(Number(t.user_id)))
+      .map((t: any) => {
+        const progress = computeSpecificTargetProgress(t, salesRows, productMap, todayKey, 'all');
+        const owner = userById.get(Number(t.user_id));
+        return {
+          ...progress,
+          userId: Number(t.user_id),
+          userName: owner?.fullName || `User #${t.user_id}`,
+          userRole: owner?.role || 'Karyawan',
+          employeeCategory: owner?.employeeCategory || 'Sales Representatif',
+          areaName: owner?.areaName || '-',
+        };
+      });
+
+    const manageableEmployees = manageableSubordinates
+      .filter((u) => u.isActive)
+      .sort((a, b) => getRoleRank(b.role) - getRoleRank(a.role) || a.fullName.localeCompare(b.fullName))
+      .map((u) => ({
+        id: u.id,
+        fullName: u.fullName,
+        role: u.role,
+        employeeCategory: u.employeeCategory,
+        areaId: u.areaId,
+        areaName: u.areaName,
+        isActive: u.isActive,
+      }));
+
+    const catSet = new Set<string>();
+    for (const p of productsRes.data || []) {
+      if (p.is_active !== false && p.category && String(p.category).trim()) {
+        catSet.add(String(p.category).trim());
+      }
+    }
+    const categories = Array.from(catSet).sort((a, b) => a.localeCompare(b));
+
     return {
       settings: {
         allowPriceAdjustment: settingsMap.get('allow_price_adjustment') === 'true',
-        globalTargetPeriod: settingsMap.get('global_target_period') || 'bulanan',
-        globalTargetAmount: Number(settingsMap.get('global_target_amount') || 0),
-        globalTargetQty: Number(settingsMap.get('global_target_qty') || 0),
-        globalTargetTons: Number(settingsMap.get('global_target_tons') || 0),
-        closingReminderDays: 5,
+        globalTargetPeriod: normalizeTargetPeriod(settingsMap.get('global_target_period')),
+        globalTargetAmount: Math.max(0, Number(settingsMap.get('global_target_amount') || 0) || 0),
+        globalTargetQty: Math.max(0, Number(settingsMap.get('global_target_qty') || 0) || 0),
+        globalTargetTons: Math.max(0, Number(settingsMap.get('global_target_tons') || 0) || 0),
+        closingReminderDays: closingStatus.closingReminderDays,
       },
-      closingStatus: { isClosingWindow: false, daysRemaining: 15 },
-      employeeTargets: [],
-      categories: ['Umum'],
+      closingStatus,
+      employeeTargets: scopedTargets,
+      manageableEmployees,
+      categories: categories.length > 0 ? categories : ['Umum'],
+      leaderAreaMissing,
     } as T;
   }
 
@@ -3605,76 +4463,646 @@ export async function handleSupabaseApiRequest<T>(
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
     const attId = Number(pathname.split('/').pop());
+    const { data: attRow } = await supabase.from('report_attachments').select('photo_filename').eq('id', attId).single();
+    if (attRow?.photo_filename && !String(attRow.photo_filename).startsWith('http')) {
+      await supabase.storage.from('photos').remove([attRow.photo_filename]).catch(() => {});
+    }
     const { error } = await supabase.from('report_attachments').delete().eq('id', attId);
     if (error) throw new ApiError(error.message, 400);
     return { ok: true } as T;
   }
 
-  // 17. EMPLOYEE TARGETS (Admin & Leader)
-  if ((pathname === '/api/admin/employee-targets' || pathname === '/api/leader/employee-targets') && method === 'GET') {
-    const user = await verifySessionUser(authToken);
-    if (!user) throw new ApiError('Unauthorized', 401);
-    const { data, error } = await supabase.from('employee_targets').select('*, users(full_name, role)');
-    if (error) throw new ApiError(error.message, 400);
+  // 16B. TARGET EVALUATION (GET /api/targets/evaluation)
+  if (pathname === '/api/targets/evaluation' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Evaluasi target tim hanya tersedia untuk Leader/SPV ke atas.', 403);
+    }
+
+    const periodParamRaw = String(searchParams.get('period') || 'all').trim().toLowerCase();
+    const periodFilter: 'all' | TargetPeriod =
+      periodParamRaw === 'harian' || periodParamRaw === 'mingguan' || periodParamRaw === 'bulanan'
+        ? periodParamRaw
+        : 'all';
+    const transactionTypeFilter = normalizeTargetTxType(searchParams.get('transactionType'));
+    const areaIdRaw = searchParams.get('areaId');
+    const filterAreaId = areaIdRaw && Number.isFinite(Number(areaIdRaw)) && Number(areaIdRaw) > 0 ? Number(areaIdRaw) : null;
+    const categoryFilter = String(searchParams.get('category') || '').trim();
+
+    const todayKey = getJakartaDateKey();
+    const targetWindow = getEarliestTargetWindow(todayKey);
+
+    const [usersRes, areasRes, productsRes, targetsRes, salesRes, settingsRes] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+      supabase.from('products').select('id, sku, name, category, unit, gramasi_grams, is_active'),
+      supabase.from('employee_targets').select('*').order('id', { ascending: false }),
+      supabase
+        .from('sales_reports')
+        .select('user_id, product_id, product_category, quantity, total_amount, date_key, transaction_type')
+        .gte('date_key', targetWindow.startDate)
+        .lte('date_key', targetWindow.endDate),
+      supabase.from('app_settings').select('key, value'),
+    ]);
+
+    const settingsMap = new Map((settingsRes.data || []).map((s: any) => [s.key, s.value]));
+    const closingStatus = buildClosingStatus(todayKey, settingsMap.get('closing_reminder_days'));
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const productMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
+
+    const { allUsers, manageableSubordinates, leaderAreaMissing } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+
+    const viewerRow = allUsers.find((u) => u.id === Number(viewer.id));
+    const viewerAreaIds = parseUserAreaIds(
+      viewerRow ? viewerRow.areaIds : viewer.areaIds,
+      viewerRow ? viewerRow.areaId : viewer.areaId
+    );
+
+    // Filter active subordinates (also keep inactive if they already have assigned targets)
+    const rawTargets = targetsRes.data || [];
+    const targetUserIds = new Set<number>(rawTargets.map((t: any) => Number(t.user_id)));
+
+    const scopedEmployees = manageableSubordinates.filter((u) => {
+      if (!u.isActive && !targetUserIds.has(u.id)) return false;
+      if (filterAreaId && u.areaId !== filterAreaId && !u.areaIds.includes(filterAreaId)) return false;
+      if (categoryFilter && u.employeeCategory !== categoryFilter) return false;
+      return true;
+    });
+
+    const salesRows = salesRes.data || [];
+    const breakdownRange =
+      periodFilter === 'all'
+        ? getTargetPeriodRange('bulanan', todayKey)
+        : getTargetPeriodRange(periodFilter, todayKey);
+
+    const employees = scopedEmployees
+      .map((emp) => {
+        const empTargetsRaw = rawTargets.filter((t: any) => {
+          if (Number(t.user_id) !== emp.id) return false;
+          if (periodFilter !== 'all' && normalizeTargetPeriod(t.period) !== periodFilter) return false;
+          const tTx = normalizeTargetTxType(t.transaction_type);
+          if (transactionTypeFilter !== 'all' && tTx !== 'all' && tTx !== transactionTypeFilter) {
+            return false;
+          }
+          return true;
+        });
+
+        const targets = empTargetsRaw.map((t: any) =>
+          computeSpecificTargetProgress(t, salesRows, productMap, todayKey, transactionTypeFilter)
+        );
+
+        let sellInAmount = 0;
+        let sellInQty = 0;
+        let sellInGrams = 0;
+        let sellOutAmount = 0;
+        let sellOutQty = 0;
+        let sellOutGrams = 0;
+
+        for (const s of salesRows) {
+          if (Number(s.user_id) !== emp.id) continue;
+          const dk = String(s.date_key || '');
+          if (!dk || dk < breakdownRange.startDate || dk > breakdownRange.endDate) continue;
+          const saleTx = normalizeSaleTxType(s.transaction_type);
+          const amt = Number(s.total_amount || 0) || 0;
+          const qty = Number(s.quantity || 0) || 0;
+          const grams = qty * Number(productMap.get(Number(s.product_id))?.gramasi_grams || 0);
+          if (saleTx === 'sell_out') {
+            sellOutAmount += amt;
+            sellOutQty += qty;
+            sellOutGrams += grams;
+          } else {
+            sellInAmount += amt;
+            sellInQty += qty;
+            sellInGrams += grams;
+          }
+        }
+
+        const hasTarget = targets.length > 0;
+        const totalTargetAmount = targets.reduce((sum, t) => sum + Number(t.targetAmount || 0), 0);
+        const totalActualAmount = targets.reduce((sum, t) => sum + Number(t.actualAmount || 0), 0);
+        const shortfallAmount = targets.reduce((sum, t) => sum + Number(t.shortfallAmount || 0), 0);
+        const totalTargetQty = targets.reduce((sum, t) => sum + Number(t.targetQty || 0), 0);
+        const totalActualQty = targets.reduce((sum, t) => sum + Number(t.actualQty || 0), 0);
+        const shortfallQty = targets.reduce((sum, t) => sum + Number(t.shortfallQty || 0), 0);
+        const totalTargetTons = Number(
+          targets.reduce((sum, t) => sum + Number(t.targetTons || 0), 0).toFixed(4)
+        );
+        const totalActualTons = Number(
+          targets.reduce((sum, t) => sum + Number(t.actualTons || 0), 0).toFixed(4)
+        );
+        const totalActualKg = Number(
+          targets.reduce((sum, t) => sum + Number(t.actualKg || 0), 0).toFixed(2)
+        );
+        const shortfallTons = Number(
+          targets.reduce((sum, t) => sum + Number(t.shortfallTons || 0), 0).toFixed(4)
+        );
+
+        const effectivePct = hasTarget
+          ? Math.round(
+              targets.reduce((sum, t) => sum + Number(t.effectivePct || 0), 0) / targets.length
+            )
+          : 0;
+        const allTargetsAchieved = hasTarget && targets.every((t) => Boolean(t.isAchieved));
+        const status: 'achieved' | 'not_achieved' | 'no_target' = !hasTarget
+          ? 'no_target'
+          : allTargetsAchieved
+          ? 'achieved'
+          : 'not_achieved';
+        const isClosingUrgent = status === 'not_achieved' && closingStatus.isClosingWindow;
+
+        return {
+          userId: emp.id,
+          fullName: emp.fullName,
+          phone: emp.phone,
+          role: emp.role,
+          employeeCategory: emp.employeeCategory,
+          areaId: emp.areaId,
+          areaName: emp.areaName,
+          leaderName: emp.leaderName,
+          hasTarget,
+          targetCount: targets.length,
+          status,
+          isClosingUrgent,
+          effectivePct,
+          totalTargetAmount,
+          totalActualAmount,
+          shortfallAmount,
+          totalTargetQty,
+          totalActualQty,
+          shortfallQty,
+          totalTargetTons,
+          totalActualTons,
+          totalActualKg,
+          shortfallTons,
+          sellInAmount,
+          sellInQty,
+          sellInKg: gramsToKg(sellInGrams),
+          sellInTons: gramsToTons(sellInGrams),
+          sellOutAmount,
+          sellOutQty,
+          sellOutKg: gramsToKg(sellOutGrams),
+          sellOutTons: gramsToTons(sellOutGrams),
+          targets,
+        };
+      })
+      .sort((a, b) => {
+        const order = { not_achieved: 0, achieved: 1, no_target: 2 };
+        return (
+          order[a.status] - order[b.status] ||
+          a.effectivePct - b.effectivePct ||
+          a.fullName.localeCompare(b.fullName)
+        );
+      });
+
+    // Global summary calculated over scoped employees
+    const globalPeriod = normalizeTargetPeriod(settingsMap.get('global_target_period'));
+    const globalRange = getTargetPeriodRange(globalPeriod, todayKey);
+    const gTargetAmount = Math.max(0, Number(settingsMap.get('global_target_amount') || 0) || 0);
+    const gTargetQty = Math.max(0, Number(settingsMap.get('global_target_qty') || 0) || 0);
+    const gTargetTons = Math.max(0, Number(settingsMap.get('global_target_tons') || 0) || 0);
+    const scopedIdSet = new Set<number>(scopedEmployees.map((u) => u.id));
+
+    let gSellInAmount = 0;
+    let gSellInQty = 0;
+    let gSellInGrams = 0;
+    let gSellOutAmount = 0;
+    let gSellOutQty = 0;
+    let gSellOutGrams = 0;
+    let gActualAmount = 0;
+    let gActualQty = 0;
+    let gActualGrams = 0;
+
+    for (const s of salesRows) {
+      if (!scopedIdSet.has(Number(s.user_id))) continue;
+      const dk = String(s.date_key || '');
+      if (!dk || dk < globalRange.startDate || dk > globalRange.endDate) continue;
+      const saleTx = normalizeSaleTxType(s.transaction_type);
+      const amt = Number(s.total_amount || 0) || 0;
+      const qty = Number(s.quantity || 0) || 0;
+      const grams = qty * Number(productMap.get(Number(s.product_id))?.gramasi_grams || 0);
+      if (saleTx === 'sell_out') {
+        gSellOutAmount += amt;
+        gSellOutQty += qty;
+        gSellOutGrams += grams;
+      } else {
+        gSellInAmount += amt;
+        gSellInQty += qty;
+        gSellInGrams += grams;
+      }
+      if (transactionTypeFilter === 'all' || saleTx === transactionTypeFilter) {
+        gActualAmount += amt;
+        gActualQty += qty;
+        gActualGrams += grams;
+      }
+    }
+
+    const gActualKg = gramsToKg(gActualGrams);
+    const gActualTons = gramsToTons(gActualGrams);
+    const gPctAmount =
+      gTargetAmount > 0 ? Math.min(999, Math.round((gActualAmount / gTargetAmount) * 100)) : null;
+    const gPctQty =
+      gTargetQty > 0 ? Math.min(999, Math.round((gActualQty / gTargetQty) * 100)) : null;
+    const gPctTonnage =
+      gTargetTons > 0 ? Math.min(999, Math.round((gActualTons / gTargetTons) * 100)) : null;
+    const gActivePcts = [gPctAmount, gPctQty, gPctTonnage].filter((v): v is number => v !== null);
+    const gEffectivePct = gActivePcts.length > 0 ? Math.min(...gActivePcts) : 0;
+
+    let areaLabel = 'Semua Area';
+    if (filterAreaId) {
+      areaLabel = areaMap.get(filterAreaId)?.name || `Area #${filterAreaId}`;
+    } else if (viewerRank < 5 && viewerAreaIds.length > 0) {
+      const names = viewerAreaIds
+        .map((id) => areaMap.get(id)?.name)
+        .filter((n): n is string => Boolean(n));
+      if (names.length > 0) areaLabel = names.join(', ');
+    }
+
+    const counts = {
+      all: employees.length,
+      achieved: employees.filter((e) => e.status === 'achieved').length,
+      notAchieved: employees.filter((e) => e.status === 'not_achieved').length,
+      noTarget: employees.filter((e) => e.status === 'no_target').length,
+    };
+
     return {
-      targets: (data || []).map((t: any) => ({
-        id: t.id,
-        userId: t.user_id,
-        userName: t.users?.full_name || '',
-        period: t.period,
-        targetAmount: t.target_amount,
-        targetQty: t.target_qty,
-        targetTons: t.target_tons,
-        productId: t.product_id,
-        productIds: JSON.parse(t.product_ids_json || '[]'),
-        category: t.category,
-      })),
+      periodFilter,
+      transactionTypeFilter,
+      areaLabel,
+      categoryLabel: categoryFilter || 'Semua Jabatan/Peran',
+      leaderAreaMissing,
+      closingStatus,
+      globalSummary: {
+        hasTarget: gTargetAmount > 0 || gTargetQty > 0 || gTargetTons > 0,
+        period: globalPeriod,
+        startDate: globalRange.startDate,
+        endDate: globalRange.endDate,
+        targetAmount: gTargetAmount,
+        targetQty: gTargetQty,
+        targetTons: gTargetTons,
+        actualAmount: gActualAmount,
+        actualQty: gActualQty,
+        actualKg: gActualKg,
+        actualTons: gActualTons,
+        sellInAmount: gSellInAmount,
+        sellInQty: gSellInQty,
+        sellInKg: gramsToKg(gSellInGrams),
+        sellInTons: gramsToTons(gSellInGrams),
+        sellOutAmount: gSellOutAmount,
+        sellOutQty: gSellOutQty,
+        sellOutKg: gramsToKg(gSellOutGrams),
+        sellOutTons: gramsToTons(gSellOutGrams),
+        shortfallAmount: gTargetAmount > 0 ? Math.max(0, Math.round(gTargetAmount - gActualAmount)) : 0,
+        shortfallQty: gTargetQty > 0 ? Math.max(0, Math.round(gTargetQty - gActualQty)) : 0,
+        shortfallTons: gTargetTons > 0 ? Math.max(0, Number((gTargetTons - gActualTons).toFixed(4))) : 0,
+        pctAmount: gPctAmount,
+        pctQty: gPctQty,
+        pctTonnage: gPctTonnage,
+        effectivePct: gEffectivePct,
+        isAchieved: gActivePcts.length > 0 && gActivePcts.every((v) => v >= 100),
+      },
+      counts,
+      employees,
     } as T;
   }
 
+  // 17. EMPLOYEE TARGETS (Admin, ASM/RSM/NSM, & Leader/SPV)
+  if ((pathname === '/api/admin/employee-targets' || pathname === '/api/leader/employee-targets') && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Anda tidak memiliki izin melihat target tim.', 403);
+    }
+
+    const todayKey = getJakartaDateKey();
+    const targetWindow = getEarliestTargetWindow(todayKey);
+
+    const [targetsRes, usersRes, areasRes, productsRes, salesRes] = await Promise.all([
+      supabase.from('employee_targets').select('*').order('id', { ascending: false }),
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+      supabase.from('products').select('id, sku, name, category, unit, gramasi_grams, is_active'),
+      supabase
+        .from('sales_reports')
+        .select('user_id, product_id, product_category, quantity, total_amount, date_key, transaction_type')
+        .gte('date_key', targetWindow.startDate)
+        .lte('date_key', targetWindow.endDate),
+    ]);
+    if (targetsRes.error) throw new ApiError(targetsRes.error.message, 400);
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const productMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
+    const { allUsers, manageableUserIdSet, leaderAreaMissing } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+    const userById = new Map<number, ScopedTargetUser>(allUsers.map((u) => [u.id, u]));
+    const salesRows = salesRes.data || [];
+
+    const targets = (targetsRes.data || [])
+      .filter((t: any) => manageableUserIdSet.has(Number(t.user_id)))
+      .map((t: any) => {
+        const progress = computeSpecificTargetProgress(t, salesRows, productMap, todayKey, 'all');
+        const owner = userById.get(Number(t.user_id));
+        return {
+          ...progress,
+          userId: Number(t.user_id),
+          userName: owner?.fullName || `User #${t.user_id}`,
+          userRole: owner?.role || 'Karyawan',
+          employeeCategory: owner?.employeeCategory || 'Sales Representatif',
+        };
+      });
+
+    return { targets, leaderAreaMissing } as T;
+  }
+
   if ((pathname === '/api/admin/employee-targets' || pathname === '/api/leader/employee-targets') && method === 'POST') {
-    const user = await verifySessionUser(authToken);
-    if (!user) throw new ApiError('Unauthorized', 401);
-    const { userId, period, targetAmount, targetQty, targetTons, productId, productIds, category } = bodyObj || {};
-    const { data, error } = await supabase.from('employee_targets').insert({
-      user_id: Number(userId),
-      period: period || 'bulanan',
-      target_amount: Number(targetAmount || 0),
-      target_qty: Number(targetQty || 0),
-      target_tons: Number(targetTons || 0),
-      product_id: productId ? Number(productId) : null,
-      product_ids_json: JSON.stringify(productIds || []),
-      category: category || null,
-    }).select().single();
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Hanya Leader/SPV, ASM, RSM, NSM, atau Super Admin yang dapat menetapkan target.', 403);
+    }
+
+    const {
+      userId,
+      period,
+      transactionType,
+      targetAmount,
+      targetQty,
+      targetTons,
+      productId,
+      productIds,
+      category,
+    } = bodyObj || {};
+
+    const targetUserId = Number(userId);
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      throw new ApiError('Pilih karyawan bawahan yang valid terlebih dahulu.', 400);
+    }
+
+    const parsedPeriod = normalizeTargetPeriod(period);
+    const parsedTxType = normalizeTargetTxType(transactionType);
+    const parsedAmount = Math.round(Number(targetAmount || 0));
+    const parsedQty = Math.round(Number(targetQty || 0));
+    const parsedTons = Number(String(targetTons ?? 0).replace(',', '.'));
+
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0 || !Number.isFinite(parsedQty) || parsedQty < 0 || !Number.isFinite(parsedTons) || parsedTons < 0) {
+      throw new ApiError('Nilai target omzet, quantity, dan tonase harus berupa angka tidak negatif.', 400);
+    }
+    if (parsedAmount <= 0 && parsedQty <= 0 && parsedTons <= 0) {
+      throw new ApiError('Isi minimal salah satu target: Nominal (Rp), Quantity (Unit), atau Tonase (Ton) lebih dari 0.', 400);
+    }
+
+    const [usersRes, areasRes] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { allUsers, manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+
+    const targetOwner = allUsers.find((u) => u.id === targetUserId);
+    if (!targetOwner) {
+      throw new ApiError('Karyawan tidak ditemukan.', 404);
+    }
+    if (!manageableUserIdSet.has(targetUserId)) {
+      throw new ApiError(
+        'Akses ditolak. Anda hanya dapat menetapkan target untuk bawahan di area atau tim yang menjadi tanggung jawab Anda.',
+        403
+      );
+    }
+
+    const normalizedProductIds = Array.isArray(productIds)
+      ? Array.from(
+          new Set(
+            productIds
+              .map((n: unknown) => Number(n))
+              .filter((n: number) => Number.isInteger(n) && n > 0)
+          )
+        )
+      : productId && Number.isInteger(Number(productId)) && Number(productId) > 0
+      ? [Number(productId)]
+      : [];
+    const normalizedCategory =
+      normalizedProductIds.length === 0 && category && String(category).trim()
+        ? String(category).trim().slice(0, 80)
+        : null;
+
+    const baseInsert: Record<string, any> = {
+      user_id: targetUserId,
+      period: parsedPeriod,
+      target_amount: parsedAmount,
+      target_qty: parsedQty,
+      target_tons: Number(parsedTons.toFixed(4)),
+      product_id: normalizedProductIds[0] || null,
+      product_ids_json: JSON.stringify(normalizedProductIds),
+      category: normalizedCategory,
+    };
+
+    let { data, error } = await supabase
+      .from('employee_targets')
+      .insert({
+        ...baseInsert,
+        transaction_type: parsedTxType,
+        created_by: Number(viewer.id),
+      })
+      .select()
+      .single();
+
+    if (error && isMissingTargetOptionalColumnError(error)) {
+      const retry = await supabase.from('employee_targets').insert(baseInsert).select().single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error) throw new ApiError(error.message, 400);
+    dispatchMonitoringUpdated('employee_targets');
     return { target: data } as T;
   }
 
-  if (pathname.startsWith('/api/leader/employee-targets/') && method === 'PUT') {
-    const user = await verifySessionUser(authToken);
-    if (!user) throw new ApiError('Unauthorized', 401);
-    const tid = Number(pathname.split('/').pop());
-    const { period, targetAmount, targetQty, targetTons, productId, productIds, category } = bodyObj || {};
-    const updatePayload: any = { updated_at: new Date().toISOString() };
-    if (period !== undefined) updatePayload.period = period;
-    if (targetAmount !== undefined) updatePayload.target_amount = Number(targetAmount);
-    if (targetQty !== undefined) updatePayload.target_qty = Number(targetQty);
-    if (targetTons !== undefined) updatePayload.target_tons = Number(targetTons);
-    if (productId !== undefined) updatePayload.product_id = productId ? Number(productId) : null;
-    if (productIds !== undefined) updatePayload.product_ids_json = JSON.stringify(productIds);
-    if (category !== undefined) updatePayload.category = category;
+  if (
+    (pathname.startsWith('/api/admin/employee-targets/') ||
+      pathname.startsWith('/api/leader/employee-targets/')) &&
+    method === 'PUT'
+  ) {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Anda tidak memiliki izin mengubah target.', 403);
+    }
 
-    const { data, error } = await supabase.from('employee_targets').update(updatePayload).eq('id', tid).select().single();
+    const tid = Number(pathname.split('/').pop());
+    if (!Number.isInteger(tid) || tid <= 0) {
+      throw new ApiError('ID target tidak valid.', 400);
+    }
+
+    const [existingRes, usersRes, areasRes] = await Promise.all([
+      supabase.from('employee_targets').select('*').eq('id', tid).maybeSingle(),
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data target tidak ditemukan.', 404);
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+
+    const existingOwnerId = Number(existingRes.data.user_id);
+    if (!manageableUserIdSet.has(existingOwnerId)) {
+      throw new ApiError(
+        'Akses ditolak. Target ini bukan milik bawahan dalam area atau tim Anda.',
+        403
+      );
+    }
+
+    const {
+      userId,
+      period,
+      transactionType,
+      targetAmount,
+      targetQty,
+      targetTons,
+      productId,
+      productIds,
+      category,
+    } = bodyObj || {};
+
+    const nextUserId = userId !== undefined ? Number(userId) : existingOwnerId;
+    if (!Number.isInteger(nextUserId) || nextUserId <= 0 || !manageableUserIdSet.has(nextUserId)) {
+      throw new ApiError(
+        'Akses ditolak. Karyawan tujuan target tidak berada dalam area atau tim Anda.',
+        403
+      );
+    }
+
+    const nextAmount =
+      targetAmount !== undefined ? Math.round(Number(targetAmount || 0)) : Number(existingRes.data.target_amount || 0);
+    const nextQty =
+      targetQty !== undefined ? Math.round(Number(targetQty || 0)) : Number(existingRes.data.target_qty || 0);
+    const nextTons =
+      targetTons !== undefined
+        ? Number(String(targetTons ?? 0).replace(',', '.'))
+        : Number(existingRes.data.target_tons || 0);
+
+    if (!Number.isFinite(nextAmount) || nextAmount < 0 || !Number.isFinite(nextQty) || nextQty < 0 || !Number.isFinite(nextTons) || nextTons < 0) {
+      throw new ApiError('Nilai target omzet, quantity, dan tonase harus berupa angka tidak negatif.', 400);
+    }
+    if (nextAmount <= 0 && nextQty <= 0 && nextTons <= 0) {
+      throw new ApiError('Isi minimal salah satu target: Nominal (Rp), Quantity (Unit), atau Tonase (Ton) lebih dari 0.', 400);
+    }
+
+    const baseUpdate: Record<string, any> = {
+      user_id: nextUserId,
+      updated_at: new Date().toISOString(),
+      target_amount: nextAmount,
+      target_qty: nextQty,
+      target_tons: Number(nextTons.toFixed(4)),
+    };
+    if (period !== undefined) baseUpdate.period = normalizeTargetPeriod(period);
+    if (productIds !== undefined) {
+      const cleanIds = Array.isArray(productIds)
+        ? Array.from(
+            new Set(
+              productIds
+                .map((n: unknown) => Number(n))
+                .filter((n: number) => Number.isInteger(n) && n > 0)
+            )
+          )
+        : [];
+      baseUpdate.product_ids_json = JSON.stringify(cleanIds);
+      baseUpdate.product_id = cleanIds[0] || null;
+    } else if (productId !== undefined) {
+      const pid = productId ? Number(productId) : null;
+      baseUpdate.product_id = pid && Number.isInteger(pid) && pid > 0 ? pid : null;
+      baseUpdate.product_ids_json = JSON.stringify(baseUpdate.product_id ? [baseUpdate.product_id] : []);
+    }
+    if (category !== undefined) {
+      baseUpdate.category = category && String(category).trim() ? String(category).trim().slice(0, 80) : null;
+    }
+
+    const fullUpdate = {
+      ...baseUpdate,
+      ...(transactionType !== undefined ? { transaction_type: normalizeTargetTxType(transactionType) } : {}),
+    };
+
+    let { data, error } = await supabase
+      .from('employee_targets')
+      .update(fullUpdate)
+      .eq('id', tid)
+      .select()
+      .single();
+
+    if (error && isMissingTargetOptionalColumnError(error)) {
+      const retry = await supabase
+        .from('employee_targets')
+        .update(baseUpdate)
+        .eq('id', tid)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (error) throw new ApiError(error.message, 400);
+    dispatchMonitoringUpdated('employee_targets');
     return { target: data } as T;
   }
 
   if ((pathname.startsWith('/api/admin/employee-targets/') || pathname.startsWith('/api/leader/employee-targets/')) && method === 'DELETE') {
-    const user = await verifySessionUser(authToken);
-    if (!user) throw new ApiError('Unauthorized', 401);
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Anda tidak memiliki izin menghapus target.', 403);
+    }
+
     const tid = Number(pathname.split('/').pop());
+    if (!Number.isInteger(tid) || tid <= 0) {
+      throw new ApiError('ID target tidak valid.', 400);
+    }
+
+    const [existingRes, usersRes, areasRes] = await Promise.all([
+      supabase.from('employee_targets').select('id, user_id').eq('id', tid).maybeSingle(),
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data target tidak ditemukan.', 404);
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+
+    if (!manageableUserIdSet.has(Number(existingRes.data.user_id))) {
+      throw new ApiError(
+        'Akses ditolak. Anda hanya dapat menghapus target milik bawahan di area atau tim Anda.',
+        403
+      );
+    }
+
     const { error } = await supabase.from('employee_targets').delete().eq('id', tid);
     if (error) throw new ApiError(error.message, 400);
+    dispatchMonitoringUpdated('employee_targets');
     return { ok: true } as T;
   }
 
@@ -3682,17 +5110,44 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/admin/settings-targets' && method === 'PUT') {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
-    const { allowPriceAdjustment, globalTargetPeriod, globalTargetAmount, globalTargetQty, globalTargetTons } = bodyObj || {};
+    const {
+      allowPriceAdjustment,
+      globalTargetPeriod,
+      globalTargetAmount,
+      globalTargetQty,
+      globalTargetTons,
+      closingReminderDays,
+    } = bodyObj || {};
     const upserts = [];
-    if (allowPriceAdjustment !== undefined) upserts.push({ key: 'allow_price_adjustment', value: String(allowPriceAdjustment) });
-    if (globalTargetPeriod !== undefined) upserts.push({ key: 'global_target_period', value: String(globalTargetPeriod) });
-    if (globalTargetAmount !== undefined) upserts.push({ key: 'global_target_amount', value: String(globalTargetAmount) });
-    if (globalTargetQty !== undefined) upserts.push({ key: 'global_target_qty', value: String(globalTargetQty) });
-    if (globalTargetTons !== undefined) upserts.push({ key: 'global_target_tons', value: String(globalTargetTons) });
+    if (allowPriceAdjustment !== undefined) {
+      upserts.push({ key: 'allow_price_adjustment', value: String(Boolean(allowPriceAdjustment)) });
+    }
+    if (globalTargetPeriod !== undefined) {
+      upserts.push({ key: 'global_target_period', value: normalizeTargetPeriod(globalTargetPeriod) });
+    }
+    if (globalTargetAmount !== undefined) {
+      const val = Math.max(0, Math.round(Number(globalTargetAmount || 0) || 0));
+      upserts.push({ key: 'global_target_amount', value: String(val) });
+    }
+    if (globalTargetQty !== undefined) {
+      const val = Math.max(0, Math.round(Number(globalTargetQty || 0) || 0));
+      upserts.push({ key: 'global_target_qty', value: String(val) });
+    }
+    if (globalTargetTons !== undefined) {
+      const val = Math.max(0, Number(String(globalTargetTons ?? 0).replace(',', '.')) || 0);
+      upserts.push({ key: 'global_target_tons', value: String(Number(val.toFixed(4))) });
+    }
+    if (closingReminderDays !== undefined) {
+      const rawDays = Number(closingReminderDays);
+      const clamped = Number.isFinite(rawDays) ? Math.max(1, Math.min(15, Math.round(rawDays))) : 5;
+      upserts.push({ key: 'closing_reminder_days', value: String(clamped) });
+    }
 
     if (upserts.length > 0) {
-      await supabase.from('app_settings').upsert(upserts);
+      const { error } = await supabase.from('app_settings').upsert(upserts);
+      if (error) throw new ApiError(error.message, 400);
     }
+    dispatchMonitoringUpdated('app_settings');
     return { ok: true } as T;
   }
 

@@ -210,7 +210,13 @@ export const WhatsAppReportPanel: React.FC<WhatsAppReportPanelProps> = ({
       setReport(data);
 
       const validSet = new Set(data.availableEmployees.map((e) => e.id));
-      setSelectedUserIds((prev) => prev.filter((id) => validSet.has(id)));
+      setSelectedUserIds((prev) => {
+        const next = prev.filter((id) => validSet.has(id));
+        if (next.length === prev.length && next.every((id, i) => id === prev[i])) {
+          return prev;
+        }
+        return next;
+      });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Gagal menyusun laporan versi WhatsApp.');
     } finally {
@@ -235,7 +241,6 @@ export const WhatsAppReportPanel: React.FC<WhatsAppReportPanelProps> = ({
     leaderId,
     category,
     filterByEmployees,
-    selectedUserIds,
   ]);
 
   useEffect(() => {
@@ -264,7 +269,19 @@ export const WhatsAppReportPanel: React.FC<WhatsAppReportPanelProps> = ({
   const handleCopyText = async () => {
     if (!formattedWhatsAppText) return;
     try {
-      await navigator.clipboard.writeText(formattedWhatsAppText);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(formattedWhatsAppText);
+      } else {
+        const textArea = document.createElement('textarea');
+        textArea.value = formattedWhatsAppText;
+        textArea.style.position = 'fixed';
+        textArea.style.opacity = '0';
+        document.body.appendChild(textArea);
+        textArea.focus();
+        textArea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textArea);
+      }
       setCopied(true);
       onFeedback?.({
         type: 'ok',

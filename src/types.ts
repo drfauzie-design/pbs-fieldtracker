@@ -513,6 +513,7 @@ export interface ClosingStatus {
 export interface SpecificTargetProgress {
   id: number;
   period: 'harian' | 'mingguan' | 'bulanan';
+  transactionType?: 'all' | 'sell_in' | 'sell_out';
   startDate: string;
   endDate: string;
   targetAmount: number;
@@ -538,6 +539,7 @@ export interface SpecificTargetProgress {
   shortfallTons?: number;
   effectivePct?: number;
   isAchieved?: boolean;
+  createdBy?: number | null;
 }
 
 export interface LeaderEmployeeTarget extends SpecificTargetProgress {

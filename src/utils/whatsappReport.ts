@@ -18,11 +18,13 @@ import {
 } from './format';
 
 export function formatWaQtyText(params: {
-  ctnOrderQty: number;
-  packOrderQty: number;
-  packQty: number;
+  ctnOrderQty?: number;
+  packOrderQty?: number;
+  packQty?: number;
 }): string {
-  const { ctnOrderQty, packOrderQty, packQty } = params;
+  const ctnOrderQty = Number.isFinite(params?.ctnOrderQty) ? Number(params.ctnOrderQty) : 0;
+  const packOrderQty = Number.isFinite(params?.packOrderQty) ? Number(params.packOrderQty) : 0;
+  const packQty = Number.isFinite(params?.packQty) ? Number(params.packQty) : 0;
   const nf = new Intl.NumberFormat('id-ID');
   if (ctnOrderQty > 0 && packOrderQty > 0) {
     return `${nf.format(ctnOrderQty)} ctn + ${nf.format(packOrderQty)} pack (${nf.format(packQty)} pack)`;

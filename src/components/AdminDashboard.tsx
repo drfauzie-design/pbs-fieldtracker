@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
+import { downloadMonitoringExcel } from '../services/excelExport';
 import {
   AlertTriangle,
   Archive,
@@ -156,6 +157,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onOpenPhoto,
 }) => {
   const isSuperAdmin = currentUser.role === 'Super Admin';
+  const currentUserRank = getRoleRank(currentUser.role);
+  const canManageSubordinateTargets = currentUserRank >= 3;
   const [activeTab, setActiveTab] = useState<AdminTab>('monitoring');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -216,7 +219,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       userId: number;
       userName: string;
       userRole: UserRole;
+      employeeCategory?: EmployeeCategory;
+      areaName?: string;
       period: 'harian' | 'mingguan' | 'bulanan';
+      transactionType?: 'all' | 'sell_in' | 'sell_out';
       targetAmount: number;
       targetQty: number;
       targetTons?: number;
@@ -235,8 +241,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       pctAmount?: number | null;
       pctQty?: number | null;
       pctTonnage?: number | null;
+      effectivePct?: number;
+      isAchieved?: boolean;
+    }>;
+    manageableEmployees?: Array<{
+      id: number;
+      fullName: string;
+      role: UserRole;
+      employeeCategory: EmployeeCategory;
+      areaId: number | null;
+      areaName: string;
+      isActive: boolean;
     }>;
     categories: string[];
+    leaderAreaMissing?: boolean;
   } | null>(null);
 
   const [loadingMonitoring, setLoadingMonitoring] = useState(true);
@@ -363,8 +381,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [savingGlobal, setSavingGlobal] = useState(false);
   const [targetEvalRefreshKey, setTargetEvalRefreshKey] = useState(0);
 
+  const [editingTargetId, setEditingTargetId] = useState<number | null>(null);
   const [tUserId, setTUserId] = useState('');
   const [tPeriod, setTPeriod] = useState<'harian' | 'mingguan' | 'bulanan'>('bulanan');
+  const [tTransactionType, setTTransactionType] = useState<'all' | 'sell_in' | 'sell_out'>('all');
   const [tAmount, setTAmount] = useState('');
   const [tQty, setTQty] = useState('');
   const [tTons, setTTons] = useState('');
@@ -372,6 +392,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [tProductIds, setTProductIds] = useState<number[]>([]);
   const [tCategory, setTCategory] = useState('');
   const [savingEmpTarget, setSavingEmpTarget] = useState(false);
+  const [confirmDeleteTargetId, setConfirmDeleteTargetId] = useState<number | null>(null);
+  const [deletingTargetId, setDeletingTargetId] = useState<number | null>(null);
 
   // Announcements state
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
@@ -463,8 +485,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setGClosingDays(String(stRes.settings.closingReminderDays ?? 5));
         setAllowPriceAdj(stRes.settings.allowPriceAdjustment);
       } else {
-        const [pRes, annRes, cRes, iRes, aRes, saRes] = await Promise.all([
+        const [pRes, stRes, annRes, cRes, iRes, aRes, saRes] = await Promise.all([
           apiFetch<{ products: Product[] }>('/api/products'),
+          canManageSubordinateTargets
+            ? apiFetch<NonNullable<typeof settingsData>>('/api/admin/settings-targets')
+            : Promise.resolve(null),
           apiFetch<{ announcements: Announcement[] }>('/api/announcements'),
           apiFetch<{ customers: Customer[] }>('/api/customers'),
           apiFetch<{ invoices: Invoice[] }>('/api/invoices'),
@@ -472,6 +497,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           apiFetch<{ subAreas: SubArea[] }>('/api/sub-areas'),
         ]);
         setProducts(pRes.products);
+        if (stRes) setSettingsData(stRes);
         setAnnouncements(annRes.announcements);
         setCustomers(cRes.customers);
         setInvoices(iRes.invoices);
@@ -482,7 +508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } catch (err: any) {
       setFeedback({ type: 'err', text: err.message || 'Gagal memuat data master.' });
     }
-  }, [isSuperAdmin]);
+  }, [isSuperAdmin, canManageSubordinateTargets]);
 
   useEffect(() => {
     if (
@@ -614,6 +640,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             { event: '*', schema: 'public', table: 'report_attachments' },
             triggerSilentRefresh
           )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'employee_targets' },
+            () => {
+              void loadAdminMasterData();
+              setTargetEvalRefreshKey((k) => k + 1);
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'app_settings' },
+            () => {
+              void loadAdminMasterData();
+              setTargetEvalRefreshKey((k) => k + 1);
+            }
+          )
           .subscribe();
       } catch {
         // Fallback to 30s polling if realtime channel is unavailable
@@ -633,7 +675,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       }
     };
-  }, [currentUser.id, loadMonitoring]);
+  }, [currentUser.id, loadMonitoring, loadAdminMasterData]);
 
   const activeQuickPeriod: QuickPeriodMode = useMemo(
     () => detectQuickPeriodMode(draftStartDate, draftEndDate, todayKey),
@@ -731,6 +773,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [effectiveUsers]
   );
 
+  const targetSubordinatesList = useMemo(() => {
+    if (settingsData?.manageableEmployees) {
+      return settingsData.manageableEmployees;
+    }
+    return effectiveUsers
+      .filter((u) => {
+        if (!u.isActive) return false;
+        if (isSuperAdmin) return getRoleRank(u.role) < 6;
+        return u.id !== currentUser.id && getRoleRank(u.role) < currentUserRank;
+      })
+      .sort(
+        (a, b) =>
+          getRoleRank(b.role) - getRoleRank(a.role) || a.fullName.localeCompare(b.fullName)
+      );
+  }, [settingsData?.manageableEmployees, effectiveUsers, isSuperAdmin, currentUser.id, currentUserRank]);
+
   const empSortStatsMap = useMemo(() => {
     const map = new Map<number, MonitoringEmployeeSortStat>();
     for (const emp of monitoring?.employeeSummary || []) {
@@ -767,17 +825,75 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     filterTransactionType,
   ]);
 
-  const displayedRecords = useMemo(
-    () =>
-      sortMonitoringRowsByPerson(
-        monitoring?.records || [],
-        sortBy,
-        empSortStatsMap,
-        (r) => r.capturedAt,
-        (r) => r.salesAmount
-      ),
-    [monitoring?.records, sortBy, empSortStatsMap]
-  );
+  const displayedRecords = useMemo(() => {
+    const raw = monitoring?.records || [];
+    const map = new Map<string, any>();
+    for (const r of raw) {
+      const key = `${r.userId}:${r.dateKey}`;
+      if (!map.has(key)) {
+        map.set(key, {
+          ...r,
+          checkInTime: r.checkInTime || (r.recordType === 'check_in' ? r.capturedAt : null),
+          checkOutTime: r.checkOutTime || (r.recordType === 'check_out' ? r.capturedAt : null),
+          adminAttachments: [...(r.adminAttachments || [])],
+        });
+      } else {
+        const existing = map.get(key);
+        if (r.checkInTime && (!existing.checkInTime || r.checkInTime < existing.checkInTime)) {
+          existing.checkInTime = r.checkInTime;
+        } else if (r.recordType === 'check_in' && (!existing.checkInTime || r.capturedAt < existing.checkInTime)) {
+          existing.checkInTime = r.capturedAt;
+        }
+        if (r.checkOutTime && (!existing.checkOutTime || r.checkOutTime > existing.checkOutTime)) {
+          existing.checkOutTime = r.checkOutTime;
+        } else if (r.recordType === 'check_out' && (!existing.checkOutTime || r.capturedAt > existing.checkOutTime)) {
+          existing.checkOutTime = r.capturedAt;
+        }
+        if (r.capturedAt && (!existing.capturedAt || r.capturedAt > existing.capturedAt)) {
+          existing.capturedAt = r.capturedAt;
+          if (r.photoUrl) existing.photoUrl = r.photoUrl;
+          if (r.clientName) existing.clientName = r.clientName;
+          if (r.notes) existing.notes = r.notes;
+          if (r.lat) existing.lat = r.lat;
+          if (r.lng) existing.lng = r.lng;
+        }
+        if (r.adminAttachments?.length) {
+          existing.adminAttachments = [...existing.adminAttachments, ...r.adminAttachments];
+        }
+      }
+    }
+
+    const consolidated = Array.from(map.values()).map((r) => {
+      const hasIn = Boolean(r.checkInTime);
+      const hasOut = Boolean(r.checkOutTime);
+      let visitStatus = 'Belum Absen';
+      let statusColor = 'text-slate-600 bg-slate-100 border-slate-200';
+      if (hasIn && hasOut) {
+        visitStatus = 'Check-Out (Selesai)';
+        statusColor = 'text-blue-700 bg-blue-50 border-blue-200';
+      } else if (hasIn) {
+        visitStatus = 'Aktif (Check-In)';
+        statusColor = 'text-emerald-700 bg-emerald-50 border-emerald-200';
+      } else {
+        visitStatus = r.visitStatus || 'Hadir';
+        statusColor = 'text-slate-800 bg-slate-100 border-slate-200';
+      }
+
+      return {
+        ...r,
+        visitStatus,
+        statusColor,
+      };
+    });
+
+    return sortMonitoringRowsByPerson(
+      consolidated,
+      sortBy,
+      empSortStatsMap,
+      (r) => r.capturedAt,
+      (r) => 0
+    );
+  }, [monitoring?.records, sortBy, empSortStatsMap]);
 
   const displayedDailyReports = useMemo(
     () =>
@@ -1150,7 +1266,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     for (const r of records) {
       const mapsUrl = `https://www.google.com/maps?q=${r.lat},${r.lng}`;
-      const adminAttLinks = (r.adminAttachments || []).map((a) => formatPhotoLink(a.photoUrl));
+      const adminAttLinks = (r.adminAttachments || []).map((a: any) => formatPhotoLink(a.photoUrl));
       const photoCombined = [formatPhotoLink(r.photoUrl), ...adminAttLinks]
         .filter(Boolean)
         .join(' | ');
@@ -1584,48 +1700,130 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // ==================== EXCEL (.XLSX) SELL IN & SELL OUT EXPORT ====================
-  const handleDownloadMonitoringExcel = async () => {
+  const handleDownloadMonitoringExcel = () => {
     setExportingExcel(true);
     setFeedback(null);
     try {
-      const token = getAuthToken();
-      const params = new URLSearchParams({
+      const availableAreas = monitoring?.scopeAreas?.length ? monitoring.scopeAreas : areas;
+      const areaLabel = filterAreaId
+        ? availableAreas.find((a) => a.id === Number(filterAreaId))?.name || 'Area Terpilih'
+        : monitoring?.scopeDescription || 'Semua Area / Nasional';
+
+      const productBySku = new Map<string, Product>();
+      for (const p of products) {
+        if (p.sku) productBySku.set(p.sku.trim().toLowerCase(), p);
+      }
+
+      const empMetaById = new Map<number, (typeof displayedEmployeeSummary)[number]>();
+      for (const e of displayedEmployeeSummary) {
+        empMetaById.set(e.userId, e);
+      }
+
+      const salesRowsRaw = monitoring?.salesRows || [];
+      const perEmpTxAgg = new Map<
+        number,
+        {
+          sellInQty: number;
+          sellInGrams: number;
+          sellInAmount: number;
+          sellOutQty: number;
+          sellOutGrams: number;
+          sellOutAmount: number;
+        }
+      >();
+
+      const enrichedTxRows = salesRowsRaw.map((s) => {
+        const emp = empMetaById.get(s.userId);
+        const prod = s.productSku ? productBySku.get(s.productSku.trim().toLowerCase()) : undefined;
+        const packQty = Number(s.quantity || 0);
+        const weightGrams = packQty * Number(prod?.gramasiGrams || 0);
+        const totalAmount = Number(s.totalAmount || 0);
+        const txType = s.transactionType === 'sell_out' ? 'sell_out' : 'sell_in';
+
+        const cur = perEmpTxAgg.get(s.userId) || {
+          sellInQty: 0,
+          sellInGrams: 0,
+          sellInAmount: 0,
+          sellOutQty: 0,
+          sellOutGrams: 0,
+          sellOutAmount: 0,
+        };
+        if (txType === 'sell_out') {
+          cur.sellOutQty += packQty;
+          cur.sellOutGrams += weightGrams;
+          cur.sellOutAmount += totalAmount;
+        } else {
+          cur.sellInQty += packQty;
+          cur.sellInGrams += weightGrams;
+          cur.sellInAmount += totalAmount;
+        }
+        perEmpTxAgg.set(s.userId, cur);
+
+        const sourceLabel =
+          s.sourceType === 'sales_rep_po'
+            ? 'Sales Rep (PO)'
+            : s.sourceType === 'daily_report'
+            ? 'Laporan Harian'
+            : s.sourceType || 'Penjualan Langsung';
+
+        const orderQtyText =
+          s.orderQty && s.orderUnit
+            ? `${s.orderQty} ${s.orderUnit}`
+            : `${packQty} ${s.productUnit || 'pack'}`;
+
+        return {
+          dateKey: s.dateKey,
+          reportedAt: s.reportedAt,
+          userName: s.userName || emp?.userName || '-',
+          employeeCategory: emp?.employeeCategory || '-',
+          areaName: s.areaName || emp?.areaName || '-',
+          subAreaName: emp?.subAreaName || '-',
+          transactionType: txType,
+          sourceLabel,
+          clientName: s.clientName || '-',
+          sku: s.productSku || '-',
+          productName: s.productName || '-',
+          orderQtyText,
+          packQty,
+          weightGrams,
+          totalAmount,
+          notes: '-',
+        };
+      });
+
+      const enrichedEmpSummaries = displayedEmployeeSummary.map((e) => {
+        const agg = perEmpTxAgg.get(e.userId);
+        return {
+          userName: e.userName,
+          employeeCategory: e.employeeCategory || e.userRole,
+          areaName: e.areaName || '-',
+          subAreaName: e.subAreaName || '-',
+          sellInQty: agg ? agg.sellInQty : 0,
+          sellInGrams: agg ? agg.sellInGrams : 0,
+          sellInAmount: agg ? agg.sellInAmount : Number(e.sellInAmount || 0),
+          sellOutQty: agg ? agg.sellOutQty : 0,
+          sellOutGrams: agg ? agg.sellOutGrams : 0,
+          sellOutAmount: agg ? agg.sellOutAmount : Number(e.sellOutAmount || 0),
+          totalSalesAmount: Number(e.totalSalesAmount || 0),
+          totalWeightGrams: Number(e.totalWeightGrams || 0),
+        };
+      });
+
+      const filename = downloadMonitoringExcel({
         startDate,
         endDate,
+        areaLabel,
+        txFilter: filterTransactionType,
+        txRows: enrichedTxRows,
+        empSummaries: enrichedEmpSummaries,
+        storeSummaryRows:
+          displayedStoreSummary.length > 0
+            ? displayedStoreSummary
+            : monitoring?.storeSummary || [],
       });
-      if (filterUserId) params.set('userId', filterUserId);
-      if (filterLeaderId) params.set('leaderId', filterLeaderId);
-      if (filterAreaId) params.set('areaId', filterAreaId);
-      if (filterSubAreaId) params.set('subAreaId', filterSubAreaId);
-      if (filterReportType) params.set('reportType', filterReportType);
-      if (filterTransactionType !== 'all') params.set('transactionType', filterTransactionType);
-      if (sortBy) params.set('sortBy', sortBy);
-      if (storeSortBy) params.set('storeSortBy', storeSortBy);
-      if (storeSearch.trim()) params.set('storeSearch', storeSearch.trim());
-
-      const res = await fetch(`/api/monitoring/export-excel?${params.toString()}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'Gagal mengunduh laporan Excel.');
-      }
-      const blob = await res.blob();
-      const disposition = res.headers.get('Content-Disposition') || '';
-      const match = /filename="([^"]+)"/.exec(disposition);
-      const filename =
-        match?.[1] || `Rekap_Penjualan_${startDate}_sd_${endDate}.xlsx`;
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(blobUrl);
-      setFeedback({ type: 'ok', text: `Laporan Excel ${filename} berhasil diunduh.` });
+      setFeedback({ type: 'ok', text: `Laporan Excel "${filename}" berhasil diunduh.` });
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err.message || 'Gagal mengunduh file Excel.' });
+      setFeedback({ type: 'err', text: err?.message || 'Gagal mengunduh file Excel.' });
     } finally {
       setExportingExcel(false);
     }
@@ -2847,8 +3045,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const resetEmployeeTargetForm = () => {
+    setEditingTargetId(null);
+    setTUserId('');
+    setTPeriod('bulanan');
+    setTTransactionType('all');
+    setTAmount('');
+    setTQty('');
+    setTTons('');
+    setTScopeType('all');
+    setTProductIds([]);
+    setTCategory('');
+  };
+
+  const handleStartEditEmployeeTarget = (
+    et: NonNullable<typeof settingsData>['employeeTargets'][number]
+  ) => {
+    setEditingTargetId(et.id);
+    setTUserId(String(et.userId));
+    setTPeriod(et.period);
+    setTTransactionType(et.transactionType || 'all');
+    setTAmount(et.targetAmount > 0 ? String(et.targetAmount) : '');
+    setTQty(et.targetQty > 0 ? String(et.targetQty) : '');
+    setTTons((et.targetTons ?? 0) > 0 ? String(et.targetTons) : '');
+    const existingIds =
+      et.productIds && et.productIds.length > 0
+        ? et.productIds
+        : et.productId
+        ? [et.productId]
+        : [];
+    if (existingIds.length > 0) {
+      setTScopeType('product');
+      setTProductIds(existingIds);
+      setTCategory('');
+    } else if (et.category) {
+      setTScopeType('category');
+      setTProductIds([]);
+      setTCategory(et.category);
+    } else {
+      setTScopeType('all');
+      setTProductIds([]);
+      setTCategory('');
+    }
+    setFeedback(null);
+  };
+
   const handleCreateEmployeeTarget = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!tUserId) {
+      setFeedback({ type: 'err', text: 'Pilih karyawan bawahan terlebih dahulu.' });
+      return;
+    }
     if (tScopeType === 'product' && tProductIds.length === 0) {
       setFeedback({
         type: 'err',
@@ -2856,41 +3103,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       return;
     }
+    const parsedAmount = Number(tAmount || 0);
+    const parsedQty = Number(tQty || 0);
+    const parsedTons = Number(String(tTons || '0').replace(',', '.'));
+    if (parsedAmount <= 0 && parsedQty <= 0 && parsedTons <= 0) {
+      setFeedback({
+        type: 'err',
+        text: 'Isi minimal salah satu target: Nominal (Rp), Quantity (Unit), atau Tonase (Ton) lebih dari 0.',
+      });
+      return;
+    }
+
     setSavingEmpTarget(true);
     setFeedback(null);
     try {
-      await apiFetch('/api/admin/employee-targets', {
-        method: 'POST',
-        body: JSON.stringify({
-          userId: Number(tUserId),
-          period: tPeriod,
-          targetAmount: Number(tAmount || 0),
-          targetQty: Number(tQty || 0),
-          targetTons: Number(String(tTons || '0').replace(',', '.')),
-          scopeType: tScopeType,
-          productIds: tScopeType === 'product' ? tProductIds : [],
-          category: tScopeType === 'category' && tCategory ? tCategory : null,
-        }),
-      });
-      setTAmount('');
-      setTQty('');
-      setTTons('');
-      setTProductIds([]);
-      setFeedback({ type: 'ok', text: 'Target spesifik karyawan berhasil ditambahkan.' });
+      const payload = {
+        userId: Number(tUserId),
+        period: tPeriod,
+        transactionType: tTransactionType,
+        targetAmount: parsedAmount,
+        targetQty: parsedQty,
+        targetTons: parsedTons,
+        scopeType: tScopeType,
+        productIds: tScopeType === 'product' ? tProductIds : [],
+        category: tScopeType === 'category' && tCategory ? tCategory : null,
+      };
+      if (editingTargetId !== null) {
+        await apiFetch(`/api/admin/employee-targets/${editingTargetId}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setFeedback({ type: 'ok', text: 'Target spesifik bawahan berhasil diperbarui.' });
+      } else {
+        await apiFetch('/api/admin/employee-targets', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setFeedback({ type: 'ok', text: 'Target spesifik karyawan berhasil ditetapkan.' });
+      }
+      resetEmployeeTargetForm();
       await loadAdminMasterData();
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err.message || 'Gagal menambahkan target karyawan.' });
+      setFeedback({ type: 'err', text: err.message || 'Gagal menyimpan target karyawan.' });
     } finally {
       setSavingEmpTarget(false);
     }
   };
 
   const handleDeleteEmployeeTarget = async (id: number) => {
+    setDeletingTargetId(id);
+    setFeedback(null);
     try {
       await apiFetch(`/api/admin/employee-targets/${id}`, { method: 'DELETE' });
+      if (editingTargetId === id) {
+        resetEmployeeTargetForm();
+      }
+      setConfirmDeleteTargetId(null);
+      setFeedback({ type: 'ok', text: 'Target spesifik karyawan berhasil dihapus.' });
       await loadAdminMasterData();
     } catch (err: any) {
       setFeedback({ type: 'err', text: err.message || 'Gagal menghapus target.' });
+    } finally {
+      setDeletingTargetId(null);
     }
   };
 
@@ -3852,13 +4126,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <tr>
                     <th className="px-3.5 py-3 font-bold whitespace-nowrap">Nama Karyawan</th>
                     <th className="px-3.5 py-3 font-bold whitespace-nowrap">
-                      Waktu Check-In / Out
+                      Waktu (In / Out)
                     </th>
-                    <th className="px-3.5 py-3 font-bold">Nama Lokasi / Klien</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Status</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap text-right">
-                      Penjualan (Qty &amp; Rp)
-                    </th>
+                    <th className="px-3.5 py-3 font-bold">Lokasi / Klien</th>
+                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Status Kehadiran</th>
                     <th className="px-3.5 py-3 font-bold whitespace-nowrap">Foto &amp; Lampiran</th>
                     <th className="px-3.5 py-3 font-bold whitespace-nowrap">GPS &amp; Aksi</th>
                   </tr>
@@ -3866,13 +4137,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {loadingMonitoring && !monitoring ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                         Memuat data monitoring...
                       </td>
                     </tr>
                   ) : !displayedRecords.length ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                         Tidak ada catatan kehadiran atau kunjungan pada filter tanggal ini.
                       </td>
                     </tr>
@@ -3899,13 +4170,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <td className="px-3.5 py-3 align-top font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
                           <div>{formatDateID(r.dateKey)}</div>
                           <div>
-                            In: <strong>{r.checkInTime ? formatTimeWIB(r.checkInTime) : '-'}</strong>
+                            In: <strong className="text-emerald-700">{r.checkInTime ? formatTimeWIB(r.checkInTime) : '-'}</strong>
                           </div>
                           <div>
-                            Out: <strong>{r.checkOutTime ? formatTimeWIB(r.checkOutTime) : '-'}</strong>
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            Foto: {formatTimeWIB(r.capturedAt)}
+                            Out: <strong className="text-blue-700">{r.checkOutTime ? formatTimeWIB(r.checkOutTime) : '-'}</strong>
                           </div>
                         </td>
 
@@ -3918,25 +4186,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                         <td className="px-3.5 py-3 align-top whitespace-nowrap">
                           <span
-                            className={`inline-flex items-center gap-1 font-bold text-xs ${
-                              r.visitStatus === 'Selesai' || r.visitStatus === 'Check-In'
-                                ? 'text-emerald-700'
-                                : r.visitStatus === 'Tertunda'
-                                ? 'text-amber-700'
-                                : r.visitStatus === 'Butuh Tindak Lanjut'
-                                ? 'text-red-700'
-                                : 'text-slate-800'
-                            }`}
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-bold text-xs ${r.statusColor || 'text-slate-800 bg-slate-100'}`}
                           >
                             {r.visitStatus}
                           </span>
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top text-right font-mono tabular-nums whitespace-nowrap">
-                          <div className="font-bold text-slate-950">{r.salesQty} unit</div>
-                          <div className="text-xs font-bold text-orange-700">
-                            {formatRupiah(r.salesAmount)}
-                          </div>
                         </td>
 
                         <td className="px-3.5 py-3 align-top">
@@ -3963,7 +4216,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 className="h-full w-full object-cover"
                               />
                             </button>
-                            {r.adminAttachments?.map((att) => (
+                            {r.adminAttachments?.map((att: any) => (
                               <button
                                 key={`att-${att.id}`}
                                 type="button"
@@ -6121,339 +6374,510 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="space-y-6">
           <TargetEvaluationPanel
             viewerRole={currentUser.role}
+            viewerAreaName={currentUser.areaName}
             areas={effectiveAreas}
             refreshKey={targetEvalRefreshKey}
             onFeedback={setFeedback}
           />
 
-          {isSuperAdmin && (
-          <div className="grid gap-6 lg:grid-cols-12">
-          {/* Global Target & Price Rule */}
-          <section className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs lg:col-span-5">
-            <h2 className="text-lg font-extrabold text-slate-950">
-              Target Global &amp; Aturan Harga
-            </h2>
-            <p className="mt-1 text-xs text-slate-600">
-              Tetapkan target penjualan keseluruhan tim dan izin penyesuaian harga promo.
-            </p>
+          {canManageSubordinateTargets && (
+            <div className={`grid gap-6 ${isSuperAdmin ? 'lg:grid-cols-12' : 'grid-cols-1'}`}>
+              {/* Global Target & Price Rule (Super Admin only) */}
+              {isSuperAdmin && (
+                <section className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs lg:col-span-5">
+                  <h2 className="text-lg font-extrabold text-slate-950">
+                    Target Global &amp; Aturan Harga
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Tetapkan target penjualan keseluruhan tim dan izin penyesuaian harga promo.
+                  </p>
 
-            <form onSubmit={handleSaveGlobalSettings} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-sm font-bold text-slate-900">Periode Target</label>
-                <select
-                  value={gPeriod}
-                  onChange={(e) => setGPeriod(e.target.value as any)}
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-bold text-slate-950"
-                >
-                  <option value="harian">Harian</option>
-                  <option value="mingguan">Mingguan</option>
-                  <option value="bulanan">Bulanan</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-900">
-                  Target Omzet Global (Rp)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={gAmount}
-                  onChange={(e) => setGAmount(e.target.value)}
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-900">
-                  Target Total Quantity Global (Unit)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={gQty}
-                  onChange={(e) => setGQty(e.target.value)}
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-900">
-                  Target Tonase Global (Ton) — Opsional
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.001"
-                  value={gTons}
-                  onChange={(e) => setGTons(e.target.value)}
-                  placeholder="Contoh: 15.5"
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
-                />
-                <p className="mt-1 text-[11px] text-slate-500">
-                  Isi target berat dalam satuan ton (misal 10 atau 2.5). Isi 0 jika hanya memantau tonase tercapai.
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-900">
-                  Pengingat Closing Akhir Bulan (H-N Hari)
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={15}
-                  value={gClosingDays}
-                  onChange={(e) => setGClosingDays(e.target.value)}
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
-                />
-                <p className="mt-1 text-[11px] text-slate-500">
-                  Jumlah hari menjelang tutup buku akhir bulan (default 5 hari, rentang 1–15 hari) untuk mengaktifkan pengingat otomatis.
-                </p>
-              </div>
-
-              <label className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={allowPriceAdj}
-                  onChange={(e) => setAllowPriceAdj(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-orange-600"
-                />
-                <span className="text-xs font-semibold text-slate-800">
-                  Izinkan Karyawan / Leader menyesuaikan harga satuan promo atau diskon saat input laporan penjualan
-                </span>
-              </label>
-
-              <button
-                type="submit"
-                disabled={savingGlobal}
-                className="w-full min-h-[48px] rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-orange-700 disabled:opacity-60"
-              >
-                {savingGlobal ? 'Menyimpan...' : 'Simpan Target Global & Pengaturan'}
-              </button>
-            </form>
-          </section>
-
-          {/* Specific Per-Employee Targets */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7">
-            <h2 className="text-lg font-extrabold text-slate-950">
-              Target Spesifik per Karyawan
-            </h2>
-            <p className="mt-1 text-xs text-slate-600">
-              Tetapkan target nominal (Rp), quantity, tonase (ton), atau multi-produk/kategori tertentu per karyawan.
-            </p>
-
-            <form
-              onSubmit={handleCreateEmployeeTarget}
-              className="mt-4 grid gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-2"
-            >
-              <div>
-                <label className="block text-xs font-bold text-slate-800">Pilih Karyawan</label>
-                <select
-                  required
-                  value={tUserId}
-                  onChange={(e) => setTUserId(e.target.value)}
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold"
-                >
-                  <option value="">-- Pilih Karyawan --</option>
-                  {fieldEmployeesList.map((u) => (
-                    <option key={u.id} value={String(u.id)}>
-                      {u.fullName} ({u.role})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-800">Periode</label>
-                <select
-                  value={tPeriod}
-                  onChange={(e) => setTPeriod(e.target.value as any)}
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold"
-                >
-                  <option value="harian">Harian</option>
-                  <option value="mingguan">Mingguan</option>
-                  <option value="bulanan">Bulanan</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-800">Target Nominal (Rp)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={tAmount}
-                  onChange={(e) => setTAmount(e.target.value)}
-                  placeholder="Contoh: 10000000"
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-800">Target Quantity (Unit)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={tQty}
-                  onChange={(e) => setTQty(e.target.value)}
-                  placeholder="Contoh: 100"
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-800">Target Tonase (Ton) — Opsional</label>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.001"
-                  value={tTons}
-                  onChange={(e) => setTTons(e.target.value)}
-                  placeholder="Contoh: 2.5"
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-800">Cakupan Target</label>
-                <select
-                  value={tScopeType}
-                  onChange={(e) => {
-                    const next = e.target.value as 'all' | 'product' | 'category';
-                    setTScopeType(next);
-                    if (next !== 'product') setTProductIds([]);
-                    if (next !== 'category') setTCategory('');
-                  }}
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold"
-                >
-                  <option value="all">Semua Produk</option>
-                  <option value="product">Produk Spesifik (Multi-Produk)</option>
-                  <option value="category">Kategori Spesifik</option>
-                </select>
-              </div>
-
-              {tScopeType === 'product' && (
-                <div className="sm:col-span-2">
-                  <MultiProductTargetPicker
-                    products={products}
-                    selectedIds={tProductIds}
-                    onChange={setTProductIds}
-                  />
-                </div>
-              )}
-
-              {tScopeType === 'category' && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-800">Pilih Kategori</label>
-                  <select
-                    required
-                    value={tCategory}
-                    onChange={(e) => setTCategory(e.target.value)}
-                    className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold"
-                  >
-                    <option value="">-- Pilih Kategori --</option>
-                    {(settingsData?.categories || []).map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="sm:col-span-2">
-                <button
-                  type="submit"
-                  disabled={savingEmpTarget}
-                  className="w-full min-h-[44px] rounded-xl bg-slate-900 px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-slate-800"
-                >
-                  {savingEmpTarget ? 'Menambahkan...' : '+ Tetapkan Target Karyawan'}
-                </button>
-              </div>
-            </form>
-
-            {/* Existing Specific Targets List */}
-            <div className="mt-5 space-y-3">
-              {!settingsData?.employeeTargets.length ? (
-                <p className="text-sm text-slate-500">
-                  Belum ada target spesifik per karyawan yang ditetapkan.
-                </p>
-              ) : (
-                settingsData.employeeTargets.map((et) => {
-                  const pct =
-                    et.targetAmount > 0
-                      ? Math.min(999, Math.round((et.actualAmount / et.targetAmount) * 100))
-                      : et.targetQty > 0
-                      ? Math.min(999, Math.round((et.actualQty / et.targetQty) * 100))
-                      : (et.targetTons ?? 0) > 0
-                      ? Math.min(999, Math.round(((et.actualTons ?? 0) / (et.targetTons ?? 1)) * 100))
-                      : 0;
-                  const targetProds = et.targetProducts || [];
-                  return (
-                    <div
-                      key={et.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-3.5"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-bold text-slate-950">{et.userName}</span>
-                          <span className="text-xs font-bold text-orange-700">
-                            {et.period} · {formatTargetScopeLabel(et)}
-                          </span>
-                        </div>
-                        {targetProds.length > 1 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1">
-                            {targetProds.map((tp) => (
-                              <span
-                                key={tp.id}
-                                className="rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700"
-                              >
-                                {tp.name}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        <div className="mt-1.5 h-2 w-full max-w-md overflow-hidden rounded-full bg-slate-200">
-                          <div
-                            className="h-full rounded-full bg-orange-600"
-                            style={{ width: `${Math.min(100, pct)}%` }}
-                          />
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-slate-700 tabular-nums">
-                          {et.targetAmount > 0 && (
-                            <span className="whitespace-nowrap break-keep">
-                              Omzet: {formatRupiah(et.actualAmount)} / {formatRupiah(et.targetAmount)}
-                            </span>
-                          )}
-                          {et.targetQty > 0 && (
-                            <span className="whitespace-nowrap">
-                              Qty: {et.actualQty} / {et.targetQty} {et.productUnit || 'unit'}
-                            </span>
-                          )}
-                          <span className="text-emerald-800 font-bold whitespace-nowrap break-keep">
-                            Tonase: {formatWeightTons(et.actualTons ?? 0)} ({formatWeightKg(et.actualKg ?? 0)})
-                            {(et.targetTons ?? 0) > 0
-                              ? ` / ${formatWeightTons(et.targetTons ?? 0)} (${et.pctTonnage ?? 0}%)`
-                              : ''}
-                          </span>
-                          <span className="font-bold text-slate-950 whitespace-nowrap">({pct}%)</span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteEmployeeTarget(et.id)}
-                        className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-red-200 text-red-600 hover:bg-red-50"
-                        title="Hapus target"
+                  <form onSubmit={handleSaveGlobalSettings} className="mt-4 space-y-4">
+                    <div>
+                      <label className="block text-sm font-bold text-slate-900">Periode Target</label>
+                      <select
+                        value={gPeriod}
+                        onChange={(e) => setGPeriod(e.target.value as any)}
+                        className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-bold text-slate-950"
                       >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                        <option value="harian">Harian</option>
+                        <option value="mingguan">Mingguan</option>
+                        <option value="bulanan">Bulanan</option>
+                      </select>
                     </div>
-                  );
-                })
+
+                    <div>
+                      <label className="block text-sm font-bold text-slate-900">
+                        Target Omzet Global (Rp)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={gAmount}
+                        onChange={(e) => setGAmount(e.target.value)}
+                        className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-bold text-slate-900">
+                        Target Total Quantity Global (Unit)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={gQty}
+                        onChange={(e) => setGQty(e.target.value)}
+                        className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-bold text-slate-900">
+                        Target Tonase Global (Ton) — Opsional
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.001"
+                        value={gTons}
+                        onChange={(e) => setGTons(e.target.value)}
+                        placeholder="Contoh: 15.5"
+                        className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Isi target berat dalam satuan ton (misal 10 atau 2.5). Isi 0 jika hanya memantau tonase tercapai.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-bold text-slate-900">
+                        Pengingat Closing Akhir Bulan (H-N Hari)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={15}
+                        value={gClosingDays}
+                        onChange={(e) => setGClosingDays(e.target.value)}
+                        className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Jumlah hari menjelang tutup buku akhir bulan (default 5 hari, rentang 1–15 hari) untuk mengaktifkan pengingat otomatis.
+                      </p>
+                    </div>
+
+                    <label className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allowPriceAdj}
+                        onChange={(e) => setAllowPriceAdj(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-orange-600"
+                      />
+                      <span className="text-xs font-semibold text-slate-800">
+                        Izinkan Karyawan / Leader menyesuaikan harga satuan promo atau diskon saat input laporan penjualan
+                      </span>
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={savingGlobal}
+                      className="w-full min-h-[48px] rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-extrabold text-white hover:bg-orange-700 disabled:opacity-60"
+                    >
+                      {savingGlobal ? 'Menyimpan...' : 'Simpan Target Global & Pengaturan'}
+                    </button>
+                  </form>
+                </section>
               )}
+
+              {/* Specific Per-Employee Targets (Super Admin, NSM, RSM, ASM) */}
+              <section
+                className={`rounded-2xl border ${
+                  isSuperAdmin ? 'border-slate-200 lg:col-span-7' : 'border-amber-400'
+                } bg-white p-5 shadow-xs`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Target className="h-5 w-5 text-orange-600 shrink-0" />
+                      <h2 className="text-lg font-extrabold text-slate-950">
+                        {isSuperAdmin
+                          ? 'Target Spesifik per Karyawan'
+                          : 'Pengaturan Target Bawahan & Tim Area Anda'}
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600">
+                      {isSuperAdmin
+                        ? 'Tetapkan dan ubah target nominal (Rp), quantity, tonase (ton), jenis transaksi (Sell In/Out), atau multi-produk/kategori per karyawan.'
+                        : `Tetapkan dan ubah target nominal (Rp), quantity, tonase (ton), serta jenis transaksi (Sell In / Sell Out) untuk bawahan di wilayah pengawasan Anda${
+                            currentUser.areaName ? ` (${currentUser.areaName})` : ''
+                          }.`}
+                    </p>
+                  </div>
+                  <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-extrabold text-blue-900 whitespace-nowrap">
+                    {targetSubordinatesList.length} Bawahan Aktif
+                  </span>
+                </div>
+
+                {settingsData?.leaderAreaMissing ? (
+                  <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs font-semibold text-amber-950">
+                    Area kerja Anda belum ditetapkan oleh Super Admin. Penetapan target bawahan akan aktif setelah Super Admin menetapkan area atau tim bawahan Anda.
+                  </div>
+                ) : targetSubordinatesList.length === 0 ? (
+                  <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
+                    Belum ada karyawan bawahan aktif di area/tim Anda untuk ditetapkan targetnya.
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handleCreateEmployeeTarget}
+                    className={`mt-4 grid gap-3 rounded-xl border p-4 sm:grid-cols-2 ${
+                      editingTargetId !== null
+                        ? 'border-orange-400 bg-orange-50/40'
+                        : 'border-slate-200 bg-slate-50'
+                    }`}
+                  >
+                    {editingTargetId !== null && (
+                      <div className="sm:col-span-2 flex items-center justify-between gap-2 rounded-lg border border-orange-200 bg-white px-3 py-2 text-xs font-bold text-orange-900">
+                        <span>Sedang mengubah target #{editingTargetId}</span>
+                        <button
+                          type="button"
+                          onClick={resetEmployeeTargetForm}
+                          className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-950"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>Batal Edit</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800">
+                        Pilih Karyawan Bawahan
+                      </label>
+                      <select
+                        required
+                        value={tUserId}
+                        onChange={(e) => setTUserId(e.target.value)}
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950"
+                      >
+                        <option value="">-- Pilih Karyawan ({targetSubordinatesList.length}) --</option>
+                        {targetSubordinatesList.map((u) => (
+                          <option key={u.id} value={String(u.id)}>
+                            {u.fullName} ({u.role} · {u.employeeCategory}
+                            {u.areaName ? ` · ${u.areaName}` : ''})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800">Periode</label>
+                      <select
+                        value={tPeriod}
+                        onChange={(e) => setTPeriod(e.target.value as any)}
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950"
+                      >
+                        <option value="harian">Harian</option>
+                        <option value="mingguan">Mingguan</option>
+                        <option value="bulanan">Bulanan</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800">Jenis Transaksi</label>
+                      <select
+                        value={tTransactionType}
+                        onChange={(e) =>
+                          setTTransactionType(e.target.value as 'all' | 'sell_in' | 'sell_out')
+                        }
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950"
+                      >
+                        <option value="all">Semua (Sell In &amp; Sell Out)</option>
+                        <option value="sell_in">Hanya Sell In</option>
+                        <option value="sell_out">Hanya Sell Out</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800">Cakupan Produk</label>
+                      <select
+                        value={tScopeType}
+                        onChange={(e) => {
+                          const next = e.target.value as 'all' | 'product' | 'category';
+                          setTScopeType(next);
+                          if (next !== 'product') setTProductIds([]);
+                          if (next !== 'category') setTCategory('');
+                        }}
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950"
+                      >
+                        <option value="all">Semua Produk</option>
+                        <option value="product">Produk Spesifik (Multi-Produk)</option>
+                        <option value="category">Kategori Spesifik</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800">
+                        Target Nominal Omzet (Rp)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={tAmount}
+                        onChange={(e) => setTAmount(e.target.value)}
+                        placeholder="Contoh: 10000000"
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-800">
+                        Target Quantity (Unit/Pack)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={tQty}
+                        onChange={(e) => setTQty(e.target.value)}
+                        placeholder="Contoh: 100"
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-800">
+                        Target Tonase (Ton) — Opsional
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.001"
+                        value={tTons}
+                        onChange={(e) => setTTons(e.target.value)}
+                        placeholder="Contoh: 2.5"
+                        className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                    </div>
+
+                    {tScopeType === 'product' && (
+                      <div className="sm:col-span-2">
+                        <MultiProductTargetPicker
+                          products={products}
+                          selectedIds={tProductIds}
+                          onChange={setTProductIds}
+                        />
+                      </div>
+                    )}
+
+                    {tScopeType === 'category' && (
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-bold text-slate-800">Pilih Kategori</label>
+                        <select
+                          required
+                          value={tCategory}
+                          onChange={(e) => setTCategory(e.target.value)}
+                          className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950"
+                        >
+                          <option value="">-- Pilih Kategori --</option>
+                          {(settingsData?.categories || []).map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="sm:col-span-2 flex flex-wrap gap-2">
+                      <button
+                        type="submit"
+                        disabled={savingEmpTarget}
+                        className="flex-1 min-h-[44px] rounded-xl bg-slate-900 px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-slate-800 disabled:opacity-60"
+                      >
+                        {savingEmpTarget
+                          ? 'Menyimpan...'
+                          : editingTargetId !== null
+                          ? 'Simpan Perubahan Target'
+                          : '+ Tetapkan Target Karyawan'}
+                      </button>
+                      {editingTargetId !== null && (
+                        <button
+                          type="button"
+                          onClick={resetEmployeeTargetForm}
+                          className="min-h-[44px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                        >
+                          <X className="h-4 w-4" />
+                          <span>Batal</span>
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                )}
+
+                {/* Existing Specific Targets List */}
+                <div className="mt-5 space-y-3">
+                  <div className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Daftar Target Aktif ({settingsData?.employeeTargets.length || 0})
+                  </div>
+                  {!settingsData?.employeeTargets.length ? (
+                    <p className="text-sm text-slate-500">
+                      Belum ada target spesifik per karyawan yang ditetapkan di cakupan Anda.
+                    </p>
+                  ) : (
+                    settingsData.employeeTargets.map((et) => {
+                      const pct =
+                        typeof et.effectivePct === 'number'
+                          ? et.effectivePct
+                          : et.targetAmount > 0
+                          ? Math.min(999, Math.round((et.actualAmount / et.targetAmount) * 100))
+                          : et.targetQty > 0
+                          ? Math.min(999, Math.round((et.actualQty / et.targetQty) * 100))
+                          : (et.targetTons ?? 0) > 0
+                          ? Math.min(
+                              999,
+                              Math.round(((et.actualTons ?? 0) / (et.targetTons ?? 1)) * 100)
+                            )
+                          : 0;
+                      const targetProds = et.targetProducts || [];
+                      const txLabel =
+                        et.transactionType === 'sell_in'
+                          ? 'Sell In'
+                          : et.transactionType === 'sell_out'
+                          ? 'Sell Out'
+                          : 'Sell In & Out';
+                      return (
+                        <div
+                          key={et.id}
+                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 ${
+                            editingTargetId === et.id
+                              ? 'border-orange-500 bg-orange-50/40'
+                              : 'border-slate-200 bg-white'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-slate-950">{et.userName}</span>
+                              {et.employeeCategory && (
+                                <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                                  {et.employeeCategory}
+                                </span>
+                              )}
+                              {et.areaName && et.areaName !== '-' && (
+                                <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                                  {et.areaName}
+                                </span>
+                              )}
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                  et.transactionType === 'sell_in'
+                                    ? 'border-blue-200 bg-blue-50 text-blue-800'
+                                    : et.transactionType === 'sell_out'
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border-amber-200 bg-amber-50 text-amber-900'
+                                }`}
+                              >
+                                {txLabel}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-xs font-bold text-orange-700">
+                              {et.period} · {formatTargetScopeLabel(et)}
+                            </div>
+                            {targetProds.length > 1 && (
+                              <div className="mt-1.5 flex flex-wrap gap-1">
+                                {targetProds.map((tp) => (
+                                  <span
+                                    key={tp.id}
+                                    className="rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700"
+                                  >
+                                    {tp.name}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <div className="mt-1.5 h-2 w-full max-w-md overflow-hidden rounded-full bg-slate-200">
+                              <div
+                                className={`h-full rounded-full ${
+                                  pct >= 100 ? 'bg-emerald-600' : 'bg-orange-600'
+                                }`}
+                                style={{ width: `${Math.min(100, pct)}%` }}
+                              />
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-slate-700 tabular-nums">
+                              {et.targetAmount > 0 && (
+                                <span className="whitespace-nowrap break-keep">
+                                  Omzet: {formatRupiah(et.actualAmount)} /{' '}
+                                  {formatRupiah(et.targetAmount)}
+                                </span>
+                              )}
+                              {et.targetQty > 0 && (
+                                <span className="whitespace-nowrap">
+                                  Qty: {et.actualQty} / {et.targetQty} {et.productUnit || 'unit'}
+                                </span>
+                              )}
+                              <span className="text-emerald-800 font-bold whitespace-nowrap break-keep">
+                                Tonase: {formatWeightTons(et.actualTons ?? 0)} (
+                                {formatWeightKg(et.actualKg ?? 0)})
+                                {(et.targetTons ?? 0) > 0
+                                  ? ` / ${formatWeightTons(et.targetTons ?? 0)} (${
+                                      et.pctTonnage ?? 0
+                                    }%)`
+                                  : ''}
+                              </span>
+                              <span
+                                className={`font-bold whitespace-nowrap ${
+                                  pct >= 100 ? 'text-emerald-700' : 'text-slate-950'
+                                }`}
+                              >
+                                ({pct}%)
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditEmployeeTarget(et)}
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                              title="Edit target"
+                            >
+                              <Edit3 className="h-4 w-4" />
+                            </button>
+                            {confirmDeleteTargetId === et.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={deletingTargetId === et.id}
+                                  onClick={() => handleDeleteEmployeeTarget(et.id)}
+                                  className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-60"
+                                >
+                                  {deletingTargetId === et.id ? '...' : 'Hapus'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteTargetId(null)}
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                                >
+                                  Batal
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTargetId(et.id)}
+                                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-red-200 text-red-600 hover:bg-red-50"
+                                title="Hapus target"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
             </div>
-          </section>
-          </div>
           )}
         </div>
       )}

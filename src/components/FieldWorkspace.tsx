@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { downloadMonitoringExcel } from '../services/excelExport';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -178,41 +179,36 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     loadWorkspaceData();
   }, [loadWorkspaceData]);
 
-  const handleDownloadTeamExcel = async () => {
+  const handleDownloadTeamExcel = () => {
     if (leaderAreaMissing) return;
     setExportingTeamExcel(true);
     setFeedback(null);
     try {
-      const token = getAuthToken();
-      const params = new URLSearchParams({
+      const empSummaries = teamMembers.map((m: any) => ({
+        userName: m.fullName,
+        employeeCategory: m.employeeCategory,
+        areaName: m.areaName,
+        subAreaName: m.subAreaName,
+        sellInQty: m.salesSummary?.sellIn?.qty || 0,
+        sellInGrams: (m.salesSummary?.sellIn?.weightKg || 0) * 1000,
+        sellInAmount: m.salesSummary?.sellIn?.amount || 0,
+        sellOutQty: m.salesSummary?.sellOut?.qty || 0,
+        sellOutGrams: (m.salesSummary?.sellOut?.weightKg || 0) * 1000,
+        sellOutAmount: m.salesSummary?.sellOut?.amount || 0,
+      }));
+      const filename = downloadMonitoringExcel({
         startDate: teamExportStart || getTodayDateKeyJakarta(),
         endDate: teamExportEnd || teamExportStart || getTodayDateKeyJakarta(),
+        areaLabel: user.areaName ? `Tim Wilayah ${user.areaName}` : 'Cakupan Tim',
+        txFilter: teamTxFilter,
+        txRows: [],
+        empSummaries,
+        storeSummaryRows: [],
+        filenamePrefix: 'Rekap_Penjualan_Tim',
       });
-      if (teamTxFilter !== 'all') params.set('transactionType', teamTxFilter);
-      if (teamSortBy) params.set('sortBy', teamSortBy);
-      const res = await fetch(`/api/monitoring/export-excel?${params.toString()}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'Gagal mengunduh laporan Excel tim.');
-      }
-      const blob = await res.blob();
-      const disposition = res.headers.get('Content-Disposition') || '';
-      const match = /filename="([^"]+)"/.exec(disposition);
-      const filename =
-        match?.[1] || `Rekap_Penjualan_Tim_${teamExportStart}_sd_${teamExportEnd}.xlsx`;
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(blobUrl);
-      setFeedback({ type: 'ok', text: `File Excel ${filename} berhasil diunduh.` });
+      setFeedback({ type: 'ok', text: `File Excel "${filename}" berhasil diunduh.` });
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err.message || 'Gagal mengunduh file Excel.' });
+      setFeedback({ type: 'err', text: err?.message || 'Gagal mengunduh file Excel.' });
     } finally {
       setExportingTeamExcel(false);
     }

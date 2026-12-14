@@ -34,6 +34,7 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
   const [editingId, setEditingId] = useState<number | null>(null);
   const [tUserId, setTUserId] = useState('');
   const [tPeriod, setTPeriod] = useState<'harian' | 'mingguan' | 'bulanan'>('bulanan');
+  const [tTransactionType, setTTransactionType] = useState<'all' | 'sell_in' | 'sell_out'>('all');
   const [tAmount, setTAmount] = useState('');
   const [tQty, setTQty] = useState('');
   const [tTons, setTTons] = useState('');
@@ -63,6 +64,7 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
     setEditingId(null);
     setTUserId('');
     setTPeriod('bulanan');
+    setTTransactionType('all');
     setTAmount('');
     setTQty('');
     setTTons('');
@@ -75,6 +77,7 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
     setEditingId(et.id);
     setTUserId(String(et.userId));
     setTPeriod(et.period);
+    setTTransactionType(et.transactionType || 'all');
     setTAmount(et.targetAmount > 0 ? String(et.targetAmount) : '');
     setTQty(et.targetQty > 0 ? String(et.targetQty) : '');
     setTTons((et.targetTons ?? 0) > 0 ? String(et.targetTons) : '');
@@ -120,15 +123,27 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
       return;
     }
 
+    const parsedAmount = Number(tAmount || 0);
+    const parsedQty = Number(tQty || 0);
+    const parsedTons = Number(String(tTons || '0').replace(',', '.'));
+    if (parsedAmount <= 0 && parsedQty <= 0 && parsedTons <= 0) {
+      onFeedback({
+        type: 'err',
+        text: 'Isi minimal salah satu target: Nominal (Rp), Quantity (Unit), atau Tonase (Ton) lebih dari 0.',
+      });
+      return;
+    }
+
     setSaving(true);
     onFeedback(null);
     try {
       const payload = {
         userId: Number(tUserId),
         period: tPeriod,
-        targetAmount: Number(tAmount || 0),
-        targetQty: Number(tQty || 0),
-        targetTons: Number(String(tTons || '0').replace(',', '.')),
+        transactionType: tTransactionType,
+        targetAmount: parsedAmount,
+        targetQty: parsedQty,
+        targetTons: parsedTons,
         scopeType: tScopeType,
         productIds: tScopeType === 'product' ? tProductIds : [],
         category: tScopeType === 'category' && tCategory ? tCategory : null,
@@ -247,6 +262,21 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
                 <option value="harian">Harian</option>
                 <option value="mingguan">Mingguan</option>
                 <option value="bulanan">Bulanan</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-800">Jenis Transaksi</label>
+              <select
+                value={tTransactionType}
+                onChange={(e) =>
+                  setTTransactionType(e.target.value as 'all' | 'sell_in' | 'sell_out')
+                }
+                className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950"
+              >
+                <option value="all">Semua (Sell In &amp; Out)</option>
+                <option value="sell_in">Hanya Sell In</option>
+                <option value="sell_out">Hanya Sell Out</option>
               </select>
             </div>
 
@@ -376,8 +406,17 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
             ) : (
               <div className="grid gap-2.5 md:grid-cols-2">
                 {leaderTargets.map((et) => {
-                  const pct = et.pctAmount ?? et.pctQty ?? et.pctTonnage ?? 0;
+                  const pct =
+                    typeof et.effectivePct === 'number'
+                      ? et.effectivePct
+                      : et.pctAmount ?? et.pctQty ?? et.pctTonnage ?? 0;
                   const targetProds = et.targetProducts || [];
+                  const txLabel =
+                    et.transactionType === 'sell_in'
+                      ? 'Sell In'
+                      : et.transactionType === 'sell_out'
+                      ? 'Sell Out'
+                      : 'Sell In & Out';
                   return (
                     <div
                       key={et.id}
@@ -395,6 +434,17 @@ export const LeaderTargetsPanel: React.FC<LeaderTargetsPanelProps> = ({
                             </span>
                             <span className="rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[10px] font-bold text-slate-900">
                               {et.employeeCategory}
+                            </span>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                                et.transactionType === 'sell_in'
+                                  ? 'border-blue-200 bg-blue-50 text-blue-800'
+                                  : et.transactionType === 'sell_out'
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                  : 'border-slate-300 bg-white text-slate-700'
+                              }`}
+                            >
+                              {txLabel}
                             </span>
                           </div>
                           <div className="mt-0.5 text-xs font-bold text-orange-700">

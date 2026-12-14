@@ -22,6 +22,7 @@ import {
   formatTimeWIB,
   getTodayDateKeyJakarta,
 } from '../utils/format';
+import { downloadAttendanceRecapExcel } from '../services/excelExport';
 
 interface AttendanceRecapPanelProps {
   viewerRole: UserRole;
@@ -153,35 +154,19 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
     !recap?.leaderAreaMissing &&
     Boolean(recap && recap.summaryRows.length > 0);
 
-  const handleDownloadExcel = async () => {
-    if (!canExportExcel) return;
+  const handleDownloadExcel = () => {
+    if (!canExportExcel || !recap) return;
     setDownloading(true);
     setErrorMsg(null);
     try {
-      const token = getAuthToken();
-      const params = buildQueryParams();
-      const res = await fetch(`/api/attendance/recap/export-excel?${params.toString()}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      const filename = downloadAttendanceRecapExcel({
+        startDate: recap.startDate || startDate,
+        endDate: recap.endDate || endDate,
+        areaLabel: recap.areaLabel || viewerAreaName || 'Semua Area',
+        categoryLabel: recap.categoryLabel || 'Semua Jabatan/Peran',
+        summaryRows: recap.summaryRows || [],
+        dailyLogs: recap.dailyLogs || [],
       });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'Gagal mengunduh file Excel rekap absensi.');
-      }
-
-      const blob = await res.blob();
-      const disposition = res.headers.get('Content-Disposition') || '';
-      const match = /filename="([^"]+)"/.exec(disposition);
-      const filename =
-        match?.[1] || `Rekap_Absensi_${startDate}_sd_${endDate}.xlsx`;
-
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(blobUrl);
 
       onFeedback?.({
         type: 'ok',
