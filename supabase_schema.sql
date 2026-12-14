@@ -226,6 +226,9 @@ CREATE TABLE IF NOT EXISTS public.daily_reports (
   sub_area_id BIGINT,
   sub_area_name TEXT NOT NULL DEFAULT '',
   reported_at TIMESTAMPTZ NOT NULL,
+  is_revised BOOLEAN NOT NULL DEFAULT FALSE,
+  is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -309,6 +312,9 @@ CREATE TABLE IF NOT EXISTS public.sales_rep_reports (
   sub_area_id BIGINT,
   sub_area_name TEXT NOT NULL DEFAULT '',
   reported_at TIMESTAMPTZ NOT NULL,
+  is_revised BOOLEAN NOT NULL DEFAULT FALSE,
+  is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -340,6 +346,9 @@ CREATE TABLE IF NOT EXISTS public.collection_reports (
   sub_area_name TEXT NOT NULL DEFAULT '',
   date_key TEXT NOT NULL,
   visited_at TIMESTAMPTZ NOT NULL,
+  is_revised BOOLEAN NOT NULL DEFAULT FALSE,
+  is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -363,8 +372,28 @@ CREATE TABLE IF NOT EXISTS public.absence_reports (
   sub_area_name TEXT NOT NULL DEFAULT '',
   date_key TEXT NOT NULL,
   submitted_at TIMESTAMPTZ NOT NULL,
+  is_revised BOOLEAN NOT NULL DEFAULT FALSE,
+  is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Migrasi aman untuk database eksisting: tambah kolom revisi & kunci laporan
+ALTER TABLE public.daily_reports ADD COLUMN IF NOT EXISTS is_revised BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.daily_reports ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.daily_reports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.sales_rep_reports ADD COLUMN IF NOT EXISTS is_revised BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.sales_rep_reports ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.sales_rep_reports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.collection_reports ADD COLUMN IF NOT EXISTS is_revised BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.collection_reports ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.collection_reports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE public.absence_reports ADD COLUMN IF NOT EXISTS is_revised BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.absence_reports ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.absence_reports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_absence_date_user ON public.absence_reports(date_key, user_id);
 
@@ -992,6 +1021,7 @@ BEGIN
     FOREACH rt_tbl IN ARRAY ARRAY[
       'attendance_visits',
       'daily_reports',
+      'daily_report_photos',
       'sales_reports',
       'sales_rep_reports',
       'collection_reports',

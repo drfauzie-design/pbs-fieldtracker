@@ -586,6 +586,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )
           .on(
             'postgres_changes',
+            { event: '*', schema: 'public', table: 'daily_report_photos' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
             { event: '*', schema: 'public', table: 'sales_reports' },
             triggerSilentRefresh
           )

@@ -332,6 +332,9 @@ export interface DailyReport {
   photos: DailyReportPhoto[];
   adminAttachments?: AdminAttachment[];
   reportedAt: string;
+  isRevised?: boolean;
+  isLocked?: boolean;
+  updatedAt?: string | null;
 }
 
 export interface SalesRepPhoto {
@@ -382,6 +385,9 @@ export interface SalesRepReport {
   photos: SalesRepPhoto[];
   adminAttachments?: AdminAttachment[];
   reportedAt: string;
+  isRevised?: boolean;
+  isLocked?: boolean;
+  updatedAt?: string | null;
 }
 
 export interface AbsenceReport {
@@ -409,6 +415,9 @@ export interface AbsenceReport {
   adminAttachments?: AdminAttachment[];
   dateKey: string;
   submittedAt: string;
+  isRevised?: boolean;
+  isLocked?: boolean;
+  updatedAt?: string | null;
 }
 
 export interface Customer {
@@ -480,6 +489,9 @@ export interface CollectionReport {
   adminAttachments?: AdminAttachment[];
   dateKey: string;
   visitedAt: string;
+  isRevised?: boolean;
+  isLocked?: boolean;
+  updatedAt?: string | null;
 }
 
 export interface TargetProductInfo {

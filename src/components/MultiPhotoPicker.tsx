@@ -7,6 +7,8 @@ import { stampImageFileWithWatermark } from '../utils/watermark';
 export interface StagedPhoto {
   dataUrl: string;
   capturedAt: string;
+  existingFilename?: string;
+  existingId?: number;
 }
 
 interface MultiPhotoPickerProps {

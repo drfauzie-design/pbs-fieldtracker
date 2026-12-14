@@ -1,16 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarCheck,
+  Edit3,
   MapPin,
   Plus,
   Send,
   ShoppingBag,
   Store,
   Trash2,
+  X,
 } from 'lucide-react';
 import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
 import {
+  DailyReport,
   DailyReportType,
   LightboxPhoto,
   MyTodayResponse,
@@ -25,6 +28,7 @@ import {
   formatRupiah,
   formatWeightKg,
   formatWeightTons,
+  getTodayDateKeyJakarta,
   gramsToKg,
   gramsToTons,
   resolveProductGramasiGrams,
@@ -91,6 +95,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     }
   }, [forcedMode]);
 
+  const todayKey = todayData?.dateKey || getTodayDateKeyJakarta();
+  const formTopRef = useRef<HTMLDivElement | null>(null);
+  const [editingReport, setEditingReport] = useState<DailyReport | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const allowPriceAdjustment = todayData?.targets.allowPriceAdjustment ?? false;
   const canChooseMobileTxType =
@@ -291,11 +298,177 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     else if (target === 'event_tx') setEvTxPhoto(photo);
   };
 
+  const resetAllForms = () => {
+    setStayActivityKind('selling');
+    setStayOutlet('');
+    setStayNotes('');
+    setStayFieldNotes('');
+    setStayItems([
+      {
+        key: `stay_${Date.now()}`,
+        productId: '',
+        orderUnit: 'pack',
+        quantity: '1',
+        unitPrice: '',
+        transactionType: 'sell_out',
+      },
+    ]);
+    setStayPhotos([]);
+    setMobClient('');
+    setMobStatus('Selesai');
+    setMobNotes('');
+    setMobOfferNotes('');
+    setMobFieldNotes('');
+    setMobItems([]);
+    setMobPhotos([]);
+    setEvName('');
+    setEvTargetSales('');
+    setEvRealizedSales('');
+    setEvTargetVisitors('');
+    setEvRealizedVisitors('');
+    setEvExpenses([{ key: `exp_${Date.now()}`, name: '', amount: '' }]);
+    setEvTxPhoto(null);
+    setEvActivityPhotos([]);
+    setEvObstacles('');
+    setEvSuggestions('');
+    setEvFieldNotes('');
+  };
+
+  const cancelEditReport = () => {
+    setEditingReport(null);
+    resetAllForms();
+    onFeedback(null);
+  };
+
+  const startEditReport = (dr: DailyReport) => {
+    onFeedback(null);
+    setEditingReport(dr);
+    const targetMode: DailyReportType =
+      dr.reportType === 'spg_stay' || dr.reportType === 'spg_mobile' || dr.reportType === 'event'
+        ? dr.reportType
+        : 'spg_stay';
+    setMode(targetMode);
+
+    const safeSalesItems = Array.isArray(dr.salesItems) ? dr.salesItems : [];
+    const safePhotos = Array.isArray(dr.photos) ? dr.photos : [];
+    const safeExpenses = Array.isArray(dr.expenses) ? dr.expenses : [];
+
+    const mappedItems: SalesLineItem[] = safeSalesItems.map((it, idx) => ({
+      key: `edit_${dr.id}_${idx}_${Date.now()}`,
+      productId: it?.productId ? String(it.productId) : '',
+      orderUnit: it?.orderUnit === 'ctn' ? 'ctn' : 'pack',
+      quantity: String(it?.quantity ?? 1),
+      unitPrice: it?.unitPrice !== undefined && it?.unitPrice !== null ? String(it.unitPrice) : '',
+      transactionType: it?.transactionType === 'sell_in' ? 'sell_in' : 'sell_out',
+    }));
+
+    const mappedActivityPhotos: StagedPhoto[] = safePhotos
+      .filter((p) => p && p.photoKind !== 'transaction_proof' && p.photoUrl)
+      .map((p) => ({
+        dataUrl: p.photoUrl,
+        capturedAt: p.capturedAt || dr.reportedAt || new Date().toISOString(),
+        existingFilename: p.photoFilename,
+        existingId: p.id,
+      }));
+
+    if (targetMode === 'spg_stay') {
+      const rawNotes = dr.notes || '';
+      if (rawNotes.startsWith('[Sampling / Icip-icip]')) {
+        setStayActivityKind('sampling');
+        setStayNotes(rawNotes.replace(/^\[Sampling \/ Icip-icip\]\s*/i, ''));
+      } else if (rawNotes.startsWith('[Display & Cek Stok]')) {
+        setStayActivityKind('display');
+        setStayNotes(rawNotes.replace(/^\[Display & Cek Stok\]\s*/i, ''));
+      } else {
+        setStayActivityKind('selling');
+        setStayNotes(rawNotes);
+      }
+      setStayOutlet(dr.clientName || '');
+      setStayFieldNotes(dr.fieldNotes || '');
+      setStayItems(
+        mappedItems.length > 0
+          ? mappedItems
+          : [
+              {
+                key: `stay_edit_${Date.now()}`,
+                productId: '',
+                orderUnit: 'pack',
+                quantity: '1',
+                unitPrice: '',
+                transactionType: 'sell_out',
+              },
+            ]
+      );
+      setStayPhotos(mappedActivityPhotos);
+    } else if (targetMode === 'spg_mobile') {
+      setMobClient(dr.clientName || '');
+      const st = dr.visitStatus;
+      setMobStatus(
+        st === 'Tertunda' || st === 'Butuh Tindak Lanjut' ? st : 'Selesai'
+      );
+      setMobNotes(dr.notes || '');
+      setMobOfferNotes(dr.offerNotes || '');
+      setMobFieldNotes(dr.fieldNotes || '');
+      setMobItems(mappedItems);
+      setMobPhotos(mappedActivityPhotos);
+    } else {
+      setEvName(dr.eventName || dr.clientName || '');
+      setEvTargetSales(dr.targetSalesAmount ? String(dr.targetSalesAmount) : '');
+      setEvRealizedSales(dr.realizedSalesAmount ? String(dr.realizedSalesAmount) : '');
+      setEvTargetVisitors(dr.targetVisitors ? String(dr.targetVisitors) : '');
+      setEvRealizedVisitors(dr.realizedVisitors ? String(dr.realizedVisitors) : '');
+      setEvExpenses(
+        safeExpenses.length > 0
+          ? safeExpenses.map((ex, idx) => ({
+              key: `exp_edit_${idx}_${Date.now()}`,
+              name: ex?.name || '',
+              amount: ex?.amount !== undefined && ex?.amount !== null ? String(ex.amount) : '',
+            }))
+          : [{ key: `exp_edit_${Date.now()}`, name: '', amount: '' }]
+      );
+      const txProof = safePhotos.find((p) => p && p.photoKind === 'transaction_proof' && p.photoUrl);
+      setEvTxPhoto(
+        txProof
+          ? {
+              dataUrl: txProof.photoUrl,
+              capturedAt: txProof.capturedAt || dr.reportedAt || new Date().toISOString(),
+              existingFilename: txProof.photoFilename,
+              existingId: txProof.id,
+            }
+          : null
+      );
+      setEvActivityPhotos(mappedActivityPhotos);
+      setEvObstacles(dr.obstacles || '');
+      setEvSuggestions(dr.suggestions || '');
+      setEvFieldNotes(dr.fieldNotes || '');
+    }
+
+    window.setTimeout(() => {
+      formTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
   const dispatchDailyReport = async (payload: Record<string, any>, label: string, resetFn: () => void) => {
     setSubmitting(true);
     onFeedback(null);
     try {
-      if (!isOnline) {
+      if (editingReport) {
+        if (!isOnline) {
+          onFeedback({
+            type: 'err',
+            text: 'Revisi laporan membutuhkan koneksi internet aktif agar data tidak duplikat.',
+          });
+          return;
+        }
+        await apiFetch(`/api/daily-reports/${editingReport.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onFeedback({ type: 'ok', text: `Revisi ${label} berhasil disimpan dan diperbarui!` });
+        setEditingReport(null);
+        resetFn();
+        await onSubmitted();
+      } else if (!isOnline) {
         enqueueOffline({ kind: 'daily_report', payload, label });
         onFeedback({
           type: 'ok',
@@ -312,7 +485,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         await onSubmitted();
       }
     } catch (err: any) {
-      if (!err?.status) {
+      if (!editingReport && !err?.status) {
         enqueueOffline({ kind: 'daily_report', payload, label });
         onFeedback({
           type: 'ok',
@@ -320,7 +493,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         });
         resetFn();
       } else {
-        onFeedback({ type: 'err', text: err.message || 'Gagal mengirim laporan harian.' });
+        onFeedback({ type: 'err', text: err.message || 'Gagal menyimpan laporan harian.' });
       }
     } finally {
       setSubmitting(false);
@@ -773,7 +946,27 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   );
 
   return (
-    <div className="space-y-5">
+    <div ref={formTopRef} className="space-y-5">
+      {editingReport && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-400 bg-amber-50 px-4 py-3 text-amber-950 shadow-xs">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+            <Edit3 className="h-4 w-4 text-orange-600 shrink-0" />
+            <span>
+              Mode Revisi Laporan:{' '}
+              <strong>{editingReport.eventName || editingReport.clientName || 'Laporan Harian'}</strong>{' '}
+              — ubah data yang keliru lalu klik <strong>Simpan Revisi</strong>.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={cancelEditReport}
+            className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-900 hover:bg-amber-100"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>Batal Revisi</span>
+          </button>
+        </div>
+      )}
       {/* Mode Selector Header */}
       {!hideModeSelector && (
         <div className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 shadow-xs">
@@ -1038,14 +1231,32 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 />
               </div>
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
-              >
-                <Send className="h-4 w-4" />
-                <span>{submitting ? 'Menyimpan...' : 'Kirim Laporan SPG/SPB'}</span>
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {editingReport && (
+                  <button
+                    type="button"
+                    onClick={cancelEditReport}
+                    className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Batal Revisi</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Menyimpan...'
+                      : editingReport
+                      ? 'Simpan Revisi Laporan SPG/SPB'
+                      : 'Kirim Laporan SPG/SPB'}
+                  </span>
+                </button>
+              </div>
             </form>
           )}
 
@@ -1296,20 +1507,34 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 />
               </div>
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
-              >
-                <Send className="h-4 w-4" />
-                <span>
-                  {submitting
-                    ? 'Menyimpan...'
-                    : user.employeeCategory === 'Leader/SPV'
-                    ? 'Kirim Laporan Lapangan'
-                    : 'Kirim Laporan SMD'}
-                </span>
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {editingReport && (
+                  <button
+                    type="button"
+                    onClick={cancelEditReport}
+                    className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Batal Revisi</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Menyimpan...'
+                      : editingReport
+                      ? 'Simpan Revisi Laporan'
+                      : user.employeeCategory === 'Leader/SPV'
+                      ? 'Kirim Laporan Lapangan'
+                      : 'Kirim Laporan SMD'}
+                  </span>
+                </button>
+              </div>
             </form>
           )}
 
@@ -1607,14 +1832,32 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 />
               </div>
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
-              >
-                <Send className="h-4 w-4" />
-                <span>{submitting ? 'Menyimpan...' : 'Kirim Laporan Event'}</span>
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {editingReport && (
+                  <button
+                    type="button"
+                    onClick={cancelEditReport}
+                    className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Batal Revisi</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Menyimpan...'
+                      : editingReport
+                      ? 'Simpan Revisi Laporan Event'
+                      : 'Kirim Laporan Event'}
+                  </span>
+                </button>
+              </div>
             </form>
           )}
         </div>
@@ -1708,14 +1951,23 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               </p>
             ) : (
               <div className="mt-3 space-y-2.5 max-h-96 overflow-y-auto pr-1">
-                {todayData.dailyReports.map((dr) => {
+                {(todayData?.dailyReports || []).map((dr) => {
                   const drTx =
                     dr.transactionType ||
                     (dr.reportType === 'spg_stay' || dr.reportType === 'event' ? 'sell_out' : '');
+                  const canRevise =
+                    Number(dr.userId) === Number(user.id) &&
+                    dr.dateKey === todayKey &&
+                    !dr.isLocked;
+                  const isBeingEdited = editingReport?.id === dr.id;
                   return (
                   <div
                     key={dr.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1"
+                    className={`rounded-xl border p-3 text-xs space-y-1.5 transition ${
+                      isBeingEdited
+                        ? 'border-orange-500 bg-amber-50/70 ring-1 ring-orange-400'
+                        : 'border-slate-200 bg-slate-50'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1734,6 +1986,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                         {(drTx === 'sell_out' || drTx === 'mixed') && (
                           <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
                             SELL OUT
+                          </span>
+                        )}
+                        {dr.isRevised && (
+                          <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-amber-300 bg-amber-100 text-amber-900">
+                            Direvisi
                           </span>
                         )}
                       </div>
@@ -1813,6 +2070,31 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                             <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
                           </button>
                         ))}
+                      </div>
+                    )}
+                    {canRevise && (
+                      <div className="pt-1.5 border-t border-slate-200/80 flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => (isBeingEdited ? cancelEditReport() : startEditReport(dr))}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold transition ${
+                            isBeingEdited
+                              ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                              : 'border border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                          }`}
+                        >
+                          {isBeingEdited ? (
+                            <>
+                              <X className="h-3 w-3" />
+                              <span>Batal Revisi</span>
+                            </>
+                          ) : (
+                            <>
+                              <Edit3 className="h-3 w-3" />
+                              <span>Revisi / Edit Laporan</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     )}
                   </div>

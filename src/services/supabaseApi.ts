@@ -364,8 +364,11 @@ export async function handleSupabaseApiRequest<T>(
         totalSalesAmount: Number(dr.total_sales_amount || 0),
         salesItems: Array.isArray(parsedItems) ? parsedItems : [],
         photos: photosByDailyId.get(Number(dr.id)) || [],
-        adminAttachments: attachmentsByTarget.get(`daily:${dr.id}`) || [],
+        adminAttachments: attachmentsByTarget.get(`daily_report:${dr.id}`) || [],
         reportedAt: dr.reported_at || '',
+        isRevised: Boolean(dr.is_revised),
+        isLocked: Boolean(dr.is_locked),
+        updatedAt: dr.updated_at || null,
       };
     });
 
@@ -425,6 +428,9 @@ export async function handleSupabaseApiRequest<T>(
         photos,
         adminAttachments: attachmentsByTarget.get(`sales_rep:${sr.id}`) || [],
         reportedAt: sr.reported_at || '',
+        isRevised: Boolean(sr.is_revised),
+        isLocked: Boolean(sr.is_locked),
+        updatedAt: sr.updated_at || null,
       };
     });
 
@@ -460,6 +466,9 @@ export async function handleSupabaseApiRequest<T>(
       adminAttachments: attachmentsByTarget.get(`collection:${c.id}`) || [],
       dateKey: c.date_key || todayKey,
       visitedAt: c.visited_at || '',
+      isRevised: Boolean(c.is_revised),
+      isLocked: Boolean(c.is_locked),
+      updatedAt: c.updated_at || null,
     }));
 
     const absenceReports = (absRes.data || []).map((a: any) => ({
@@ -486,6 +495,9 @@ export async function handleSupabaseApiRequest<T>(
       adminAttachments: attachmentsByTarget.get(`absence:${a.id}`) || [],
       dateKey: a.date_key || todayKey,
       submittedAt: a.submitted_at || '',
+      isRevised: Boolean(a.is_revised),
+      isLocked: Boolean(a.is_locked),
+      updatedAt: a.updated_at || null,
     }));
 
     let sellInAmount = 0;
@@ -1461,6 +1473,9 @@ export async function handleSupabaseApiRequest<T>(
         photos,
         adminAttachments: attachmentsByTarget.get(`daily_report:${d.id}`) || [],
         reportedAt: d.reported_at,
+        isRevised: Boolean(d.is_revised),
+        isLocked: Boolean(d.is_locked),
+        updatedAt: d.updated_at || null,
       };
     });
 
@@ -1529,6 +1544,9 @@ export async function handleSupabaseApiRequest<T>(
         photos,
         adminAttachments: attachmentsByTarget.get(`sales_rep:${sr.id}`) || [],
         reportedAt: sr.reported_at,
+        isRevised: Boolean(sr.is_revised),
+        isLocked: Boolean(sr.is_locked),
+        updatedAt: sr.updated_at || null,
       };
     });
 
@@ -1573,6 +1591,9 @@ export async function handleSupabaseApiRequest<T>(
         adminAttachments: attachmentsByTarget.get(`collection:${cr.id}`) || [],
         dateKey: cr.date_key,
         visitedAt: cr.visited_at,
+        isRevised: Boolean(cr.is_revised),
+        isLocked: Boolean(cr.is_locked),
+        updatedAt: cr.updated_at || null,
       };
     });
 
@@ -1609,6 +1630,9 @@ export async function handleSupabaseApiRequest<T>(
         adminAttachments: attachmentsByTarget.get(`absence:${ab.id}`) || [],
         dateKey: ab.date_key,
         submittedAt: ab.submitted_at,
+        isRevised: Boolean(ab.is_revised),
+        isLocked: Boolean(ab.is_locked),
+        updatedAt: ab.updated_at || null,
       };
     });
 
@@ -2655,34 +2679,72 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/collector/reports' && method === 'POST') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
-    const { customerId, customerName, invoiceId, invoiceNumber, invoiceTotal, visitStatus, collectedAmount, remainingAmount, paymentMethod, promiseDate, reason, notes, fieldNotes, photoBase64, lat, lng, accuracy, dateKey } = bodyObj || {};
-    const dKey = dateKey || getJakartaDateKey();
-    const visitedIso = new Date().toISOString();
+    const {
+      customerId,
+      customerName,
+      invoiceId,
+      invoiceNumber,
+      invoiceTotal,
+      visitStatus,
+      collectedAmount,
+      remainingAmount,
+      paymentMethod,
+      promiseDate,
+      reason,
+      notes,
+      fieldNotes,
+      photoBase64,
+      photoDataUrl,
+      lat,
+      lng,
+      accuracy,
+      dateKey,
+      visitedAt,
+    } = bodyObj || {};
+    const visitedIso = visitedAt ? new Date(visitedAt).toISOString() : new Date().toISOString();
+    const dKey = dateKey || getJakartaDateKey(visitedIso);
+
+    const { data: inv } = await supabase
+      .from('invoices')
+      .select('*, customers(name)')
+      .eq('id', Number(invoiceId))
+      .single();
+
+    const resolvedCustomerName = customerName || inv?.customers?.name || '';
+    const resolvedInvoiceNumber = invoiceNumber || inv?.invoice_number || '';
+    const resolvedInvoiceTotal = Number(invoiceTotal || inv?.total_amount || 0);
+    const paidBefore = Number(inv?.paid_amount || 0);
+    const collectedNum = Math.max(0, Math.round(Number(collectedAmount || 0)));
+    const computedRemaining =
+      remainingAmount !== undefined && remainingAmount !== null
+        ? Math.max(0, Math.round(Number(remainingAmount)))
+        : Math.max(0, resolvedInvoiceTotal - (paidBefore + collectedNum));
 
     let filename = '';
-    if (photoBase64) {
-      const uploaded = await uploadDataUrlWithPublicUrl(photoBase64, 'collection-photos');
+    const rawPhoto = photoBase64 || photoDataUrl || '';
+    if (rawPhoto && String(rawPhoto).startsWith('data:')) {
+      const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'collection-photos');
       filename = uploaded.storagePath;
     }
 
     const { data, error } = await supabase.from('collection_reports').insert({
       user_id: user.id,
       customer_id: Number(customerId),
-      customer_name: customerName || '',
+      customer_name: resolvedCustomerName,
       invoice_id: Number(invoiceId),
-      invoice_number: invoiceNumber || '',
-      invoice_total: Number(invoiceTotal || 0),
+      invoice_number: resolvedInvoiceNumber,
+      invoice_total: resolvedInvoiceTotal,
       visit_status: visitStatus || 'Bayar Lunas',
-      collected_amount: Number(collectedAmount || 0),
-      remaining_amount: Number(remainingAmount || 0),
+      collected_amount: collectedNum,
+      remaining_amount: computedRemaining,
       payment_method: paymentMethod || 'Tunai',
       promise_date: promiseDate || '',
       reason: reason || '',
       notes: notes || '',
       field_notes: fieldNotes || '',
-      lat: lat ? Number(lat) : null,
-      lng: lng ? Number(lng) : null,
-      accuracy: accuracy ? Number(accuracy) : null,
+      lat: lat !== undefined && lat !== null ? Number(lat) : null,
+      lng: lng !== undefined && lng !== null ? Number(lng) : null,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
       photo_filename: filename,
       area_id: user.areaId,
       area_name: user.areaName || '',
@@ -2694,19 +2756,16 @@ export async function handleSupabaseApiRequest<T>(
 
     if (error) throw new ApiError(error.message, 400);
 
-    if (invoiceId && (Number(collectedAmount || 0) > 0 || visitStatus === 'Bayar Lunas')) {
-      const { data: inv } = await supabase.from('invoices').select('total_amount, paid_amount').eq('id', invoiceId).single();
-      if (inv) {
-        const newPaid = Number(inv.paid_amount || 0) + Number(collectedAmount || 0);
-        const newRem = Math.max(0, Number(inv.total_amount) - newPaid);
-        const newStatus = newRem === 0 ? 'Lunas' : (newPaid > 0 ? 'Sebagian' : 'Belum Lunas');
-        await supabase.from('invoices').update({
-          paid_amount: newPaid,
-          remaining_amount: newRem,
-          status: newStatus,
-          updated_at: visitedIso,
-        }).eq('id', invoiceId);
-      }
+    if (inv && (collectedNum > 0 || visitStatus === 'Bayar Lunas')) {
+      const newPaid = Math.min(Number(inv.total_amount), paidBefore + collectedNum);
+      const newRem = Math.max(0, Number(inv.total_amount) - newPaid);
+      const newStatus = newRem === 0 ? 'Lunas' : (newPaid > 0 ? 'Sebagian' : 'Belum Lunas');
+      await supabase.from('invoices').update({
+        paid_amount: newPaid,
+        remaining_amount: newRem,
+        status: newStatus,
+        updated_at: visitedIso,
+      }).eq('id', Number(invoiceId));
     }
 
     if (typeof window !== 'undefined') {
@@ -2719,13 +2778,27 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/absence-reports' && method === 'POST') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
-    const { absenceType, startDate, endDate, reason, fieldNotes, photoBase64, lat, lng, accuracy, dateKey } = bodyObj || {};
-    const dKey = dateKey || getJakartaDateKey();
-    const submittedIso = new Date().toISOString();
+    const {
+      absenceType,
+      startDate,
+      endDate,
+      reason,
+      fieldNotes,
+      photoBase64,
+      photoDataUrl,
+      lat,
+      lng,
+      accuracy,
+      dateKey,
+      submittedAt,
+    } = bodyObj || {};
+    const submittedIso = submittedAt ? new Date(submittedAt).toISOString() : new Date().toISOString();
+    const dKey = dateKey || getJakartaDateKey(submittedIso);
 
     let filename = '';
-    if (photoBase64) {
-      const uploaded = await uploadDataUrlWithPublicUrl(photoBase64, 'absence-photos');
+    const rawPhoto = photoBase64 || photoDataUrl || '';
+    if (rawPhoto && String(rawPhoto).startsWith('data:')) {
+      const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'absence-photos');
       filename = uploaded.storagePath;
     }
 
@@ -2736,9 +2809,9 @@ export async function handleSupabaseApiRequest<T>(
       end_date: endDate || dKey,
       reason: reason || '',
       field_notes: fieldNotes || '',
-      lat: lat ? Number(lat) : null,
-      lng: lng ? Number(lng) : null,
-      accuracy: accuracy ? Number(accuracy) : null,
+      lat: lat !== undefined && lat !== null ? Number(lat) : null,
+      lng: lng !== undefined && lng !== null ? Number(lng) : null,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
       photo_filename: filename,
       area_id: user.areaId,
       area_name: user.areaName || '',
@@ -2755,6 +2828,740 @@ export async function handleSupabaseApiRequest<T>(
     }
 
     return { report: data } as T;
+  }
+
+  // 15B. REVISI / EDIT LAPORAN HARI INI (HANYA PEMILIK LAPORAN & BELUM DIKUNCI)
+  const dailyUpdateMatch = pathname.match(/^\/api\/daily-reports\/(\d+)$/);
+  if (dailyUpdateMatch && method === 'PUT') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(dailyUpdateMatch[1]);
+    const todayKey = getJakartaDateKey();
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('daily_reports')
+      .select('*')
+      .eq('id', reportId)
+      .single();
+    if (fetchErr || !existing) throw new ApiError('Laporan tidak ditemukan.', 404);
+    if (Number(existing.user_id) !== Number(user.id)) {
+      throw new ApiError('Anda hanya dapat merevisi laporan milik Anda sendiri.', 403);
+    }
+    if (existing.date_key !== todayKey) {
+      throw new ApiError('Revisi hanya diperbolehkan untuk laporan pada tanggal hari ini.', 403);
+    }
+    if (existing.is_locked) {
+      throw new ApiError('Laporan sudah dikunci/final dan tidak dapat direvisi.', 403);
+    }
+
+    const {
+      reportType,
+      transactionType,
+      clientName,
+      visitStatus,
+      notes,
+      offerNotes,
+      fieldNotes,
+      eventName,
+      targetSalesAmount,
+      realizedSalesAmount,
+      targetVisitors,
+      realizedVisitors,
+      expenses,
+      totalExpense,
+      obstacles,
+      suggestions,
+      items,
+      photos,
+      activityPhotos,
+      transactionProofPhoto,
+      lat,
+      lng,
+      accuracy,
+    } = bodyObj || {};
+
+    const nowIso = new Date().toISOString();
+    const resolvedReportType = ['spg_stay', 'spg_mobile', 'event'].includes(reportType)
+      ? reportType
+      : existing.report_type;
+
+    const rawItems = Array.isArray(items) ? items : [];
+    const productIds = Array.from(
+      new Set(rawItems.map((i: any) => Number(i.productId)).filter((id: number) => Number.isInteger(id) && id > 0))
+    );
+    const prodMap = new Map<number, any>();
+    if (productIds.length > 0) {
+      const { data: prodRows } = await supabase.from('products').select('*').in('id', productIds);
+      for (const p of prodRows || []) prodMap.set(Number(p.id), p);
+    }
+
+    const enrichedItems = rawItems
+      .map((it: any) => {
+        const pid = Number(it.productId || 0);
+        const prod = prodMap.get(pid);
+        const orderUnit = it.orderUnit === 'ctn' || it.orderUnit === 'dus' ? it.orderUnit : 'pack';
+        const rawQty = Math.max(0, Math.round(Number(it.quantity || 0)));
+        if (!pid || rawQty <= 0) return null;
+        const packsPerCarton = prod?.packs_per_carton ? Number(prod.packs_per_carton) : null;
+        const equivalentPacks =
+          (orderUnit === 'ctn' || orderUnit === 'dus') && packsPerCarton && packsPerCarton > 0
+            ? rawQty * packsPerCarton
+            : rawQty;
+        const unitPrice =
+          it.unitPrice !== undefined && it.unitPrice !== null && it.unitPrice !== ''
+            ? Math.max(0, Number(it.unitPrice))
+            : Number(prod?.unit_price || 0);
+        const totalAmount =
+          it.totalAmount !== undefined && it.totalAmount !== null
+            ? Math.max(0, Number(it.totalAmount))
+            : equivalentPacks * unitPrice;
+        const itemTxType =
+          it.transactionType === 'sell_in' || it.transactionType === 'sell_out'
+            ? it.transactionType
+            : transactionType || 'sell_out';
+        return {
+          productId: pid,
+          productSku: it.productSku || prod?.sku || '',
+          productName: it.productName || prod?.name || `Produk #${pid}`,
+          productCategory: prod?.category || 'Umum',
+          productUnit: it.productUnit || prod?.unit || 'pack',
+          baseUnit: prod?.unit || 'pack',
+          orderUnit,
+          packsPerCarton,
+          quantity: rawQty,
+          equivalentPacks,
+          gramasiGrams: prod?.gramasi_grams ?? null,
+          unitPrice,
+          totalAmount,
+          transactionType: itemTxType,
+        };
+      })
+      .filter(Boolean) as any[];
+
+    const totalQty = enrichedItems.reduce((s, i) => s + Number(i.equivalentPacks || i.quantity || 0), 0);
+    const totalSalesAmount = enrichedItems.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
+    const cleanExpenses = Array.isArray(expenses) ? expenses : [];
+    const computedTotalExpense =
+      totalExpense !== undefined && totalExpense !== null
+        ? Math.max(0, Number(totalExpense))
+        : cleanExpenses.reduce((s: number, e: any) => s + Math.max(0, Number(e?.amount || 0)), 0);
+
+    const txTypes = new Set(enrichedItems.map((i) => i.transactionType));
+    const resolvedReportTx =
+      txTypes.size > 1
+        ? 'mixed'
+        : txTypes.size === 1
+        ? Array.from(txTypes)[0]
+        : transactionType || existing.transaction_type || 'sell_out';
+
+    const baseUpdate: Record<string, any> = {
+      report_type: resolvedReportType,
+      transaction_type: resolvedReportTx,
+      lat: lat !== undefined && lat !== null ? Number(lat) : existing.lat,
+      lng: lng !== undefined && lng !== null ? Number(lng) : existing.lng,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : existing.accuracy,
+      client_name: clientName !== undefined ? String(clientName) : existing.client_name,
+      visit_status: visitStatus !== undefined ? String(visitStatus) : existing.visit_status,
+      offer_notes: offerNotes !== undefined ? String(offerNotes) : existing.offer_notes,
+      notes: notes !== undefined ? String(notes) : existing.notes,
+      field_notes: fieldNotes !== undefined ? String(fieldNotes) : existing.field_notes,
+      event_name: eventName !== undefined ? String(eventName) : existing.event_name,
+      target_sales_amount:
+        targetSalesAmount !== undefined ? Math.max(0, Number(targetSalesAmount || 0)) : existing.target_sales_amount,
+      realized_sales_amount:
+        realizedSalesAmount !== undefined ? Math.max(0, Number(realizedSalesAmount || 0)) : existing.realized_sales_amount,
+      target_visitors:
+        targetVisitors !== undefined ? Math.max(0, Math.round(Number(targetVisitors || 0))) : existing.target_visitors,
+      realized_visitors:
+        realizedVisitors !== undefined ? Math.max(0, Math.round(Number(realizedVisitors || 0))) : existing.realized_visitors,
+      expenses_json: JSON.stringify(cleanExpenses),
+      total_expense: computedTotalExpense,
+      obstacles: obstacles !== undefined ? String(obstacles) : existing.obstacles,
+      suggestions: suggestions !== undefined ? String(suggestions) : existing.suggestions,
+      total_qty: totalQty,
+      total_sales_amount: totalSalesAmount,
+      sales_items_json: JSON.stringify(enrichedItems),
+    };
+
+    let updateRes = await supabase
+      .from('daily_reports')
+      .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
+      .eq('id', reportId)
+      .eq('user_id', user.id)
+      .select()
+      .single();
+
+    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+      updateRes = await supabase
+        .from('daily_reports')
+        .update(baseUpdate)
+        .eq('id', reportId)
+        .eq('user_id', user.id)
+        .select()
+        .single();
+    }
+    if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    // Sync photos: keep existing retained filenames, upload new dataUrls, remove deleted ones
+    const hasPhotoUpdate =
+      activityPhotos !== undefined || transactionProofPhoto !== undefined || photos !== undefined;
+    if (hasPhotoUpdate) {
+      const nextPhotos: Array<{ kind: 'activity' | 'transaction_proof'; filename: string; capturedAt: string }> = [];
+      const enqueuePhoto = async (ph: any, kind: 'activity' | 'transaction_proof') => {
+        if (!ph) return;
+        if (ph.existingFilename) {
+          nextPhotos.push({
+            kind,
+            filename: String(ph.existingFilename),
+            capturedAt: ph.capturedAt || existing.reported_at || nowIso,
+          });
+        } else if (typeof ph.dataUrl === 'string' && ph.dataUrl.startsWith('data:')) {
+          const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
+          nextPhotos.push({
+            kind,
+            filename: storagePath,
+            capturedAt: ph.capturedAt || nowIso,
+          });
+        }
+      };
+
+      if (Array.isArray(activityPhotos)) {
+        for (const ph of activityPhotos) await enqueuePhoto(ph, 'activity');
+      }
+      if (transactionProofPhoto) {
+        await enqueuePhoto(transactionProofPhoto, 'transaction_proof');
+      }
+      if (Array.isArray(photos)) {
+        for (const ph of photos) {
+          await enqueuePhoto(ph, ph?.kind === 'transaction_proof' ? 'transaction_proof' : 'activity');
+        }
+      }
+
+      await supabase.from('daily_report_photos').delete().eq('report_id', reportId);
+      if (nextPhotos.length > 0) {
+        await supabase.from('daily_report_photos').insert(
+          nextPhotos.map((p) => ({
+            report_id: reportId,
+            photo_kind: p.kind,
+            photo_filename: p.filename,
+            captured_at: p.capturedAt,
+          }))
+        );
+      }
+    }
+
+    // Re-sync sales_reports rows linked to this daily_report_id
+    await supabase.from('sales_reports').delete().eq('daily_report_id', reportId).eq('user_id', user.id);
+    if (enrichedItems.length > 0) {
+      const salesRows = enrichedItems.map((it) => ({
+        user_id: user.id,
+        product_id: it.productId,
+        product_sku: it.productSku,
+        product_name: it.productName,
+        product_category: it.productCategory || 'Umum',
+        product_unit: it.productUnit || 'pack',
+        quantity: it.equivalentPacks,
+        order_unit: it.orderUnit,
+        order_qty: it.quantity,
+        unit_price: it.unitPrice,
+        applied_unit_price: it.unitPrice,
+        total_amount: it.totalAmount,
+        client_name: baseUpdate.client_name || baseUpdate.event_name || '',
+        notes: baseUpdate.notes || '',
+        date_key: existing.date_key,
+        daily_report_id: reportId,
+        source_type: resolvedReportType,
+        transaction_type: it.transactionType || 'sell_out',
+        area_id: existing.area_id,
+        area_name: existing.area_name || '',
+        sub_area_id: existing.sub_area_id,
+        sub_area_name: existing.sub_area_name || '',
+        reported_at: existing.reported_at || nowIso,
+      }));
+      await supabase.from('sales_reports').insert(salesRows);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('pbs:monitoring-updated', { detail: { source: 'daily-report-revision', id: reportId } })
+      );
+    }
+
+    return { report: updateRes.data } as T;
+  }
+
+  const salesRepUpdateMatch = pathname.match(/^\/api\/sales-rep\/reports\/(\d+)$/);
+  if (salesRepUpdateMatch && method === 'PUT') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(salesRepUpdateMatch[1]);
+    const todayKey = getJakartaDateKey();
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('sales_rep_reports')
+      .select('*')
+      .eq('id', reportId)
+      .single();
+    if (fetchErr || !existing) throw new ApiError('Laporan Sales Rep tidak ditemukan.', 404);
+    if (Number(existing.user_id) !== Number(user.id)) {
+      throw new ApiError('Anda hanya dapat merevisi laporan milik Anda sendiri.', 403);
+    }
+    if (existing.date_key !== todayKey) {
+      throw new ApiError('Revisi hanya diperbolehkan untuk laporan pada tanggal hari ini.', 403);
+    }
+    if (existing.is_locked) {
+      throw new ApiError('Laporan sudah dikunci/final dan tidak dapat direvisi.', 403);
+    }
+
+    const {
+      subType,
+      transactionType,
+      clientName,
+      customerId,
+      customerCode,
+      customerPhone,
+      customerAddress,
+      offerNotes,
+      offerStatus,
+      followUpDate,
+      items,
+      outletName,
+      outletAddress,
+      outletOwner,
+      outletPhone,
+      outletType,
+      outletPotential,
+      notes,
+      fieldNotes,
+      photos,
+      lat,
+      lng,
+      accuracy,
+    } = bodyObj || {};
+
+    const nowIso = new Date().toISOString();
+    const resolvedSubType = ['penawaran', 'po', 'noo'].includes(subType) ? subType : existing.sub_type;
+
+    const rawItems = Array.isArray(items) ? items : [];
+    const productIds = Array.from(
+      new Set(rawItems.map((i: any) => Number(i.productId)).filter((id: number) => Number.isInteger(id) && id > 0))
+    );
+    const prodMap = new Map<number, any>();
+    if (productIds.length > 0) {
+      const { data: prodRows } = await supabase.from('products').select('*').in('id', productIds);
+      for (const p of prodRows || []) prodMap.set(Number(p.id), p);
+    }
+
+    let resolvedCustomer: any = null;
+    if (customerId) {
+      const { data: cust } = await supabase
+        .from('customers')
+        .select('*, areas(name), sub_areas(name)')
+        .eq('id', Number(customerId))
+        .maybeSingle();
+      resolvedCustomer = cust;
+    }
+
+    const enrichedPoItems = rawItems
+      .map((it: any) => {
+        const pid = Number(it.productId || 0);
+        const prod = prodMap.get(pid);
+        const orderUnit = it.orderUnit === 'ctn' || it.orderUnit === 'dus' ? it.orderUnit : 'pack';
+        const rawQty = Math.max(0, Math.round(Number(it.quantity || 0)));
+        if (!pid || rawQty <= 0) return null;
+        const packsPerCarton = prod?.packs_per_carton ? Number(prod.packs_per_carton) : null;
+        const equivalentPacks =
+          (orderUnit === 'ctn' || orderUnit === 'dus') && packsPerCarton && packsPerCarton > 0
+            ? rawQty * packsPerCarton
+            : rawQty;
+        const unitPrice =
+          it.unitPrice !== undefined && it.unitPrice !== null && it.unitPrice !== ''
+            ? Math.max(0, Number(it.unitPrice))
+            : Number(prod?.unit_price || 0);
+        const totalAmount =
+          it.totalAmount !== undefined && it.totalAmount !== null
+            ? Math.max(0, Number(it.totalAmount))
+            : equivalentPacks * unitPrice;
+        return {
+          productId: pid,
+          productSku: it.productSku || prod?.sku || '',
+          productName: it.productName || prod?.name || `Produk #${pid}`,
+          productCategory: prod?.category || 'Umum',
+          productUnit: it.productUnit || prod?.unit || 'pack',
+          baseUnit: prod?.unit || 'pack',
+          orderUnit,
+          packsPerCarton,
+          quantity: rawQty,
+          equivalentPacks,
+          gramasiGrams: prod?.gramasi_grams ?? null,
+          unitPrice,
+          totalAmount,
+          transactionType: 'sell_in',
+        };
+      })
+      .filter(Boolean) as any[];
+
+    const poTotalQty = enrichedPoItems.reduce((s, i) => s + Number(i.equivalentPacks || i.quantity || 0), 0);
+    const poTotalAmount = enrichedPoItems.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
+
+    const nextPhotos: Array<{ photoFilename: string; capturedAt: string }> = [];
+    if (Array.isArray(photos)) {
+      for (const ph of photos) {
+        if (ph?.existingFilename) {
+          nextPhotos.push({
+            photoFilename: String(ph.existingFilename),
+            capturedAt: ph.capturedAt || existing.reported_at || nowIso,
+          });
+        } else if (typeof ph === 'string' && ph.startsWith('data:')) {
+          const { storagePath } = await uploadDataUrlWithPublicUrl(ph, 'sales-rep-photos');
+          nextPhotos.push({ photoFilename: storagePath, capturedAt: nowIso });
+        } else if (typeof ph?.dataUrl === 'string' && ph.dataUrl.startsWith('data:')) {
+          const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'sales-rep-photos');
+          nextPhotos.push({ photoFilename: storagePath, capturedAt: ph.capturedAt || nowIso });
+        } else if (ph?.photoFilename || ph?.filename) {
+          nextPhotos.push({
+            photoFilename: ph.photoFilename || ph.filename,
+            capturedAt: ph.capturedAt || existing.reported_at || nowIso,
+          });
+        }
+      }
+    }
+
+    const baseUpdate: Record<string, any> = {
+      sub_type: resolvedSubType,
+      transaction_type: transactionType || existing.transaction_type || 'sell_in',
+      lat: lat !== undefined && lat !== null ? Number(lat) : existing.lat,
+      lng: lng !== undefined && lng !== null ? Number(lng) : existing.lng,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : existing.accuracy,
+      client_name: clientName !== undefined ? String(clientName) : existing.client_name,
+      customer_id: customerId !== undefined ? (customerId ? Number(customerId) : null) : existing.customer_id,
+      customer_code:
+        customerCode !== undefined ? String(customerCode) : resolvedCustomer?.code ?? existing.customer_code,
+      customer_phone:
+        customerPhone !== undefined ? String(customerPhone) : resolvedCustomer?.phone ?? existing.customer_phone,
+      customer_address:
+        customerAddress !== undefined ? String(customerAddress) : resolvedCustomer?.address ?? existing.customer_address,
+      customer_area_name: resolvedCustomer?.areas?.name ?? existing.customer_area_name,
+      customer_sub_area_name: resolvedCustomer?.sub_areas?.name ?? existing.customer_sub_area_name,
+      offer_notes: offerNotes !== undefined ? String(offerNotes) : existing.offer_notes,
+      offer_status: offerStatus !== undefined ? String(offerStatus) : existing.offer_status,
+      follow_up_date: followUpDate !== undefined ? String(followUpDate) : existing.follow_up_date,
+      po_items_json: resolvedSubType === 'po' ? JSON.stringify(enrichedPoItems) : existing.po_items_json,
+      po_total_qty: resolvedSubType === 'po' ? poTotalQty : existing.po_total_qty,
+      po_total_amount: resolvedSubType === 'po' ? poTotalAmount : existing.po_total_amount,
+      outlet_name: outletName !== undefined ? String(outletName) : existing.outlet_name,
+      outlet_address: outletAddress !== undefined ? String(outletAddress) : existing.outlet_address,
+      outlet_owner: outletOwner !== undefined ? String(outletOwner) : existing.outlet_owner,
+      outlet_phone: outletPhone !== undefined ? String(outletPhone) : existing.outlet_phone,
+      outlet_type: outletType !== undefined ? String(outletType) : existing.outlet_type,
+      outlet_potential: outletPotential !== undefined ? String(outletPotential) : existing.outlet_potential,
+      notes: notes !== undefined ? String(notes) : existing.notes,
+      field_notes: fieldNotes !== undefined ? String(fieldNotes) : existing.field_notes,
+      photos_json: Array.isArray(photos) ? JSON.stringify(nextPhotos) : existing.photos_json,
+    };
+
+    let updateRes = await supabase
+      .from('sales_rep_reports')
+      .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
+      .eq('id', reportId)
+      .eq('user_id', user.id)
+      .select()
+      .single();
+
+    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+      updateRes = await supabase
+        .from('sales_rep_reports')
+        .update(baseUpdate)
+        .eq('id', reportId)
+        .eq('user_id', user.id)
+        .select()
+        .single();
+    }
+    if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    // Sync sales_reports for PO reports using the immutable reported_at timestamp
+    if (existing.sub_type === 'po' || resolvedSubType === 'po') {
+      await supabase
+        .from('sales_reports')
+        .delete()
+        .eq('user_id', user.id)
+        .eq('date_key', existing.date_key)
+        .eq('source_type', 'sales_rep_po')
+        .eq('reported_at', existing.reported_at);
+
+      if (resolvedSubType === 'po' && enrichedPoItems.length > 0) {
+        const salesRows = enrichedPoItems.map((it) => ({
+          user_id: user.id,
+          product_id: it.productId,
+          product_sku: it.productSku,
+          product_name: it.productName,
+          product_category: it.productCategory || 'Umum',
+          product_unit: it.productUnit || 'pack',
+          quantity: it.equivalentPacks,
+          order_unit: it.orderUnit,
+          order_qty: it.quantity,
+          unit_price: it.unitPrice,
+          applied_unit_price: it.unitPrice,
+          total_amount: it.totalAmount,
+          client_name: baseUpdate.client_name || '',
+          notes: baseUpdate.notes || '',
+          date_key: existing.date_key,
+          source_type: 'sales_rep_po',
+          transaction_type: 'sell_in',
+          area_id: existing.area_id,
+          area_name: existing.area_name || '',
+          sub_area_id: existing.sub_area_id,
+          sub_area_name: existing.sub_area_name || '',
+          reported_at: existing.reported_at,
+        }));
+        await supabase.from('sales_reports').insert(salesRows);
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('pbs:monitoring-updated', { detail: { source: 'sales-rep-revision', id: reportId } })
+      );
+    }
+
+    return { report: updateRes.data } as T;
+  }
+
+  const collectorUpdateMatch = pathname.match(/^\/api\/collector\/reports\/(\d+)$/);
+  if (collectorUpdateMatch && method === 'PUT') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(collectorUpdateMatch[1]);
+    const todayKey = getJakartaDateKey();
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('collection_reports')
+      .select('*')
+      .eq('id', reportId)
+      .single();
+    if (fetchErr || !existing) throw new ApiError('Laporan kolektor tidak ditemukan.', 404);
+    if (Number(existing.user_id) !== Number(user.id)) {
+      throw new ApiError('Anda hanya dapat merevisi laporan milik Anda sendiri.', 403);
+    }
+    if (existing.date_key !== todayKey) {
+      throw new ApiError('Revisi hanya diperbolehkan untuk laporan pada tanggal hari ini.', 403);
+    }
+    if (existing.is_locked) {
+      throw new ApiError('Laporan sudah dikunci/final dan tidak dapat direvisi.', 403);
+    }
+
+    const {
+      visitStatus,
+      collectedAmount,
+      paymentMethod,
+      promiseDate,
+      reason,
+      notes,
+      fieldNotes,
+      photoBase64,
+      photoDataUrl,
+      keepExistingPhoto,
+      lat,
+      lng,
+      accuracy,
+    } = bodyObj || {};
+
+    const allowedStatuses = ['Bayar Lunas', 'Bayar Sebagian', 'Janji Bayar', 'Toko Tutup', 'Gagal Tagih'];
+    const resolvedStatus = allowedStatuses.includes(visitStatus) ? visitStatus : existing.visit_status;
+    const allowedMethods = ['Tunai', 'Transfer', 'Giro', 'QRIS'];
+    const resolvedMethod = allowedMethods.includes(paymentMethod) ? paymentMethod : existing.payment_method;
+
+    const oldCollected = Math.max(0, Math.round(Number(existing.collected_amount || 0)));
+    const newCollected =
+      resolvedStatus === 'Janji Bayar' || resolvedStatus === 'Toko Tutup' || resolvedStatus === 'Gagal Tagih'
+        ? 0
+        : Math.max(0, Math.round(Number(collectedAmount ?? oldCollected)));
+
+    const nowIso = new Date().toISOString();
+
+    // Adjust invoice balance cleanly using delta from previous report submission
+    const { data: inv } = await supabase
+      .from('invoices')
+      .select('*')
+      .eq('id', Number(existing.invoice_id))
+      .single();
+
+    let updatedRemaining = Math.max(0, Number(existing.invoice_total || 0) - newCollected);
+    if (inv) {
+      const totalInv = Number(inv.total_amount || 0);
+      const paidWithoutThisReport = Math.max(0, Number(inv.paid_amount || 0) - oldCollected);
+      const maxCollectible = Math.max(0, totalInv - paidWithoutThisReport);
+      if (newCollected > maxCollectible) {
+        throw new ApiError(
+          `Nominal tertagih tidak boleh melebihi sisa tagihan faktur (maks Rp ${maxCollectible.toLocaleString('id-ID')}).`,
+          400
+        );
+      }
+      const nextPaid = Math.min(totalInv, paidWithoutThisReport + newCollected);
+      const nextRem = Math.max(0, totalInv - nextPaid);
+      const nextInvStatus = nextRem === 0 ? 'Lunas' : nextPaid > 0 ? 'Sebagian' : 'Belum Lunas';
+      updatedRemaining = nextRem;
+
+      await supabase
+        .from('invoices')
+        .update({
+          paid_amount: nextPaid,
+          remaining_amount: nextRem,
+          status: nextInvStatus,
+          updated_at: nowIso,
+        })
+        .eq('id', Number(existing.invoice_id));
+    }
+
+    let nextFilename = existing.photo_filename || '';
+    const rawPhoto = photoBase64 || photoDataUrl || '';
+    if (rawPhoto && String(rawPhoto).startsWith('data:')) {
+      const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'collection-photos');
+      nextFilename = uploaded.storagePath;
+    } else if (keepExistingPhoto === false) {
+      nextFilename = '';
+    }
+
+    const baseUpdate: Record<string, any> = {
+      visit_status: resolvedStatus,
+      collected_amount: newCollected,
+      remaining_amount: updatedRemaining,
+      payment_method: resolvedMethod,
+      promise_date: promiseDate !== undefined ? String(promiseDate) : existing.promise_date,
+      reason: reason !== undefined ? String(reason) : existing.reason,
+      notes: notes !== undefined ? String(notes) : existing.notes,
+      field_notes: fieldNotes !== undefined ? String(fieldNotes) : existing.field_notes,
+      photo_filename: nextFilename,
+      lat: lat !== undefined && lat !== null ? Number(lat) : existing.lat,
+      lng: lng !== undefined && lng !== null ? Number(lng) : existing.lng,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : existing.accuracy,
+    };
+
+    let updateRes = await supabase
+      .from('collection_reports')
+      .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
+      .eq('id', reportId)
+      .eq('user_id', user.id)
+      .select()
+      .single();
+
+    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+      updateRes = await supabase
+        .from('collection_reports')
+        .update(baseUpdate)
+        .eq('id', reportId)
+        .eq('user_id', user.id)
+        .select()
+        .single();
+    }
+    if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('pbs:monitoring-updated', { detail: { source: 'collector-revision', id: reportId } })
+      );
+    }
+
+    return { report: updateRes.data } as T;
+  }
+
+  const absenceUpdateMatch = pathname.match(/^\/api\/absence-reports\/(\d+)$/);
+  if (absenceUpdateMatch && method === 'PUT') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(absenceUpdateMatch[1]);
+    const todayKey = getJakartaDateKey();
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from('absence_reports')
+      .select('*')
+      .eq('id', reportId)
+      .single();
+    if (fetchErr || !existing) throw new ApiError('Catatan tidak masuk tidak ditemukan.', 404);
+    if (Number(existing.user_id) !== Number(user.id)) {
+      throw new ApiError('Anda hanya dapat merevisi catatan milik Anda sendiri.', 403);
+    }
+    if (existing.date_key !== todayKey) {
+      throw new ApiError('Revisi hanya diperbolehkan untuk laporan pada tanggal hari ini.', 403);
+    }
+    if (existing.is_locked) {
+      throw new ApiError('Laporan sudah dikunci/final dan tidak dapat direvisi.', 403);
+    }
+
+    const {
+      absenceType,
+      startDate,
+      endDate,
+      reason,
+      fieldNotes,
+      photoBase64,
+      photoDataUrl,
+      keepExistingPhoto,
+      lat,
+      lng,
+      accuracy,
+    } = bodyObj || {};
+
+    const allowedTypes = ['Libur', 'Sakit', 'Izin', 'Cuti'];
+    const resolvedType = allowedTypes.includes(absenceType) ? absenceType : existing.absence_type;
+    const resolvedStart = startDate || existing.start_date;
+    const resolvedEnd = endDate || existing.end_date;
+    if (resolvedEnd < resolvedStart) {
+      throw new ApiError('Tanggal selesai tidak boleh lebih awal dari tanggal mulai.', 400);
+    }
+    const resolvedReason = reason !== undefined ? String(reason).trim() : existing.reason;
+    if (resolvedReason.length < 2) {
+      throw new ApiError('Keterangan / alasan tidak masuk kerja wajib diisi.', 400);
+    }
+
+    let nextFilename = existing.photo_filename || '';
+    const rawPhoto = photoBase64 || photoDataUrl || '';
+    if (rawPhoto && String(rawPhoto).startsWith('data:')) {
+      const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'absence-photos');
+      nextFilename = uploaded.storagePath;
+    } else if (keepExistingPhoto === false) {
+      nextFilename = '';
+    }
+
+    const nowIso = new Date().toISOString();
+    const baseUpdate: Record<string, any> = {
+      absence_type: resolvedType,
+      start_date: resolvedStart,
+      end_date: resolvedEnd,
+      reason: resolvedReason,
+      field_notes: fieldNotes !== undefined ? String(fieldNotes).trim() : existing.field_notes,
+      photo_filename: nextFilename,
+      lat: lat !== undefined && lat !== null ? Number(lat) : existing.lat,
+      lng: lng !== undefined && lng !== null ? Number(lng) : existing.lng,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : existing.accuracy,
+    };
+
+    let updateRes = await supabase
+      .from('absence_reports')
+      .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
+      .eq('id', reportId)
+      .eq('user_id', user.id)
+      .select()
+      .single();
+
+    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+      updateRes = await supabase
+        .from('absence_reports')
+        .update(baseUpdate)
+        .eq('id', reportId)
+        .eq('user_id', user.id)
+        .select()
+        .single();
+    }
+    if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('pbs:monitoring-updated', { detail: { source: 'absence-revision', id: reportId } })
+      );
+    }
+
+    return { report: updateRes.data } as T;
   }
 
   // 16. ADMIN ATTACHMENTS (GET, POST, DELETE)

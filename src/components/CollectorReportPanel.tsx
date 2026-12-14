@@ -1,18 +1,21 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
   CreditCard,
+  Edit3,
   Plus,
   Receipt,
   RefreshCw,
   Send,
   Trash2,
+  X,
 } from 'lucide-react';
 import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
 import {
   CollectionReason,
+  CollectionReport,
   CollectionVisitStatus,
   Customer,
   Invoice,
@@ -22,7 +25,13 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
-import { formatDateID, formatDateTimeWIB, formatRupiah, formatTimeWIB } from '../utils/format';
+import {
+  formatDateID,
+  formatDateTimeWIB,
+  formatRupiah,
+  formatTimeWIB,
+  getTodayDateKeyJakarta,
+} from '../utils/format';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { StagedPhoto } from './MultiPhotoPicker';
 
@@ -49,6 +58,11 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
   onFeedback,
   onOpenPhoto,
 }) => {
+  const todayKey = todayData?.dateKey || getTodayDateKeyJakarta();
+  const formTopRef = useRef<HTMLFormElement | null>(null);
+  const skipAutoFillRef = useRef(false);
+  const [editingReport, setEditingReport] = useState<CollectionReport | null>(null);
+
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loadingMaster, setLoadingMaster] = useState(true);
@@ -105,26 +119,80 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
     [customerInvoices, selectedInvoiceId]
   );
 
-  const invoiceTotalTagihan = selectedInvoice?.remainingAmount ?? 0;
+  const invoiceTotalTagihan = useMemo(() => {
+    if (editingReport) {
+      const liveInv = invoices.find((inv) => inv.id === editingReport.invoiceId);
+      if (liveInv) {
+        return Math.min(liveInv.totalAmount, liveInv.remainingAmount + editingReport.collectedAmount);
+      }
+      return Math.max(0, editingReport.remainingAmount + editingReport.collectedAmount);
+    }
+    return selectedInvoice?.remainingAmount ?? 0;
+  }, [editingReport, invoices, selectedInvoice]);
 
   // Auto-fill nominal when status or selected invoice changes
   useEffect(() => {
-    if (!selectedInvoice) {
+    if (skipAutoFillRef.current) {
+      skipAutoFillRef.current = false;
+      return;
+    }
+    if (!editingReport && !selectedInvoice) {
       setCollectedAmount('');
       return;
     }
     if (visitStatus === 'Bayar Lunas') {
-      setCollectedAmount(String(selectedInvoice.remainingAmount));
+      setCollectedAmount(String(invoiceTotalTagihan));
     } else if (
       visitStatus === 'Janji Bayar' ||
       visitStatus === 'Toko Tutup' ||
       visitStatus === 'Gagal Tagih'
     ) {
       setCollectedAmount('0');
-    } else if (visitStatus === 'Bayar Sebagian' && Number(collectedAmount) >= selectedInvoice.remainingAmount) {
+    } else if (visitStatus === 'Bayar Sebagian' && Number(collectedAmount) >= invoiceTotalTagihan) {
       setCollectedAmount('');
     }
-  }, [visitStatus, selectedInvoice]);
+  }, [visitStatus, selectedInvoice, editingReport, invoiceTotalTagihan]);
+
+  const cancelEditReport = () => {
+    setEditingReport(null);
+    setSelectedInvoiceId('');
+    setVisitStatus('Bayar Lunas');
+    setCollectedAmount('');
+    setPaymentMethod('Tunai');
+    setPromiseDate('');
+    setReason('');
+    setNotes('');
+    setFieldNotes('');
+    setProofPhoto(null);
+    onFeedback(null);
+  };
+
+  const startEditReport = (cr: CollectionReport) => {
+    onFeedback(null);
+    skipAutoFillRef.current = true;
+    setEditingReport(cr);
+    setSelectedCustomerId(String(cr.customerId));
+    setSelectedInvoiceId(String(cr.invoiceId));
+    setVisitStatus(cr.visitStatus || 'Bayar Lunas');
+    setCollectedAmount(String(cr.collectedAmount ?? 0));
+    setPaymentMethod(cr.paymentMethod || 'Tunai');
+    setPromiseDate(cr.promiseDate || '');
+    setReason((cr.reason || '') as CollectionReason);
+    setNotes(cr.notes || '');
+    setFieldNotes(cr.fieldNotes || '');
+    setProofPhoto(
+      cr.photoUrl
+        ? {
+            dataUrl: cr.photoUrl,
+            capturedAt: cr.visitedAt || new Date().toISOString(),
+            existingFilename: cr.photoFilename,
+          }
+        : null
+    );
+    window.setTimeout(() => {
+      formTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
 
   const numericCollected = useMemo(() => {
     const n = Math.round(Number(collectedAmount || 0));
@@ -142,7 +210,7 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
     e.preventDefault();
     onFeedback(null);
 
-    if (!selectedCustomerId || !selectedInvoice) {
+    if (!editingReport && (!selectedCustomerId || !selectedInvoice)) {
       onFeedback({ type: 'err', text: 'Customer dan Nomor Invoice belum lunas wajib dipilih.' });
       return;
     }
@@ -166,9 +234,10 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
       pos = await refreshPosition().catch(() => null);
     }
 
+    const isNewPhoto = Boolean(proofPhoto?.dataUrl && proofPhoto.dataUrl.startsWith('data:'));
     const payload = {
-      customerId: Number(selectedCustomerId),
-      invoiceId: selectedInvoice.id,
+      customerId: editingReport ? editingReport.customerId : Number(selectedCustomerId),
+      invoiceId: editingReport ? editingReport.invoiceId : selectedInvoice!.id,
       visitStatus,
       collectedAmount: numericCollected,
       paymentMethod,
@@ -179,17 +248,36 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
       lat: pos?.lat ?? null,
       lng: pos?.lng ?? null,
       accuracy: pos?.accuracy ?? null,
-      photoDataUrl: proofPhoto?.dataUrl || '',
+      photoDataUrl: isNewPhoto ? proofPhoto!.dataUrl : '',
+      keepExistingPhoto: Boolean(proofPhoto && proofPhoto.existingFilename),
       visitedAt: new Date().toISOString(),
     };
 
     setSubmitting(true);
     try {
-      if (!isOnline) {
+      if (editingReport) {
+        if (!isOnline) {
+          onFeedback({
+            type: 'err',
+            text: 'Revisi laporan penagihan membutuhkan koneksi internet aktif.',
+          });
+          return;
+        }
+        await apiFetch(`/api/collector/reports/${editingReport.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onFeedback({
+          type: 'ok',
+          text: `Revisi laporan penagihan ${editingReport.invoiceNumber} berhasil disimpan!`,
+        });
+        cancelEditReport();
+        await Promise.all([loadMaster(), onSubmitted()]);
+      } else if (!isOnline) {
         enqueueOffline({
           kind: 'collection',
           payload,
-          label: `Kolektor: ${selectedInvoice.customerName || 'Customer'} (${selectedInvoice.invoiceNumber})`,
+          label: `Kolektor: ${selectedInvoice!.customerName || 'Customer'} (${selectedInvoice!.invoiceNumber})`,
         });
         onFeedback({
           type: 'ok',
@@ -209,7 +297,7 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
         });
         onFeedback({
           type: 'ok',
-          text: `Laporan penagihan ${selectedInvoice.invoiceNumber} berhasil dicatat!`,
+          text: `Laporan penagihan ${selectedInvoice!.invoiceNumber} berhasil dicatat!`,
         });
         setSelectedInvoiceId('');
         setCollectedAmount('');
@@ -221,11 +309,11 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
         await Promise.all([loadMaster(), onSubmitted()]);
       }
     } catch (err: any) {
-      if (!err?.status) {
+      if (!editingReport && !err?.status) {
         enqueueOffline({
           kind: 'collection',
           payload,
-          label: `Kolektor: ${selectedInvoice.invoiceNumber}`,
+          label: `Kolektor: ${selectedInvoice?.invoiceNumber || 'Invoice'}`,
         });
         onFeedback({
           type: 'ok',
@@ -284,9 +372,28 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
   return (
     <div className="grid gap-5 lg:grid-cols-12">
       <form
+        ref={formTopRef}
         onSubmit={handleSubmit}
         className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs space-y-5 lg:col-span-8"
       >
+        {editingReport && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-amber-400 bg-amber-50 px-4 py-3 text-amber-950">
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
+              <Edit3 className="h-4 w-4 text-orange-600 shrink-0" />
+              <span>
+                Mode Revisi Penagihan: <strong>{editingReport.customerName}</strong> ({editingReport.invoiceNumber})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={cancelEditReport}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-900 hover:bg-amber-100"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Batal Revisi</span>
+            </button>
+          </div>
+        )}
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
           <div>
             <h2 className="text-lg font-extrabold text-slate-950">
@@ -355,61 +462,78 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-bold text-slate-900">
-                Nama Customer / Toko *
-              </label>
-              <select
-                required
-                value={selectedCustomerId}
-                onChange={(e) => {
-                  setSelectedCustomerId(e.target.value);
-                  setSelectedInvoiceId('');
-                }}
-                className="mt-1 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-              >
-                <option value="">
-                  {loadingMaster
-                    ? 'Memuat daftar customer...'
-                    : `-- Pilih Customer (${customers.length} tersedia) --`}
-                </option>
-                {customers.map((c) => (
-                  <option key={c.id} value={String(c.id)}>
-                    [{c.code}] {c.name}{' '}
-                    {c.unpaidCount ? `(${c.unpaidCount} faktur belum lunas)` : '(Lunas)'}
-                  </option>
-                ))}
-              </select>
+          {editingReport ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="rounded-xl border border-amber-300 bg-white p-3">
+                <div className="text-[11px] font-bold text-slate-500">Customer / Toko (Revisi)</div>
+                <div className="mt-1 text-sm font-extrabold text-slate-950">
+                  {editingReport.customerName}
+                </div>
+              </div>
+              <div className="rounded-xl border border-amber-300 bg-white p-3">
+                <div className="text-[11px] font-bold text-slate-500">Nomor Invoice / Faktur (Revisi)</div>
+                <div className="mt-1 font-mono text-sm font-extrabold text-orange-700">
+                  {editingReport.invoiceNumber} — Total {formatRupiah(editingReport.invoiceTotal)}
+                </div>
+              </div>
             </div>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-bold text-slate-900">
+                  Nama Customer / Toko *
+                </label>
+                <select
+                  required
+                  value={selectedCustomerId}
+                  onChange={(e) => {
+                    setSelectedCustomerId(e.target.value);
+                    setSelectedInvoiceId('');
+                  }}
+                  className="mt-1 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">
+                    {loadingMaster
+                      ? 'Memuat daftar customer...'
+                      : `-- Pilih Customer (${customers.length} tersedia) --`}
+                  </option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={String(c.id)}>
+                      [{c.code}] {c.name}{' '}
+                      {c.unpaidCount ? `(${c.unpaidCount} faktur belum lunas)` : '(Lunas)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-900">
-                Nomor Invoice / Faktur (Belum Lunas) *
-              </label>
-              <select
-                required
-                disabled={!selectedCustomerId}
-                value={selectedInvoiceId}
-                onChange={(e) => setSelectedInvoiceId(e.target.value)}
-                className="mt-1 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold text-slate-950 disabled:bg-slate-100 focus:border-orange-600 focus:outline-none"
-              >
-                <option value="">
-                  {!selectedCustomerId
-                    ? '-- Pilih customer dahulu --'
-                    : customerInvoices.length === 0
-                    ? '-- Tidak ada faktur belum lunas --'
-                    : `-- Pilih Invoice (${customerInvoices.length}) --`}
-                </option>
-                {customerInvoices.map((inv) => (
-                  <option key={inv.id} value={String(inv.id)}>
-                    {inv.invoiceNumber} — Sisa {formatRupiah(inv.remainingAmount)}
-                    {inv.dueDate ? ` (JT ${formatDateID(inv.dueDate)})` : ''}
+              <div>
+                <label className="block text-xs font-bold text-slate-900">
+                  Nomor Invoice / Faktur (Belum Lunas) *
+                </label>
+                <select
+                  required
+                  disabled={!selectedCustomerId}
+                  value={selectedInvoiceId}
+                  onChange={(e) => setSelectedInvoiceId(e.target.value)}
+                  className="mt-1 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold text-slate-950 disabled:bg-slate-100 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">
+                    {!selectedCustomerId
+                      ? '-- Pilih customer dahulu --'
+                      : customerInvoices.length === 0
+                      ? '-- Tidak ada faktur belum lunas --'
+                      : `-- Pilih Invoice (${customerInvoices.length}) --`}
                   </option>
-                ))}
-              </select>
+                  {customerInvoices.map((inv) => (
+                    <option key={inv.id} value={String(inv.id)}>
+                      {inv.invoiceNumber} — Sisa {formatRupiah(inv.remainingAmount)}
+                      {inv.dueDate ? ` (JT ${formatDateID(inv.dueDate)})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-          </div>
+          )}
 
           {!loadingMaster && customers.length === 0 && (
             <p className="text-xs font-semibold text-amber-800">
@@ -615,14 +739,32 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
           )}
         </div>
 
-        <button
-          type="submit"
-          disabled={submitting || !selectedInvoice}
-          className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
-        >
-          <Send className="h-4 w-4" />
-          <span>{submitting ? 'Menyimpan...' : 'Simpan Laporan Kolektor'}</span>
-        </button>
+        <div className="flex flex-col sm:flex-row gap-2.5">
+          {editingReport && (
+            <button
+              type="button"
+              onClick={cancelEditReport}
+              className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+            >
+              <X className="h-4 w-4" />
+              <span>Batal Revisi</span>
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={submitting || (!editingReport && !selectedInvoice)}
+            className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
+          >
+            <Send className="h-4 w-4" />
+            <span>
+              {submitting
+                ? 'Menyimpan...'
+                : editingReport
+                ? 'Simpan Revisi Penagihan'
+                : 'Simpan Laporan Kolektor'}
+            </span>
+          </button>
+        </div>
       </form>
 
       {/* Right Summary Column */}
@@ -663,14 +805,31 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
             </p>
           ) : (
             <div className="mt-3 space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-              {todayData.collectionReports.map((cr) => (
+              {(todayData?.collectionReports || []).map((cr) => {
+                const canRevise =
+                  Number(cr.userId) === Number(user.id) &&
+                  cr.dateKey === todayKey &&
+                  !cr.isLocked;
+                const isBeingEdited = editingReport?.id === cr.id;
+                return (
                 <div
                   key={cr.id}
-                  className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1.5"
+                  className={`rounded-xl border p-3 text-xs space-y-1.5 transition ${
+                    isBeingEdited
+                      ? 'border-orange-500 bg-amber-50/70 ring-1 ring-orange-400'
+                      : 'border-slate-200 bg-slate-50'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <div className="font-extrabold text-slate-950">{cr.customerName}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-extrabold text-slate-950">{cr.customerName}</span>
+                        {cr.isRevised && (
+                          <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-amber-300 bg-amber-100 text-amber-900">
+                            Direvisi
+                          </span>
+                        )}
+                      </div>
                       <div className="font-mono text-[11px] text-slate-600">
                         {cr.invoiceNumber} · {cr.paymentMethod}
                       </div>
@@ -750,8 +909,34 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
                       ))}
                     </div>
                   </div>
+                  {canRevise && (
+                    <div className="pt-1.5 border-t border-slate-200/80 flex items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={() => (isBeingEdited ? cancelEditReport() : startEditReport(cr))}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold transition ${
+                          isBeingEdited
+                            ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                            : 'border border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                        }`}
+                      >
+                        {isBeingEdited ? (
+                          <>
+                            <X className="h-3 w-3" />
+                            <span>Batal Revisi</span>
+                          </>
+                        ) : (
+                          <>
+                            <Edit3 className="h-3 w-3" />
+                            <span>Revisi / Edit Laporan</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

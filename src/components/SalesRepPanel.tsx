@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   Check,
   ClipboardCopy,
+  Edit3,
   FileText,
   MapPin,
   Navigation,
@@ -13,6 +14,7 @@ import {
   Store,
   Tag,
   Trash2,
+  X,
 } from 'lucide-react';
 import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
@@ -102,6 +104,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   onFeedback,
   onOpenPhoto,
 }) => {
+  const todayKey = todayData?.dateKey || getTodayDateKeyJakarta();
+  const formTopRef = useRef<HTMLDivElement | null>(null);
+  const [editingReport, setEditingReport] = useState<SalesRepReport | null>(null);
   const [subMode, setSubMode] = useState<SalesRepSubType>('po');
   const [submitting, setSubmitting] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -461,6 +466,90 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     else if (target === 'noo') setNooPhotos((p) => [...p, photo]);
   };
 
+  const cancelEditReport = () => {
+    setEditingReport(null);
+    setOfferClient('');
+    setOfferNotes('');
+    setOfferStatus('Diajukan');
+    setOfferFollowUp('');
+    setOfferFieldNotes('');
+    setOfferPhotos([]);
+    setSelectedPoCustomerId('');
+    setPoCustomerSearch('');
+    setPoClient('');
+    setPoItems([{ key: `po_${Date.now()}`, productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' }]);
+    setPoNotes('');
+    setPoFieldNotes('');
+    setPoPhotos([]);
+    setNooName('');
+    setNooAddress('');
+    setNooOwner('');
+    setNooPhone('');
+    setNooType('Toko Sembako');
+    setNooPotential('');
+    setNooFieldNotes('');
+    setNooPhotos([]);
+    onFeedback(null);
+  };
+
+  const startEditReport = (sr: SalesRepReport) => {
+    onFeedback(null);
+    setEditingReport(sr);
+    const targetSub: SalesRepSubType =
+      sr.subType === 'po' || sr.subType === 'penawaran' || sr.subType === 'noo'
+        ? sr.subType
+        : 'penawaran';
+    setSubMode(targetSub);
+
+    const safePhotos: StagedPhoto[] = (Array.isArray(sr.photos) ? sr.photos : [])
+      .filter((ph) => ph && ph.photoUrl)
+      .map((ph) => ({
+        dataUrl: ph.photoUrl,
+        capturedAt: ph.capturedAt || sr.reportedAt || new Date().toISOString(),
+        existingFilename: ph.photoFilename,
+      }));
+
+    if (targetSub === 'po') {
+      setSelectedPoCustomerId(sr.customerId ? String(sr.customerId) : '');
+      setPoClient(sr.clientName || '');
+      const safePoItems = Array.isArray(sr.poItems) ? sr.poItems : [];
+      setPoItems(
+        safePoItems.length > 0
+          ? safePoItems.map((it, idx) => ({
+              key: `po_edit_${sr.id}_${idx}_${Date.now()}`,
+              productId: it?.productId ? String(it.productId) : '',
+              orderUnit: it?.orderUnit === 'ctn' ? 'ctn' : 'pack',
+              quantity: String(it?.quantity ?? 1),
+              unitPrice: it?.unitPrice !== undefined && it?.unitPrice !== null ? String(it.unitPrice) : '',
+            }))
+          : [{ key: `po_edit_${Date.now()}`, productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' }]
+      );
+      setPoNotes(sr.notes || '');
+      setPoFieldNotes(sr.fieldNotes || '');
+      setPoPhotos(safePhotos);
+    } else if (targetSub === 'penawaran') {
+      setOfferClient(sr.clientName || '');
+      setOfferNotes(sr.offerNotes || '');
+      setOfferStatus(sr.offerStatus || 'Diajukan');
+      setOfferFollowUp(sr.followUpDate || '');
+      setOfferFieldNotes(sr.fieldNotes || '');
+      setOfferPhotos(safePhotos);
+    } else {
+      setNooName(sr.outletName || sr.clientName || '');
+      setNooAddress(sr.outletAddress || '');
+      setNooOwner(sr.outletOwner || '');
+      setNooPhone(sr.outletPhone || '');
+      setNooType(sr.outletType || 'Toko Sembako');
+      setNooPotential(sr.outletPotential || '');
+      setNooFieldNotes(sr.fieldNotes || '');
+      setNooPhotos(safePhotos);
+    }
+
+    window.setTimeout(() => {
+      formTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
   const dispatchSalesRep = async (
     payload: Record<string, any>,
     label: string,
@@ -469,7 +558,23 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     setSubmitting(true);
     onFeedback(null);
     try {
-      if (!isOnline) {
+      if (editingReport) {
+        if (!isOnline) {
+          onFeedback({
+            type: 'err',
+            text: 'Revisi laporan membutuhkan koneksi internet aktif agar data tidak duplikat.',
+          });
+          return;
+        }
+        await apiFetch(`/api/sales-rep/reports/${editingReport.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onFeedback({ type: 'ok', text: `Revisi ${label} berhasil disimpan!` });
+        setEditingReport(null);
+        resetFn();
+        await onSubmitted();
+      } else if (!isOnline) {
         enqueueOffline({ kind: 'sales_rep', payload, label });
         onFeedback({
           type: 'ok',
@@ -486,7 +591,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         await onSubmitted();
       }
     } catch (err: any) {
-      if (!err?.status) {
+      if (!editingReport && !err?.status) {
         enqueueOffline({ kind: 'sales_rep', payload, label });
         onFeedback({
           type: 'ok',
@@ -760,7 +865,34 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         </div>
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-12">
+      {editingReport && (
+        <div
+          ref={formTopRef}
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-400 bg-amber-50 px-4 py-3 text-amber-950 shadow-xs"
+        >
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+            <Edit3 className="h-4 w-4 text-orange-600 shrink-0" />
+            <span>
+              Mode Revisi Laporan Sales Rep:{' '}
+              <strong>
+                {editingReport.subType === 'noo'
+                  ? editingReport.outletName
+                  : editingReport.clientName || 'Laporan'}
+              </strong>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={cancelEditReport}
+            className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-900 hover:bg-amber-100"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>Batal Revisi</span>
+          </button>
+        </div>
+      )}
+
+      <div ref={!editingReport ? formTopRef : undefined} className="grid gap-5 lg:grid-cols-12">
         <div className="lg:col-span-8">
           {/* ==================== SUB-MODE: PO (PURCHASE ORDER) ==================== */}
           {subMode === 'po' && (
@@ -1167,13 +1299,29 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                   <ClipboardCopy className="h-4 w-4" />
                   <span>Salin Teks PO ke WA</span>
                 </button>
+                {editingReport && (
+                  <button
+                    type="button"
+                    onClick={cancelEditReport}
+                    className="flex min-h-[50px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Batal</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={submitting || products.length === 0}
                   className="flex flex-1 min-h-[50px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
                 >
                   <Send className="h-4 w-4" />
-                  <span>{submitting ? 'Menyimpan...' : 'Simpan Purchase Order (PO)'}</span>
+                  <span>
+                    {submitting
+                      ? 'Menyimpan...'
+                      : editingReport
+                      ? 'Simpan Revisi Purchase Order (PO)'
+                      : 'Simpan Purchase Order (PO)'}
+                  </span>
                 </button>
               </div>
             </form>
@@ -1284,14 +1432,32 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 onOpenPhoto={onOpenPhoto}
               />
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
-              >
-                <Send className="h-4 w-4" />
-                <span>{submitting ? 'Menyimpan...' : 'Kirim Laporan Penawaran'}</span>
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {editingReport && (
+                  <button
+                    type="button"
+                    onClick={cancelEditReport}
+                    className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Batal Revisi</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Menyimpan...'
+                      : editingReport
+                      ? 'Simpan Revisi Penawaran'
+                      : 'Kirim Laporan Penawaran'}
+                  </span>
+                </button>
+              </div>
             </form>
           )}
 
@@ -1447,14 +1613,32 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 onOpenPhoto={onOpenPhoto}
               />
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex w-full min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
-              >
-                <Send className="h-4 w-4" />
-                <span>{submitting ? 'Menyimpan...' : 'Daftarkan Outlet Baru (NOO)'}</span>
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                {editingReport && (
+                  <button
+                    type="button"
+                    onClick={cancelEditReport}
+                    className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-100 transition"
+                  >
+                    <X className="h-4 w-4" />
+                    <span>Batal Revisi</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Menyimpan...'
+                      : editingReport
+                      ? 'Simpan Revisi Outlet (NOO)'
+                      : 'Daftarkan Outlet Baru (NOO)'}
+                  </span>
+                </button>
+              </div>
             </form>
           )}
         </div>
@@ -1506,10 +1690,22 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               </p>
             ) : (
               <div className="mt-3 space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
-                {todaySalesRepReports.map((sr) => (
+                {todaySalesRepReports.map((sr) => {
+                  const canRevise =
+                    Number(sr.userId) === Number(user.id) &&
+                    sr.dateKey === todayKey &&
+                    !sr.isLocked;
+                  const isBeingEdited = editingReport?.id === sr.id;
+                  const safePoItems = Array.isArray(sr.poItems) ? sr.poItems : [];
+                  const safePhotos = Array.isArray(sr.photos) ? sr.photos : [];
+                  return (
                   <div
                     key={sr.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-1.5"
+                    className={`rounded-xl border p-3 text-xs space-y-1.5 transition ${
+                      isBeingEdited
+                        ? 'border-orange-500 bg-amber-50/70 ring-1 ring-orange-400'
+                        : 'border-slate-200 bg-slate-50'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1523,6 +1719,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                         {sr.subType === 'po' && (
                           <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
                             SELL IN
+                          </span>
+                        )}
+                        {sr.isRevised && (
+                          <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-amber-300 bg-amber-100 text-amber-900">
+                            Direvisi
                           </span>
                         )}
                       </div>
@@ -1550,12 +1751,12 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     {sr.subType === 'po' && (
                       <>
                         <div className="font-mono font-bold text-orange-700">
-                          {formatOrderItemsQtySummary(sr.poItems, sr.poTotalQty)} ·{' '}
+                          {formatOrderItemsQtySummary(safePoItems, sr.poTotalQty)} ·{' '}
                           {formatRupiah(sr.poTotalAmount)}
                         </div>
-                        {sr.poItems.length > 0 && (
+                        {safePoItems.length > 0 && (
                           <div className="space-y-0.5 text-[11px] text-slate-700 font-mono">
-                            {sr.poItems.map((it, idx) => (
+                            {safePoItems.map((it, idx) => (
                               <div key={idx}>
                                 • {it.productName} ({formatLineItemQtyText(it)})
                               </div>
@@ -1594,9 +1795,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                         Catatan Lapangan: {sr.fieldNotes}
                       </div>
                     )}
-                    {sr.photos.length > 0 && (
+                    {safePhotos.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-1">
-                        {sr.photos.map((ph, i) => (
+                        {safePhotos.map((ph, i) => (
                           <button
                             key={i}
                             type="button"
@@ -1617,8 +1818,34 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                         ))}
                       </div>
                     )}
+                    {canRevise && (
+                      <div className="pt-1.5 border-t border-slate-200/80 flex items-center justify-end">
+                        <button
+                          type="button"
+                          onClick={() => (isBeingEdited ? cancelEditReport() : startEditReport(sr))}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold transition ${
+                            isBeingEdited
+                              ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                              : 'border border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                          }`}
+                        >
+                          {isBeingEdited ? (
+                            <>
+                              <X className="h-3 w-3" />
+                              <span>Batal Revisi</span>
+                            </>
+                          ) : (
+                            <>
+                              <Edit3 className="h-3 w-3" />
+                              <span>Revisi / Edit Laporan</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
