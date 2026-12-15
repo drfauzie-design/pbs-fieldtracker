@@ -1402,38 +1402,38 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
-                        <div className="min-w-0 overflow-hidden rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-3 space-y-1.5">
+                        <div className="sell-in-dark-card min-w-0 overflow-hidden rounded-xl border border-[#3b82f6] bg-[#0c192e] px-3.5 py-3 shadow-sm space-y-1.5">
                           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                            <span className="text-xs font-extrabold text-blue-950">Total Sell In</span>
-                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                            <span className="sell-in-title text-xs font-extrabold text-[#93c5fd]">Total Sell In</span>
+                            <span className="sell-in-badge rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-[#60a5fa]/60 bg-[#1d4ed8]/35 text-[#dbeafe]">
                               SELL IN
                             </span>
                           </div>
-                          <div className="font-mono text-lg sm:text-xl font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                          <div className="sell-in-amount font-mono text-lg sm:text-xl font-bold text-[#ffffff] tabular-nums leading-tight break-keep whitespace-nowrap">
                             {formatRupiah(todayData?.salesSummary.sellIn?.amount ?? 0)}
                           </div>
-                          <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-blue-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-blue-900 tabular-nums">
+                          <div className="sell-in-chip inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-[#3b82f6]/40 bg-[#16294a] px-2.5 py-1 font-mono text-[11px] font-bold text-[#bfdbfe] tabular-nums">
                             <span className="whitespace-nowrap">{todayData?.salesSummary.sellIn?.qty ?? 0} pack</span>
-                            <span aria-hidden="true" className="text-blue-400">·</span>
+                            <span aria-hidden="true" className="sell-in-dot text-[#60a5fa]">·</span>
                             <span className="whitespace-nowrap">
                               {formatWeightTons(todayData?.salesSummary.sellIn?.weightTons ?? 0)} (
                               {formatWeightKg(todayData?.salesSummary.sellIn?.weightKg ?? 0)})
                             </span>
                           </div>
                         </div>
-                        <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-3 space-y-1.5">
+                        <div className="sell-out-dark-card min-w-0 overflow-hidden rounded-xl border border-[#10b981] bg-[#07261e] px-3.5 py-3 shadow-sm space-y-1.5">
                           <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                            <span className="text-xs font-extrabold text-emerald-950">Total Sell Out</span>
-                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                            <span className="sell-out-title text-xs font-extrabold text-[#6ee7b7]">Total Sell Out</span>
+                            <span className="sell-out-badge rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-[#34d399]/60 bg-[#047857]/40 text-[#d1fae5]">
                               SELL OUT
                             </span>
                           </div>
-                          <div className="font-mono text-lg sm:text-xl font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                          <div className="sell-out-amount font-mono text-lg sm:text-xl font-bold text-[#ffffff] tabular-nums leading-tight break-keep whitespace-nowrap">
                             {formatRupiah(todayData?.salesSummary.sellOut?.amount ?? 0)}
                           </div>
-                          <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-900 tabular-nums">
+                          <div className="sell-out-chip inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-[#34d399]/40 bg-[#0c3b2e] px-2.5 py-1 font-mono text-[11px] font-bold text-[#a7f3d0] tabular-nums">
                             <span className="whitespace-nowrap">{todayData?.salesSummary.sellOut?.qty ?? 0} pack</span>
-                            <span aria-hidden="true" className="text-emerald-400">·</span>
+                            <span aria-hidden="true" className="sell-out-dot text-[#34d399]">·</span>
                             <span className="whitespace-nowrap">
                               {formatWeightTons(todayData?.salesSummary.sellOut?.weightTons ?? 0)} (
                               {formatWeightKg(todayData?.salesSummary.sellOut?.weightKg ?? 0)})
@@ -1864,41 +1864,41 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
               );
               return (
                 <>
-                  <div className="min-w-0 overflow-hidden rounded-xl border border-blue-300 bg-blue-50/70 p-4 shadow-xs space-y-1.5">
+                  <div className="sell-in-dark-card min-w-0 overflow-hidden rounded-xl border border-[#3b82f6] bg-[#0c192e] p-4 shadow-sm space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                      <span className="text-xs font-extrabold text-blue-950">
+                      <span className="sell-in-title text-xs font-extrabold text-[#93c5fd]">
                         Total Sell In Tim
                       </span>
-                      <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                      <span className="sell-in-badge rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-[#60a5fa]/60 bg-[#1d4ed8]/35 text-[#dbeafe]">
                         SELL IN
                       </span>
                     </div>
-                    <div className="font-mono text-lg sm:text-xl font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                    <div className="sell-in-amount font-mono text-lg sm:text-xl font-bold text-[#ffffff] tabular-nums leading-tight break-keep whitespace-nowrap">
                       {formatRupiah(sellInAmt)}
                     </div>
-                    <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-blue-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-blue-900 tabular-nums">
+                    <div className="sell-in-chip inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-[#3b82f6]/40 bg-[#16294a] px-2.5 py-1 font-mono text-[11px] font-bold text-[#bfdbfe] tabular-nums">
                       <span className="whitespace-nowrap">{sellInQty} pack</span>
-                      <span aria-hidden="true" className="text-blue-400">·</span>
+                      <span aria-hidden="true" className="sell-in-dot text-[#60a5fa]">·</span>
                       <span className="whitespace-nowrap">
                         {formatWeightTons(sellInTons)} ({formatWeightKg(sellInKg)})
                       </span>
                     </div>
                   </div>
-                  <div className="min-w-0 overflow-hidden rounded-xl border border-emerald-300 bg-emerald-50/70 p-4 shadow-xs space-y-1.5">
+                  <div className="sell-out-dark-card min-w-0 overflow-hidden rounded-xl border border-[#10b981] bg-[#07261e] p-4 shadow-sm space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                      <span className="text-xs font-extrabold text-emerald-950">
+                      <span className="sell-out-title text-xs font-extrabold text-[#6ee7b7]">
                         Total Sell Out Tim
                       </span>
-                      <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                      <span className="sell-out-badge rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-[#34d399]/60 bg-[#047857]/40 text-[#d1fae5]">
                         SELL OUT
                       </span>
                     </div>
-                    <div className="font-mono text-lg sm:text-xl font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+                    <div className="sell-out-amount font-mono text-lg sm:text-xl font-bold text-[#ffffff] tabular-nums leading-tight break-keep whitespace-nowrap">
                       {formatRupiah(sellOutAmt)}
                     </div>
-                    <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-200/80 bg-white/80 px-2.5 py-1 font-mono text-[11px] font-bold text-emerald-900 tabular-nums">
+                    <div className="sell-out-chip inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-[#34d399]/40 bg-[#0c3b2e] px-2.5 py-1 font-mono text-[11px] font-bold text-[#a7f3d0] tabular-nums">
                       <span className="whitespace-nowrap">{sellOutQty} pack</span>
-                      <span aria-hidden="true" className="text-emerald-400">·</span>
+                      <span aria-hidden="true" className="sell-out-dot text-[#34d399]">·</span>
                       <span className="whitespace-nowrap">
                         {formatWeightTons(sellOutTons)} ({formatWeightKg(sellOutKg)})
                       </span>

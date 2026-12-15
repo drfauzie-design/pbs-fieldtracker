@@ -3548,20 +3548,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {/* Closing & Global Target Quick Alert Strip */}
           {settingsData?.closingStatus && (settingsData.closingStatus.isClosingWindow || (monitoring?.summary.globalTarget && !monitoring.summary.globalTarget.isAchieved && monitoring.summary.globalTarget.targetAmount > 0)) && (
             <div
-              className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs sm:text-sm ${
+              className={`global-target-alert-strip flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 px-4 py-3 text-xs sm:text-sm shadow-md ${
                 settingsData.closingStatus.isClosingWindow
-                  ? 'border-amber-400 bg-amber-50 text-slate-950'
-                  : 'border-red-200 bg-red-50/70 text-red-950'
+                  ? 'global-target-alert-closing border-[#f59e0b] bg-[#0f172a] text-[#f8fafc]'
+                  : 'border-[#ef4444] bg-[#0f172a] text-[#f8fafc]'
               }`}
             >
               <div className="flex items-start gap-2.5">
                 <AlertTriangle
-                  className={`mt-0.5 h-4 w-4 shrink-0 ${
-                    settingsData.closingStatus.isClosingWindow ? 'text-red-600' : 'text-red-700'
+                  className={`global-target-alert-icon mt-0.5 h-4 w-4 shrink-0 ${
+                    settingsData.closingStatus.isClosingWindow ? 'text-[#fbbf24]' : 'text-[#f87171]'
                   }`}
                 />
                 <div>
-                  <span className="font-extrabold">
+                  <span className="global-target-alert-title font-extrabold text-[#f8fafc]">
                     {settingsData.closingStatus.isClosingWindow
                       ? settingsData.closingStatus.daysRemaining === 0
                         ? `Pengingat Closing Akhir Bulan (${settingsData.closingStatus.monthLabel}) — Hari Terakhir Closing!`
@@ -3569,7 +3569,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : `Target Global (${monitoring?.summary.globalTarget?.period || 'bulanan'}) Belum Tercapai`}
                   </span>
                   {monitoring?.summary.globalTarget && (monitoring.summary.globalTarget.shortfallAmount ?? 0) > 0 && (
-                    <span className="ml-2 font-mono text-xs font-bold text-red-700 tabular-nums">
+                    <span className="global-target-alert-shortfall ml-2 font-mono text-xs font-extrabold text-[#fde047] tabular-nums">
                       · Kekurangan Global: {formatRupiah(monitoring.summary.globalTarget.shortfallAmount ?? 0)}
                     </span>
                   )}
@@ -3578,7 +3578,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveTab('targets')}
-                className="inline-flex min-h-[36px] items-center rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+                className="global-target-alert-cta inline-flex min-h-[36px] items-center rounded-lg border border-orange-400/50 bg-[#ea580c] px-3 py-1.5 text-xs font-extrabold text-[#ffffff] hover:bg-[#c2410c] transition whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
               >
                 Lihat Evaluasi &amp; Pengelompokan Target →
               </button>
@@ -3771,22 +3771,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Separated Sell In & Sell Out KPI Breakdown Cards */}
           <div className="grid grid-cols-2 gap-2 sm:gap-3">
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-blue-300 bg-blue-50/70 p-2.5 sm:p-4 shadow-xs space-y-1 sm:space-y-2">
+            <div className="sell-in-dark-card min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-[#3b82f6] bg-[#0c192e] p-2.5 sm:p-4 shadow-sm space-y-1 sm:space-y-2">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-extrabold text-blue-950 truncate">
+                <span className="sell-in-title text-[11px] sm:text-xs font-extrabold text-[#93c5fd] truncate">
                   Total Sell In
                 </span>
-                <span className="text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider text-blue-800 whitespace-nowrap shrink-0">
+                <span className="sell-in-badge rounded px-1.5 py-0.5 text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider border border-[#60a5fa]/60 bg-[#1d4ed8]/35 text-[#dbeafe] whitespace-nowrap shrink-0">
                   SELL IN
                 </span>
               </div>
-              <div className="font-mono text-sm sm:text-xl font-extrabold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="sell-in-amount font-mono text-sm sm:text-xl font-extrabold text-[#ffffff] tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.sellIn?.amount ?? 0)}
               </div>
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                <div className="font-mono text-[10px] sm:text-xs font-bold text-blue-900 tabular-nums">
+                <div className="sell-in-meta font-mono text-[10px] sm:text-xs font-bold text-[#bfdbfe] tabular-nums">
                   <span className="whitespace-nowrap">{monitoring?.summary.sellIn?.qty ?? 0} pack</span>
-                  <span aria-hidden="true" className="mx-1 text-blue-400">·</span>
+                  <span aria-hidden="true" className="sell-in-dot mx-1 text-[#60a5fa]">·</span>
                   <span className="whitespace-nowrap">
                     {formatWeightTons(monitoring?.summary.sellIn?.weightTons ?? 0)}
                   </span>
@@ -3794,28 +3794,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {' '}({formatWeightKg(monitoring?.summary.sellIn?.weightKg ?? 0)})
                   </span>
                 </div>
-                <span className="hidden sm:inline text-[11px] text-blue-900/80">
+                <span className="sell-in-sub hidden sm:inline text-[11px] font-medium text-[#93c5fd]">
                   PO Sales Rep &amp; Sell In SMD
                 </span>
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-emerald-300 bg-emerald-50/70 p-2.5 sm:p-4 shadow-xs space-y-1 sm:space-y-2">
+            <div className="sell-out-dark-card min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-[#10b981] bg-[#07261e] p-2.5 sm:p-4 shadow-sm space-y-1 sm:space-y-2">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-extrabold text-emerald-950 truncate">
+                <span className="sell-out-title text-[11px] sm:text-xs font-extrabold text-[#6ee7b7] truncate">
                   Total Sell Out
                 </span>
-                <span className="text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider text-emerald-800 whitespace-nowrap shrink-0">
+                <span className="sell-out-badge rounded px-1.5 py-0.5 text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider border border-[#34d399]/60 bg-[#047857]/40 text-[#d1fae5] whitespace-nowrap shrink-0">
                   SELL OUT
                 </span>
               </div>
-              <div className="font-mono text-sm sm:text-xl font-extrabold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="sell-out-amount font-mono text-sm sm:text-xl font-extrabold text-[#ffffff] tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.sellOut?.amount ?? 0)}
               </div>
               <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                <div className="font-mono text-[10px] sm:text-xs font-bold text-emerald-900 tabular-nums">
+                <div className="sell-out-meta font-mono text-[10px] sm:text-xs font-bold text-[#a7f3d0] tabular-nums">
                   <span className="whitespace-nowrap">{monitoring?.summary.sellOut?.qty ?? 0} pack</span>
-                  <span aria-hidden="true" className="mx-1 text-emerald-400">·</span>
+                  <span aria-hidden="true" className="sell-out-dot mx-1 text-[#34d399]">·</span>
                   <span className="whitespace-nowrap">
                     {formatWeightTons(monitoring?.summary.sellOut?.weightTons ?? 0)}
                   </span>
@@ -3823,7 +3823,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {' '}({formatWeightKg(monitoring?.summary.sellOut?.weightKg ?? 0)})
                   </span>
                 </div>
-                <span className="hidden sm:inline text-[11px] text-emerald-900/80">
+                <span className="sell-out-sub hidden sm:inline text-[11px] font-medium text-[#6ee7b7]">
                   SPG/SPB, Event &amp; Sell Out SMD
                 </span>
               </div>

@@ -323,10 +323,10 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
 
       {/* Alert List: Employees Not Yet Achieving Target */}
       {!data?.leaderAreaMissing && notAchievedEmployees.length > 0 && (
-        <div className="mx-4 mt-4 sm:mx-6 rounded-xl border border-red-200 bg-red-50/70 p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-red-900">
-              <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+        <div className="target-alert-surface mx-4 mt-4 sm:mx-6 rounded-xl border-2 border-[#991b1b] bg-[#ffffff] p-4 space-y-3 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="target-alert-heading flex items-center gap-2 text-xs sm:text-sm font-extrabold text-[#991b1b]">
+              <AlertTriangle className="target-alert-icon h-4 w-4 text-[#991b1b] shrink-0" />
               <span>
                 Pemberitahuan: {notAchievedEmployees.length} Karyawan Belum Mencapai Target
                 {closing?.isClosingWindow ? ' — Menjelang Closing / Perlu Percepatan' : ''}
@@ -335,7 +335,7 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
             <button
               type="button"
               onClick={() => setStatusTab('not_achieved')}
-              className="text-xs font-bold text-red-800 underline underline-offset-2 hover:text-red-950 whitespace-nowrap shrink-0"
+              className="target-alert-cta inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-[#991b1b] px-3 py-1.5 text-xs font-extrabold text-[#ffffff] hover:bg-[#7f1d1d] transition whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
               Fokuskan Daftar Belum Tercapai →
             </button>
@@ -344,29 +344,31 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
             {notAchievedEmployees.slice(0, 6).map((emp) => (
               <div
                 key={`alert-${emp.userId}`}
-                className="rounded-lg border border-red-200 bg-white px-3 py-2 text-xs space-y-1"
+                className="target-alert-item rounded-lg border border-[#b91c1c]/40 bg-[#ffffff] px-3 py-2 text-xs space-y-1 shadow-2xs"
               >
                 <div className="flex items-center justify-between gap-2">
                   <ClickableEmployeeName
                     userId={emp.userId}
                     name={emp.fullName}
-                    className="font-extrabold truncate max-w-full"
+                    className="target-alert-emp-name font-extrabold text-[#0f172a] truncate max-w-full"
                   />
-                  <span className="font-mono font-extrabold text-red-700 tabular-nums shrink-0">
+                  <span className="target-alert-pct font-mono font-extrabold text-[#991b1b] tabular-nums shrink-0">
                     {emp.effectivePct}%
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-600">
+                <div className="target-alert-meta text-[11px] font-medium text-[#475569]">
                   {emp.employeeCategory}
                   {emp.areaName && emp.areaName !== '-' ? ` · ${emp.areaName}` : ''}
                   {emp.isClosingUrgent ? ' · Perlu Percepatan Closing' : ''}
                 </div>
-                {renderShortfallSummary(emp)}
+                <div className="target-alert-shortfall">
+                  {renderShortfallSummary(emp)}
+                </div>
               </div>
             ))}
           </div>
           {notAchievedEmployees.length > 6 && (
-            <p className="text-[11px] font-semibold text-red-800">
+            <p className="target-alert-footnote text-[11px] font-bold text-[#991b1b]">
               Dan {notAchievedEmployees.length - 6} karyawan lainnya pada tab &quot;Tidak Mencapai Target&quot; di bawah.
             </p>
           )}

@@ -520,33 +520,33 @@ export const AreaRecapSection: React.FC<AreaRecapSectionProps> = ({
                           Rekap Sell In &amp; Sell Out
                         </div>
                         {transactionTypeFilter !== 'sell_out' && (
-                          <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-2">
-                            <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-blue-900">
+                          <div className="sell-in-dark-card rounded-lg border border-[#3b82f6] bg-[#0c192e] p-2">
+                            <div className="sell-in-title flex items-center justify-between gap-2 text-[11px] font-bold text-[#93c5fd]">
                               <span>SELL IN</span>
-                              <span className="font-mono tabular-nums whitespace-nowrap">
+                              <span className="font-mono tabular-nums whitespace-nowrap text-[#bfdbfe]">
                                 {formatWeightTons(focusedArea.sellIn.weightTons)}
                               </span>
                             </div>
-                            <div className="font-mono text-sm font-extrabold text-blue-950 tabular-nums whitespace-nowrap break-keep">
+                            <div className="sell-in-amount font-mono text-sm font-extrabold text-[#ffffff] tabular-nums whitespace-nowrap break-keep">
                               {formatRupiah(focusedArea.sellIn.amount)}
                             </div>
-                            <div className="font-mono text-[10px] text-blue-800">
+                            <div className="sell-in-meta font-mono text-[10px] text-[#bfdbfe]">
                               {formatWaQtyText(focusedArea.sellIn)}
                             </div>
                           </div>
                         )}
                         {transactionTypeFilter !== 'sell_in' && (
-                          <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2">
-                            <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-900">
+                          <div className="sell-out-dark-card rounded-lg border border-[#10b981] bg-[#07261e] p-2">
+                            <div className="sell-out-title flex items-center justify-between gap-2 text-[11px] font-bold text-[#6ee7b7]">
                               <span>SELL OUT</span>
-                              <span className="font-mono tabular-nums whitespace-nowrap">
+                              <span className="font-mono tabular-nums whitespace-nowrap text-[#a7f3d0]">
                                 {formatWeightTons(focusedArea.sellOut.weightTons)}
                               </span>
                             </div>
-                            <div className="font-mono text-sm font-extrabold text-emerald-950 tabular-nums whitespace-nowrap break-keep">
+                            <div className="sell-out-amount font-mono text-sm font-extrabold text-[#ffffff] tabular-nums whitespace-nowrap break-keep">
                               {formatRupiah(focusedArea.sellOut.amount)}
                             </div>
-                            <div className="font-mono text-[10px] text-emerald-800">
+                            <div className="sell-out-meta font-mono text-[10px] text-[#a7f3d0]">
                               {formatWaQtyText(focusedArea.sellOut)}
                             </div>
                           </div>
