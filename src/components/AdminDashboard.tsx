@@ -10,6 +10,8 @@ import {
   Calendar,
   CalendarOff,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CreditCard,
   Database,
   Download,
@@ -33,6 +35,7 @@ import {
   RotateCcw,
   Search,
   ShoppingCart,
+  Store,
   Target,
   Trash2,
   Upload,
@@ -59,6 +62,9 @@ import {
   LightboxPhoto,
   MONITORING_SORT_OPTIONS,
   MonitoringSortBy,
+  NOO_REGISTRATION_STATUS_LABELS,
+  NOO_REGISTRATION_STATUS_OPTIONS,
+  NooRegistrationStatus,
   Product,
   QuickPeriodMode,
   StoreRecapSummaryItem,
@@ -76,6 +82,7 @@ import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseCli
 import {
   calculatePoLineItemWeightGrams,
   detectQuickPeriodMode,
+  detectRollingDatePreset,
   formatDateID,
   formatDateTimeWIB,
   formatLineItemQtyText,
@@ -87,6 +94,7 @@ import {
   formatWeightKg,
   formatWeightTons,
   getQuickPeriodRange,
+  getRollingDateRange,
   getTodayDateKeyJakarta,
   gramsToKg,
   gramsToTons,
@@ -106,8 +114,11 @@ import { AdminLiveMap } from './AdminLiveMap';
 import { AreaRecapSection } from './AreaRecapSection';
 import { AttendanceRecapPanel } from './AttendanceRecapPanel';
 import { CompanyLogo } from './CompanyLogo';
+import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownContext';
 import { FieldWorkspace } from './FieldWorkspace';
 import { MultiProductTargetPicker } from './MultiProductTargetPicker';
+import { NooOutletsPanel } from './NooOutletsPanel';
+import { SpreadingCustomersPanel } from './SpreadingCustomersPanel';
 import { StoreRecapSection } from './StoreRecapSection';
 import { TargetEvaluationPanel } from './TargetEvaluationPanel';
 import { WhatsAppReportPanel } from './WhatsAppReportPanel';
@@ -126,6 +137,8 @@ type AdminTab =
   | 'areas'
   | 'products'
   | 'customers'
+  | 'spreading_customers'
+  | 'noo_outlets'
   | 'targets'
   | 'announcements'
   | 'my_workspace';
@@ -181,6 +194,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [storeSortBy, setStoreSortBy] = useState<StoreSortBy>('sales_desc');
   const [recapDisplayTab, setRecapDisplayTab] = useState<'both' | 'area' | 'store'>('both');
   const [exportingExcel, setExportingExcel] = useState(false);
+  const [updatingNooId, setUpdatingNooId] = useState<number | null>(null);
   const [showWaReportModal, setShowWaReportModal] = useState(false);
   const [waInitialRecapMode, setWaInitialRecapMode] = useState<WhatsAppRecapMode>('combined');
   const [waInitialAreaId, setWaInitialAreaId] = useState<string>('');
@@ -193,6 +207,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [showAllSalesRepRows, setShowAllSalesRepRows] = useState(false);
   const [showAllCollectionRows, setShowAllCollectionRows] = useState(false);
   const [showAllAbsenceRows, setShowAllAbsenceRows] = useState(false);
+  const [collapsedSections, setCollapsedSections] = useState<{
+    area: boolean;
+    store: boolean;
+    employee: boolean;
+    daily: boolean;
+    salesRep: boolean;
+    collector: boolean;
+    absence: boolean;
+  }>({
+    area: false,
+    store: false,
+    employee: false,
+    daily: false,
+    salesRep: false,
+    collector: false,
+    absence: false,
+  });
+
+  const toggleMonitoringSection = useCallback(
+    (key: 'area' | 'store' | 'employee' | 'daily' | 'salesRep' | 'collector' | 'absence') => {
+      setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
+    },
+    []
+  );
+
+  const allMonitoringSectionsCollapsed = useMemo(
+    () => Object.values(collapsedSections).every(Boolean),
+    [collapsedSections]
+  );
+
+  const toggleAllMonitoringSections = useCallback(() => {
+    setCollapsedSections((prev) => {
+      const nextCollapsed = !Object.values(prev).every(Boolean);
+      return {
+        area: nextCollapsed,
+        store: nextCollapsed,
+        employee: nextCollapsed,
+        daily: nextCollapsed,
+        salesRep: nextCollapsed,
+        collector: nextCollapsed,
+        absence: nextCollapsed,
+      };
+    });
+  }, []);
 
   // Data
   const [monitoring, setMonitoring] = useState<AdminMonitoringResponse | null>(null);
@@ -519,8 +577,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         activeTab === 'announcements')
     ) {
       setActiveTab('monitoring');
+    } else if (activeTab === 'spreading_customers' && currentUserRank < 3) {
+      setActiveTab('monitoring');
     }
-  }, [isSuperAdmin, activeTab]);
+  }, [isSuperAdmin, currentUserRank, activeTab]);
 
   // Debounce manual start/end date changes (~250ms) inside non-blocking React transition
   useEffect(() => {
@@ -685,6 +745,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const applyQuickPeriod = useCallback(
     (mode: 'today' | 'weekly' | 'monthly' | 'yearly') => {
       const range = getQuickPeriodRange(mode, todayKey);
+      setDraftStartDate(range.startDate);
+      setDraftEndDate(range.endDate);
+      startFilterTransition(() => {
+        setStartDate(range.startDate);
+        setEndDate(range.endDate);
+      });
+    },
+    [todayKey]
+  );
+
+  const activeRollingPreset = useMemo(
+    () => detectRollingDatePreset(draftStartDate, draftEndDate, false),
+    [draftStartDate, draftEndDate]
+  );
+
+  const applyRollingQuickPeriod = useCallback(
+    (preset: '7d' | '30d') => {
+      const range = getRollingDateRange(preset, todayKey);
       setDraftStartDate(range.startDate);
       setDraftEndDate(range.endDate);
       startFilterTransition(() => {
@@ -1093,6 +1171,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleUpdateNooRecord = async (
+    reportId: number,
+    patch: Partial<{
+      formFilled: boolean;
+      ktpCompleted: boolean;
+      npwpCompleted: boolean;
+      siupCompleted: boolean;
+      registrationStatus: NooRegistrationStatus;
+    }>
+  ) => {
+    setUpdatingNooId(reportId);
+    setFeedback(null);
+    try {
+      await apiFetch(`/api/sales-rep/reports/${reportId}/noo-status`, {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      });
+      setFeedback({ type: 'ok', text: 'Status berkas & pendaftaran NOO berhasil diperbarui.' });
+      await loadMonitoring({ silent: true });
+    } catch (err: any) {
+      setFeedback({
+        type: 'err',
+        text: err.message || 'Gagal memperbarui status berkas / pendaftaran NOO.',
+      });
+    } finally {
+      setUpdatingNooId(null);
+    }
+  };
+
   // ==================== CSV EXPORT ====================
   const handleDownloadStoreCsv = (stores: StoreRecapSummaryItem[]) => {
     if (stores.length === 0) {
@@ -1435,7 +1542,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               .filter(Boolean)
               .join(' || ')
           : sr.subType === 'noo'
-          ? `${sr.outletType} | Pemilik: ${sr.outletOwner || '-'} (${sr.outletPhone || '-'}) | Alamat: ${sr.outletAddress || '-'} | Potensi: ${sr.outletPotential || '-'}`
+          ? `${sr.outletType} | Pemilik: ${sr.outletOwner || '-'} (${sr.outletPhone || '-'}) | Alamat: ${sr.outletAddress || '-'} | Potensi: ${sr.outletPotential || '-'} | Status: ${
+              NOO_REGISTRATION_STATUS_LABELS[
+                sr.registrationStatus === 'telah_disetujui'
+                  ? 'telah_disetujui'
+                  : 'sedang_proses_registrasi'
+              ]
+            } | Berkas: Form(${sr.formFilled ? 'Ya' : 'Belum'}), KTP(${sr.ktpCompleted ? 'Ya' : 'Belum'}), NPWP(${sr.npwpCompleted ? 'Ya' : 'Belum'}), SIUP(${sr.siupCompleted ? 'Ya' : 'Belum'})`
           : sr.offerNotes || '-';
       const srWeightGrams =
         sr.subType === 'po'
@@ -3311,6 +3424,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             { id: 'products', label: 'Master Produk', icon: <Package className="h-4 w-4 shrink-0" />, show: isSuperAdmin },
             { id: 'customers', label: 'Customer & Tagihan', icon: <Building2 className="h-4 w-4 shrink-0" />, show: true },
             {
+              id: 'spreading_customers',
+              label: 'Warung / Lapak / Pembakar',
+              icon: <Store className="h-4 w-4 shrink-0" />,
+              show: currentUserRank >= 3,
+            },
+            {
+              id: 'noo_outlets',
+              label: 'Outlet NOO',
+              icon: <CheckCircle2 className="h-4 w-4 shrink-0" />,
+              show: true,
+            },
+            {
               id: 'targets',
               label: isSuperAdmin ? 'Target & Pengaturan' : 'Evaluasi Target Tim',
               icon: <Target className="h-4 w-4 shrink-0" />,
@@ -3513,11 +3638,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {p.label}
                 </button>
               ))}
-              {activeQuickPeriod === 'custom' && (
-                <span className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 whitespace-nowrap">
-                  Kustom ({formatDateID(draftStartDate)} – {formatDateID(draftEndDate)})
-                </span>
-              )}
+              {(
+                [
+                  { id: '7d', label: '7 Hari' },
+                  { id: '30d', label: '30 Hari' },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyRollingQuickPeriod(p.id)}
+                  className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                    activeRollingPreset === p.id
+                      ? 'border-orange-600 bg-orange-600 text-white shadow-xs'
+                      : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+              {activeQuickPeriod === 'custom' &&
+                activeRollingPreset !== '7d' &&
+                activeRollingPreset !== '30d' && (
+                  <span className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 whitespace-nowrap">
+                    Kustom ({formatDateID(draftStartDate)} – {formatDateID(draftEndDate)})
+                  </span>
+                )}
               {(isFilterPending || loadingMonitoring) && (
                 <span className="text-[11px] font-semibold text-orange-700 whitespace-nowrap">
                   Memperbarui...
@@ -3529,45 +3675,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </section>
 
           {/* Daily Summary Stat Cards (Gold Accent Borders) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-amber-400 bg-white p-4 shadow-xs">
-              <div className="text-xs font-bold text-slate-600">Check-In Hari Ini</div>
-              <div className="mt-1.5 font-mono text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2 sm:gap-3">
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+                Check-In Hari Ini
+              </div>
+              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
                 {monitoring?.summary.checkedInToday ?? 0}
-                <span className="text-sm font-semibold text-slate-500">
+                <span className="text-xs sm:text-sm font-semibold text-slate-500">
                   {' '}
                   / {monitoring?.summary.totalFieldUsers ?? 0}
                 </span>
               </div>
-              <div className="mt-1 text-xs text-slate-600">Karyawan lapangan</div>
+              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+                Karyawan lapangan
+              </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-amber-400 bg-white p-4 shadow-xs">
-              <div className="text-xs font-bold text-slate-600">Kunjungan Selesai</div>
-              <div className="mt-1.5 font-mono text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+                Kunjungan Selesai
+              </div>
+              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
                 {monitoring?.summary.completedVisits ?? 0}
               </div>
-              <div className="mt-1 text-xs text-slate-600">Sesuai filter tanggal</div>
+              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+                Sesuai filter tanggal
+              </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-amber-400 bg-white p-4 shadow-xs">
-              <div className="text-xs font-bold text-slate-600">Total Qty Terjual</div>
-              <div className="mt-1.5 font-mono text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+                Total Qty Terjual
+              </div>
+              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
                 {monitoring?.summary.totalSalesQty ?? 0}
               </div>
-              <div className="mt-1 text-xs text-slate-600">Unit terjual terfilter</div>
+              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+                Unit terjual terfilter
+              </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-amber-400 bg-white p-4 shadow-xs">
-              <div className="text-xs font-bold text-slate-600">Total Penjualan (Rp)</div>
-              <div className="mt-1.5 font-mono text-lg sm:text-xl font-bold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+                Total Penjualan (Rp)
+              </div>
+              <div className="mt-1 font-mono text-sm sm:text-xl font-extrabold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.totalSalesAmount ?? 0)}
               </div>
-              <div className="mt-1 text-xs text-slate-600">Omzet pada filter aktif</div>
+              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+                Omzet filter aktif
+              </div>
             </div>
 
-            <div className="sm:col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-2xl border border-amber-500 bg-slate-900 p-4 text-white shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-amber-400 min-w-0">
+            <div className="col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-500 bg-slate-900 p-3 sm:p-4 text-white shadow-xs">
+              <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs font-bold text-amber-400 min-w-0">
                 <span className="truncate">
                   Target Global ({monitoring?.summary.globalTarget?.period || 'bulanan'})
                 </span>
@@ -3575,7 +3737,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {monitoring?.summary.globalTarget?.pct ?? 0}%
                 </span>
               </div>
-              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-700">
+              <div className="mt-1.5 sm:mt-2 h-1.5 sm:h-2 w-full overflow-hidden rounded-full bg-slate-700">
                 <div
                   className="h-full rounded-full bg-orange-500"
                   style={{
@@ -3583,7 +3745,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   }}
                 />
               </div>
-              <div className="mt-2 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-xs text-slate-200 tabular-nums">
+              <div className="mt-1.5 sm:mt-2 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-[11px] sm:text-xs text-slate-200 tabular-nums">
                 <span className="font-bold text-white whitespace-nowrap break-keep">
                   {formatRupiah(monitoring?.summary.globalTarget?.teamActualAmount ?? 0)}
                 </span>
@@ -3592,7 +3754,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {formatRupiah(monitoring?.summary.globalTarget?.targetAmount ?? 0)}
                 </span>
               </div>
-              <div className="mt-1.5 border-t border-slate-800 pt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-emerald-400 tabular-nums">
+              <div className="mt-1 border-t border-slate-800 pt-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-[10px] sm:text-[11px] text-emerald-400 tabular-nums">
                 <span className="whitespace-nowrap break-keep">
                   Tonase: {formatWeightTons(monitoring?.summary.globalTarget?.teamActualTons ?? 0)} (
                   {formatWeightKg(monitoring?.summary.globalTarget?.teamActualKg ?? 0)})
@@ -3608,56 +3770,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {/* Separated Sell In & Sell Out KPI Breakdown Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-blue-300 bg-blue-50/70 p-4 shadow-xs space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                <span className="text-xs font-extrabold text-blue-950">
-                  Total Sell In (Sesuai Filter)
+          <div className="grid grid-cols-2 gap-2 sm:gap-3">
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-blue-300 bg-blue-50/70 p-2.5 sm:p-4 shadow-xs space-y-1 sm:space-y-2">
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="text-[11px] sm:text-xs font-extrabold text-blue-950 truncate">
+                  Total Sell In
                 </span>
-                <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-white text-blue-900">
+                <span className="text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider text-blue-800 whitespace-nowrap shrink-0">
                   SELL IN
                 </span>
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-sm sm:text-xl font-extrabold text-blue-950 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.sellIn?.amount ?? 0)}
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-blue-200/80 bg-white/80 px-2.5 py-1 font-mono text-xs font-bold text-blue-900 tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <div className="font-mono text-[10px] sm:text-xs font-bold text-blue-900 tabular-nums">
                   <span className="whitespace-nowrap">{monitoring?.summary.sellIn?.qty ?? 0} pack</span>
-                  <span aria-hidden="true" className="text-blue-400">·</span>
+                  <span aria-hidden="true" className="mx-1 text-blue-400">·</span>
                   <span className="whitespace-nowrap">
-                    {formatWeightTons(monitoring?.summary.sellIn?.weightTons ?? 0)} (
-                    {formatWeightKg(monitoring?.summary.sellIn?.weightKg ?? 0)})
+                    {formatWeightTons(monitoring?.summary.sellIn?.weightTons ?? 0)}
+                  </span>
+                  <span className="hidden sm:inline whitespace-nowrap">
+                    {' '}({formatWeightKg(monitoring?.summary.sellIn?.weightKg ?? 0)})
                   </span>
                 </div>
-                <span className="text-[11px] text-blue-900/80">
+                <span className="hidden sm:inline text-[11px] text-blue-900/80">
                   PO Sales Rep &amp; Sell In SMD
                 </span>
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-emerald-300 bg-emerald-50/70 p-4 shadow-xs space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                <span className="text-xs font-extrabold text-emerald-950">
-                  Total Sell Out (Sesuai Filter)
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-emerald-300 bg-emerald-50/70 p-2.5 sm:p-4 shadow-xs space-y-1 sm:space-y-2">
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="text-[11px] sm:text-xs font-extrabold text-emerald-950 truncate">
+                  Total Sell Out
                 </span>
-                <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-white text-emerald-900">
+                <span className="text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider text-emerald-800 whitespace-nowrap shrink-0">
                   SELL OUT
                 </span>
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-sm sm:text-xl font-extrabold text-emerald-950 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.sellOut?.amount ?? 0)}
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-emerald-200/80 bg-white/80 px-2.5 py-1 font-mono text-xs font-bold text-emerald-900 tabular-nums">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <div className="font-mono text-[10px] sm:text-xs font-bold text-emerald-900 tabular-nums">
                   <span className="whitespace-nowrap">{monitoring?.summary.sellOut?.qty ?? 0} pack</span>
-                  <span aria-hidden="true" className="text-emerald-400">·</span>
+                  <span aria-hidden="true" className="mx-1 text-emerald-400">·</span>
                   <span className="whitespace-nowrap">
-                    {formatWeightTons(monitoring?.summary.sellOut?.weightTons ?? 0)} (
-                    {formatWeightKg(monitoring?.summary.sellOut?.weightKg ?? 0)})
+                    {formatWeightTons(monitoring?.summary.sellOut?.weightTons ?? 0)}
+                  </span>
+                  <span className="hidden sm:inline whitespace-nowrap">
+                    {' '}({formatWeightKg(monitoring?.summary.sellOut?.weightKg ?? 0)})
                   </span>
                 </div>
-                <span className="text-[11px] text-emerald-900/80">
+                <span className="hidden sm:inline text-[11px] text-emerald-900/80">
                   SPG/SPB, Event &amp; Sell Out SMD
                 </span>
               </div>
@@ -3665,93 +3831,106 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {/* Secondary Strip: Daily Report, Sales Rep, Tonnage, Collector & Absence KPIs */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-1">
-              <div className="flex items-start justify-between gap-2 min-w-0">
-                <span className="text-xs font-bold text-slate-600">Laporan Harian Terstruktur</span>
-                <Package className="h-4 w-4 text-slate-700 shrink-0" />
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2 sm:gap-3">
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+                  Laporan Harian
+                </span>
+                <Package className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-slate-700 shrink-0" />
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-slate-950 tabular-nums whitespace-nowrap">
-                {monitoring?.summary.totalDailyReports ?? 0} laporan
+              <div className="font-mono text-base sm:text-xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+                {monitoring?.summary.totalDailyReports ?? 0}{' '}
+                <span className="text-[11px] sm:text-sm font-semibold text-slate-500">lap</span>
               </div>
-              <div className="text-[11px] text-slate-500">SPG/SPB · SMD · Event</div>
+              <div className="text-[10px] sm:text-[11px] text-slate-500 truncate">
+                SPG/SPB · SMD · Event
+              </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-amber-300 bg-amber-50/40 p-4 shadow-xs space-y-1">
-              <div className="flex items-start justify-between gap-2 min-w-0">
-                <span className="text-xs font-bold text-slate-700">
-                  Sales Rep ({monitoring?.summary.totalSalesRepReports ?? 0} laporan)
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-300 bg-amber-50/40 p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Sales Rep ({monitoring?.summary.totalSalesRepReports ?? 0})
                 </span>
-                <ShoppingCart className="h-4 w-4 text-orange-600 shrink-0" />
+                <ShoppingCart className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-orange-600 shrink-0" />
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-sm sm:text-xl font-extrabold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.totalPoAmount ?? 0)}
               </div>
-              <div className="text-[11px] text-slate-600">Total nilai PO terfilter</div>
+              <div className="text-[10px] sm:text-[11px] text-slate-600 truncate">
+                Total nilai PO
+              </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-emerald-400 bg-emerald-50/60 p-4 shadow-xs space-y-1">
-              <div className="flex items-start justify-between gap-2 min-w-0">
-                <span className="text-xs font-bold text-emerald-950">Total Tonase Terjual</span>
-                <Target className="h-4 w-4 text-emerald-700 shrink-0" />
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-emerald-400 bg-emerald-50/60 p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="text-[11px] sm:text-xs font-bold text-emerald-950 truncate">
+                  Total Tonase
+                </span>
+                <Target className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-700 shrink-0" />
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-emerald-800 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-base sm:text-xl font-extrabold text-emerald-800 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatWeightTons(monitoring?.summary.totalWeightTons ?? 0)}
               </div>
-              <div className="text-[11px] font-mono text-emerald-700 tabular-nums whitespace-nowrap">
-                {formatWeightKg(monitoring?.summary.totalWeightKg ?? 0)} (terfilter)
+              <div className="text-[10px] sm:text-[11px] font-mono text-emerald-700 tabular-nums whitespace-nowrap truncate">
+                {formatWeightKg(monitoring?.summary.totalWeightKg ?? 0)}
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-emerald-300 bg-emerald-50/40 p-4 shadow-xs space-y-1">
-              <div className="flex items-start justify-between gap-2 min-w-0">
-                <span className="text-xs font-bold text-emerald-900">
-                  Kolektor ({monitoring?.summary.totalCollectionCount ?? 0} kunjungan)
+            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-emerald-300 bg-emerald-50/40 p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span className="text-[11px] sm:text-xs font-bold text-emerald-900 truncate">
+                  Kolektor ({monitoring?.summary.totalCollectionCount ?? 0})
                 </span>
-                <CreditCard className="h-4 w-4 text-emerald-700 shrink-0" />
+                <CreditCard className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-700 shrink-0" />
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-emerald-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-sm sm:text-xl font-extrabold text-emerald-700 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.totalCollectedAmount ?? 0)}
               </div>
-              <div className="text-[11px] font-mono text-slate-600 tabular-nums whitespace-nowrap break-keep">
+              <div className="text-[10px] sm:text-[11px] font-mono text-slate-600 tabular-nums whitespace-nowrap truncate">
                 Sisa: {formatRupiah(monitoring?.summary.totalCollectionRemaining ?? 0)}
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-1 sm:col-span-2 lg:col-span-2 xl:col-span-1">
-              <div className="flex items-start justify-between gap-2 min-w-0">
-                <span className="text-xs font-bold text-slate-600">Tidak Masuk Kerja</span>
-                <CalendarOff className="h-4 w-4 text-amber-700 shrink-0" />
+            <div className="col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 shadow-xs">
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold text-slate-600">
+                    <CalendarOff className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-amber-700 shrink-0" />
+                    <span className="truncate">Tidak Masuk Kerja</span>
+                  </div>
+                  <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 truncate">
+                    Libur · Sakit · Izin · Cuti
+                  </div>
+                </div>
+                <div className="font-mono text-base sm:text-xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap shrink-0">
+                  {monitoring?.summary.totalAbsenceReports ?? 0}{' '}
+                  <span className="text-[11px] sm:text-sm font-semibold text-slate-500">catatan</span>
+                </div>
               </div>
-              <div className="font-mono text-lg sm:text-xl font-bold text-slate-950 tabular-nums whitespace-nowrap">
-                {monitoring?.summary.totalAbsenceReports ?? 0} catatan
-              </div>
-              <div className="text-[11px] text-slate-500">Libur · Sakit · Izin · Cuti</div>
             </div>
           </div>
 
           {/* Unified Area & Store Recap Switcher */}
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-xs">
-              <div className="text-xs font-extrabold text-slate-900">
-                Rekapitulasi Wilayah &amp; Toko (Sesuai Filter &amp; Hak Akses):
-              </div>
+          <div className="space-y-3 sm:space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 sm:px-4 sm:py-3 shadow-xs">
               <div className="inline-flex flex-wrap rounded-xl border border-slate-300 bg-slate-50 p-0.5 gap-0.5">
                 <button
                   type="button"
                   onClick={() => setRecapDisplayTab('both')}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
                     recapDisplayTab === 'both'
                       ? 'bg-slate-900 text-white'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  Per Area &amp; Per Toko
+                  Area &amp; Toko
                 </button>
                 <button
                   type="button"
                   onClick={() => setRecapDisplayTab('area')}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
                     recapDisplayTab === 'area'
                       ? 'bg-orange-600 text-white'
                       : 'text-slate-700 hover:bg-white'
@@ -3762,15 +3941,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setRecapDisplayTab('store')}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
                     recapDisplayTab === 'store'
                       ? 'bg-orange-600 text-white'
                       : 'text-slate-700 hover:bg-white'
                   }`}
                 >
-                  Per Toko / Customer ({displayedStoreSummary.length})
+                  Per Toko ({displayedStoreSummary.length})
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={toggleAllMonitoringSections}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0 transition"
+              >
+                {allMonitoringSectionsCollapsed ? (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5 text-orange-600" />
+                    <span>Buka Semua Bagian</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5 text-slate-600" />
+                    <span>Tutup Semua Bagian</span>
+                  </>
+                )}
+              </button>
             </div>
 
             {(recapDisplayTab === 'both' || recapDisplayTab === 'area') && (
@@ -3802,6 +3998,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 transactionTypeFilter={filterTransactionType}
                 viewerRole={currentUser.role}
                 loading={loadingMonitoring}
+                collapsed={collapsedSections.area}
+                onToggleCollapse={() => toggleMonitoringSection('area')}
                 onOpenWaAreaReport={(areaIdForWa) => {
                   setWaInitialRecapMode('area');
                   setWaInitialAreaId(areaIdForWa || filterAreaId);
@@ -3847,6 +4045,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 transactionTypeFilter={filterTransactionType}
                 viewerRole={currentUser.role}
                 loading={loadingMonitoring}
+                collapsed={collapsedSections.store}
+                onToggleCollapse={() => toggleMonitoringSection('store')}
                 onOpenWaStoreReport={(detailMode, storeQuery) => {
                   setWaInitialRecapMode('store');
                   setWaInitialAreaId(filterAreaId);
@@ -3862,28 +4062,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {/* Filter & Export / Purge Bar */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Tanggal Mulai</label>
+          <section className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-xs">
+            <div className="grid grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-5">
+              {/* Baris 1: Tanggal Mulai | Tanggal Akhir */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Tanggal Mulai
+                </label>
                 <input
                   type="date"
                   value={draftStartDate}
                   onChange={(e) => setDraftStartDate(e.target.value)}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Tanggal Akhir</label>
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Tanggal Akhir
+                </label>
                 <input
                   type="date"
                   value={draftEndDate}
                   onChange={(e) => setDraftEndDate(e.target.value)}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Area / Wilayah</label>
+
+              {/* Baris 2: Area / Wilayah | Sub Area / Cakupan */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Area / Wilayah
+                </label>
                 <select
                   value={filterAreaId}
                   onChange={(e) => {
@@ -3903,7 +4112,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }
                     });
                   }}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   <option value="">Semua Area</option>
                   {effectiveAreas.map((a) => (
@@ -3913,35 +4122,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   ))}
                 </select>
               </div>
-              {effectiveSubAreas.length > 0 && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-700">
-                    Sub Area / Cakupan
-                  </label>
-                  <select
-                    value={filterSubAreaId}
-                    onChange={(e) => startFilterTransition(() => setFilterSubAreaId(e.target.value))}
-                    className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                  >
-                    <option value="">
-                      {filterAreaId ? 'Semua Sub Area (Area Terpilih)' : 'Semua Sub Area'}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Sub Area / Cakupan
+                </label>
+                <select
+                  value={filterSubAreaId}
+                  disabled={effectiveSubAreas.length === 0}
+                  onChange={(e) => startFilterTransition(() => setFilterSubAreaId(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
+                >
+                  <option value="">
+                    {effectiveSubAreas.length === 0
+                      ? 'Belum ada Sub Area'
+                      : filterAreaId
+                      ? 'Semua Sub Area (Area)'
+                      : 'Semua Sub Area'}
+                  </option>
+                  {filterSubAreaCandidates.map((sa) => (
+                    <option key={sa.id} value={String(sa.id)}>
+                      {!filterAreaId && sa.areaName ? `${sa.areaName} › ` : ''}
+                      {sa.name}
+                      {!sa.isActive ? ' (Nonaktif)' : ''}
                     </option>
-                    {filterSubAreaCandidates.map((sa) => (
-                      <option key={sa.id} value={String(sa.id)}>
-                        {!filterAreaId && sa.areaName ? `${sa.areaName} › ` : ''}
-                        {sa.name}
-                        {!sa.isActive ? ' (Nonaktif)' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Jenis Laporan</label>
+                  ))}
+                </select>
+              </div>
+
+              {/* Baris 3: Jenis Laporan | Jenis Transaksi (Sell In / Out) */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Jenis Laporan
+                </label>
                 <select
                   value={filterReportType}
                   onChange={(e) => startFilterTransition(() => setFilterReportType(e.target.value))}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   <option value="">Semua Jenis Laporan</option>
                   <option value="attendance">Absensi &amp; Kunjungan</option>
@@ -3956,8 +4172,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <option value="absence">Tidak Masuk Kerja</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700">
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
                   Jenis Transaksi (Sell In / Out)
                 </label>
                 <select
@@ -3967,19 +4183,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       setFilterTransactionType(e.target.value as 'all' | 'sell_in' | 'sell_out')
                     )
                   }
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   <option value="all">Semua (Sell In &amp; Out)</option>
                   <option value="sell_in">Hanya Sell In</option>
                   <option value="sell_out">Hanya Sell Out</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Nama Karyawan</label>
+
+              {/* Baris 4: Nama Karyawan | Leader / Atasan */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Nama Karyawan
+                </label>
                 <select
                   value={filterUserId}
                   onChange={(e) => startFilterTransition(() => setFilterUserId(e.target.value))}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   <option value="">Semua Karyawan</option>
                   {fieldEmployeesList.map((u) => (
@@ -3989,12 +4209,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   ))}
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Leader / Atasan</label>
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Leader / Atasan
+                </label>
                 <select
                   value={filterLeaderId}
                   onChange={(e) => startFilterTransition(() => setFilterLeaderId(e.target.value))}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   <option value="">Semua Tim</option>
                   {filterLeadersList.map((l) => (
@@ -4004,12 +4226,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   ))}
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Status Aktivitas</label>
+
+              {/* Baris 5: Status Aktivitas | Urutkan (Per Karyawan) */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Status Aktivitas
+                </label>
                 <select
                   value={filterStatus}
                   onChange={(e) => startFilterTransition(() => setFilterStatus(e.target.value))}
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   <option value="">Semua Status</option>
                   <option value="Check-In">Check-In</option>
@@ -4035,13 +4261,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <option value="Cuti">Cuti</option>
                 </select>
               </div>
-              <div>
+              <div className="min-w-0">
                 <label
                   htmlFor="monitoring-sort-select"
-                  className="flex items-center gap-1.5 text-xs font-bold text-slate-700"
+                  className="flex items-center gap-1 text-[11px] sm:text-xs font-bold text-slate-700 min-w-0"
                 >
-                  <ArrowUpDown className="h-3.5 w-3.5 text-orange-600 shrink-0" />
-                  <span>Urutkan (Per Karyawan)</span>
+                  <ArrowUpDown className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-orange-600 shrink-0" />
+                  <span className="truncate">Urutkan (Per Karyawan)</span>
                 </label>
                 <select
                   id="monitoring-sort-select"
@@ -4049,7 +4275,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onChange={(e) =>
                     startFilterTransition(() => setSortBy(e.target.value as MonitoringSortBy))
                   }
-                  className="mt-1 w-full min-h-[42px] rounded-xl border border-orange-300 bg-orange-50/40 px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-orange-300 bg-orange-50/40 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                 >
                   {MONITORING_SORT_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -4060,8 +4286,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {/* 4 Storage & Export Buttons */}
-            <div className="mt-4 flex flex-wrap items-center gap-2.5 border-t border-slate-200 pt-4">
+            {/* Compact Action & Export Buttons */}
+            <div
+              className={`mt-3 grid gap-1.5 sm:gap-2 border-t border-slate-200 pt-3 sm:flex sm:flex-wrap sm:items-center ${
+                isSuperAdmin ? 'grid-cols-3' : 'grid-cols-2'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => {
@@ -4072,49 +4302,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setWaInitialStoreSearch('');
                   setShowWaReportModal(true);
                 }}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs sm:text-sm font-extrabold text-white hover:bg-emerald-700 transition"
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap transition"
               >
-                <MessageSquare className="h-4 w-4" />
-                <span>Buat Laporan WA</span>
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  <span className="sm:hidden">Laporan WA</span>
+                  <span className="hidden sm:inline">Buat Laporan WA</span>
+                </span>
               </button>
 
               <button
                 type="button"
                 disabled={exportingExcel}
                 onClick={handleDownloadMonitoringExcel}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-800 px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-emerald-900 disabled:opacity-60 transition"
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-800 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-emerald-900 disabled:opacity-60 whitespace-nowrap transition"
               >
-                <FileSpreadsheet className="h-4 w-4" />
-                <span>{exportingExcel ? 'Menyiapkan Excel...' : 'Unduh Excel (.xlsx)'}</span>
+                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {exportingExcel ? (
+                    'Excel...'
+                  ) : (
+                    <>
+                      <span className="sm:hidden">Excel</span>
+                      <span className="hidden sm:inline">Unduh Excel (.xlsx)</span>
+                    </>
+                  )}
+                </span>
               </button>
 
               <button
                 type="button"
                 onClick={handleDownloadCsv}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-slate-800 transition"
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap transition"
               >
-                <Download className="h-4 w-4 text-amber-400" />
-                <span>Unduh Laporan (CSV)</span>
+                <Download className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span>
+                  <span className="sm:hidden">CSV</span>
+                  <span className="hidden sm:inline">Unduh CSV</span>
+                </span>
               </button>
 
               <button
                 type="button"
                 disabled={zipping}
                 onClick={handleDownloadZip}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-orange-600 px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-orange-700 disabled:opacity-60 transition"
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-orange-600 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-orange-700 disabled:opacity-60 whitespace-nowrap transition"
               >
-                <FolderArchive className="h-4 w-4" />
-                <span>{zipping ? 'Membuat ZIP...' : 'Unduh Semua Foto (ZIP)'}</span>
+                <FolderArchive className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {zipping ? (
+                    'ZIP...'
+                  ) : (
+                    <>
+                      <span className="sm:hidden">Foto ZIP</span>
+                      <span className="hidden sm:inline">Unduh Foto (ZIP)</span>
+                    </>
+                  )}
+                </span>
               </button>
 
               {isSuperAdmin && (
                 <button
                   type="button"
                   onClick={() => setShowPurgeModal(true)}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-red-700 transition sm:ml-auto"
+                  className="col-span-2 sm:col-span-1 inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-red-700 whitespace-nowrap transition sm:ml-auto"
                 >
-                  <Trash2 className="h-4 w-4" />
-                  <span>Hapus Foto &amp; Data Terfilter</span>
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    <span className="sm:hidden">Hapus Data Terfilter</span>
+                    <span className="hidden sm:inline">Hapus Foto &amp; Data Terfilter</span>
+                  </span>
                 </button>
               )}
             </div>
@@ -4154,7 +4411,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ).map((r) => (
                       <tr key={r.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top">
-                          <div className="font-bold text-slate-950">{r.userName}</div>
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={r.userId}
+                              name={r.userName}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
                           <div className="text-xs text-slate-600">
                             {r.employeeCategory || r.userRole}
                             {r.leaderName ? ` · SPV: ${r.leaderName}` : ''}
@@ -4178,7 +4444,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
 
                         <td className="px-3.5 py-3 align-top max-w-[220px]">
-                          <div className="font-bold text-slate-900">{r.clientName}</div>
+                          <div className="font-bold text-slate-900">
+                            <ClickableStoreName
+                              name={r.clientName}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold text-left"
+                            />
+                          </div>
                           {r.notes && (
                             <p className="mt-0.5 text-xs text-slate-600 line-clamp-2">{r.notes}</p>
                           )}
@@ -4302,29 +4576,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </section>
 
           {/* Per-Employee Activity & Omzet Recap */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-950">
-                  Ringkasan Aktivitas &amp; Omzet Per Karyawan
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Menampilkan {displayedEmployeeSummary.length} karyawan · Urutan aktif:{' '}
-                  <strong className="text-slate-900">{getMonitoringSortLabel(sortBy)}</strong>
-                </p>
-              </div>
-              {sortBy !== 'latest' && (
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedSections.employee ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
+            }`}
+          >
+            <div className={`flex items-center justify-between gap-2 ${collapsedSections.employee ? '' : 'mb-3'}`}>
+              <button
+                type="button"
+                onClick={() => toggleMonitoringSection('employee')}
+                aria-expanded={!collapsedSections.employee}
+                className="flex flex-1 min-w-0 items-center justify-between gap-2 text-left group"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                      Ringkasan Aktivitas &amp; Omzet Per Karyawan
+                    </h2>
+                    <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                      · {displayedEmployeeSummary.length} karyawan
+                    </span>
+                  </div>
+                  {!collapsedSections.employee && (
+                    <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                      Urutan aktif:{' '}
+                      <strong className="text-slate-900">{getMonitoringSortLabel(sortBy)}</strong>
+                    </p>
+                  )}
+                </div>
+                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                  <span>{collapsedSections.employee ? 'Buka' : 'Tutup'}</span>
+                  {collapsedSections.employee ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  )}
+                </span>
+              </button>
+              {!collapsedSections.employee && sortBy !== 'latest' && (
                 <button
                   type="button"
                   onClick={() => setSortBy('latest')}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
                 >
-                  <RotateCcw className="h-3.5 w-3.5 text-orange-600" />
-                  <span>Reset Urutan Default</span>
+                  <RotateCcw className="h-3 w-3 text-orange-600" />
+                  <span className="hidden sm:inline">Reset Urutan</span>
+                  <span className="sm:hidden">Reset</span>
                 </button>
               )}
             </div>
 
+            {!collapsedSections.employee && (
             <div className="overflow-x-auto max-h-[380px] overflow-y-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="sticky top-0 z-10 bg-slate-900 text-white whitespace-nowrap">
@@ -4355,7 +4657,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     displayedEmployeeSummary.map((emp) => (
                       <tr key={emp.userId} className="hover:bg-slate-50">
                         <td className="px-3.5 py-2.5 align-top">
-                          <div className="font-bold text-slate-950">{emp.userName}</div>
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={emp.userId}
+                              name={emp.userName}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px]">
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700 whitespace-nowrap">
                               {emp.employeeCategory}
@@ -4407,21 +4718,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </tbody>
               </table>
             </div>
+            )}
           </section>
 
           {/* Structured Daily Reports Monitoring Table */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-950">
-                  Monitoring Laporan Harian (SPG/SPB / SMD / Event)
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Menampilkan {displayedDailyReports.length} laporan terstruktur sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
-                </p>
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedSections.daily ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleMonitoringSection('daily')}
+              aria-expanded={!collapsedSections.daily}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedSections.daily ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                    Monitoring Laporan Harian (SPG/SPB / SMD / Event)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    · {displayedDailyReports.length} laporan
+                  </span>
+                </div>
+                {!collapsedSections.daily && (
+                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                    Laporan terstruktur sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                  </p>
+                )}
               </div>
-            </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedSections.daily ? 'Buka' : 'Tutup'}</span>
+                {collapsedSections.daily ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
 
+            {!collapsedSections.daily && (
+            <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
@@ -4452,7 +4792,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       return (
                       <tr key={dr.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top whitespace-nowrap">
-                          <div className="font-bold text-slate-950">{dr.userName}</div>
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={dr.userId}
+                              name={dr.userName || '-'}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1">
                             <span className="inline-block rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400 whitespace-nowrap shrink-0">
                               {reportTypeLabel(dr.reportType)}
@@ -4483,7 +4832,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
                         <td className="px-3.5 py-3 align-top min-w-[160px] max-w-[220px]">
                           <div className="font-bold text-slate-900">
-                            {dr.reportType === 'event' ? dr.eventName : dr.clientName}
+                            <ClickableStoreName
+                              name={dr.reportType === 'event' ? dr.eventName : dr.clientName}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold text-left"
+                            />
                           </div>
                           <div className="text-xs font-semibold text-orange-700">{dr.visitStatus}</div>
                           {dr.notes && <p className="mt-0.5 text-xs text-slate-600">{dr.notes}</p>}
@@ -4681,21 +5036,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             )}
+            </>
+            )}
           </section>
 
           {/* Sales Representatif Monitoring Table */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-950">
-                  Monitoring Sales Representatif (Penawaran / PO / NOO)
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Menampilkan {displayedSalesRepReports.length} laporan Penawaran Produk, Purchase Order, &amp; Outlet Baru (NOO) · {getMonitoringSortLabel(sortBy)}.
-                </p>
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedSections.salesRep ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleMonitoringSection('salesRep')}
+              aria-expanded={!collapsedSections.salesRep}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedSections.salesRep ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                    Monitoring Sales Representatif (Penawaran / PO / NOO)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    · {displayedSalesRepReports.length} laporan
+                  </span>
+                </div>
+                {!collapsedSections.salesRep && (
+                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                    Penawaran Produk, Purchase Order, &amp; Outlet Baru (NOO) · {getMonitoringSortLabel(sortBy)}.
+                  </p>
+                )}
               </div>
-            </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedSections.salesRep ? 'Buka' : 'Tutup'}</span>
+                {collapsedSections.salesRep ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
 
+            {!collapsedSections.salesRep && (
+            <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
@@ -4722,7 +5107,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ).map((sr) => (
                       <tr key={sr.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top whitespace-nowrap">
-                          <div className="font-bold text-slate-950">{sr.userName}</div>
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={sr.userId}
+                              name={sr.userName || '-'}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1">
                             <span className="inline-block rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400 whitespace-nowrap shrink-0">
                               {sr.subType === 'po'
@@ -4752,7 +5146,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
                         <td className="px-3.5 py-3 align-top min-w-[170px] max-w-[230px]">
                           <div className="font-bold text-slate-900">
-                            {sr.subType === 'noo' ? sr.outletName : sr.clientName}
+                            <ClickableStoreName
+                              name={sr.subType === 'noo' ? sr.outletName : sr.clientName}
+                              customerId={sr.customerId ?? undefined}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold text-left"
+                            />
                           </div>
                           {sr.subType === 'po' && (sr.customerCode || sr.customerAreaName || sr.customerSubAreaName) && (
                             <div className="mt-0.5 flex flex-wrap items-center gap-1">
@@ -4808,10 +5209,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           )}
                           {sr.subType === 'noo' && (
-                            <div className="space-y-0.5">
+                            <div className="space-y-1">
                               {sr.outletAddress && <div>Alamat: {sr.outletAddress}</div>}
                               {sr.outletPhone && <div>HP: {sr.outletPhone}</div>}
                               {sr.outletPotential && <div>Potensi: {sr.outletPotential}</div>}
+                              <div className="pt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+                                {(
+                                  [
+                                    { key: 'formFilled', label: 'Form', checked: Boolean(sr.formFilled) },
+                                    { key: 'ktpCompleted', label: 'KTP', checked: Boolean(sr.ktpCompleted) },
+                                    { key: 'npwpCompleted', label: 'NPWP', checked: Boolean(sr.npwpCompleted) },
+                                    { key: 'siupCompleted', label: 'SIUP', checked: Boolean(sr.siupCompleted) },
+                                  ] as const
+                                ).map((item) =>
+                                  currentUserRank >= 2 ? (
+                                    <label
+                                      key={item.key}
+                                      className={`inline-flex items-center gap-1 cursor-pointer select-none font-bold ${
+                                        item.checked ? 'text-emerald-700' : 'text-slate-500'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={item.checked}
+                                        disabled={updatingNooId === sr.id}
+                                        onChange={(e) =>
+                                          handleUpdateNooRecord(sr.id, { [item.key]: e.target.checked })
+                                        }
+                                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                      />
+                                      <span>{item.label}</span>
+                                    </label>
+                                  ) : (
+                                    <span
+                                      key={item.key}
+                                      className={`font-mono font-bold ${
+                                        item.checked ? 'text-emerald-700' : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {item.label} {item.checked ? '✓' : '—'}
+                                    </span>
+                                  )
+                                )}
+                              </div>
                             </div>
                           )}
                           {sr.fieldNotes && (
@@ -4834,9 +5274,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span className="font-sans text-xs font-extrabold text-blue-900">
                               {sr.offerStatus}
                             </span>
+                          ) : currentUserRank >= 2 ? (
+                            <div className="flex flex-col items-end gap-1 font-sans">
+                              <select
+                                aria-label="Status Pendaftaran NOO"
+                                value={
+                                  sr.registrationStatus === 'telah_disetujui'
+                                    ? 'telah_disetujui'
+                                    : 'sedang_proses_registrasi'
+                                }
+                                disabled={updatingNooId === sr.id}
+                                onChange={(e) =>
+                                  handleUpdateNooRecord(sr.id, {
+                                    registrationStatus: e.target.value as NooRegistrationStatus,
+                                  })
+                                }
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-extrabold focus:outline-none ${
+                                  sr.registrationStatus === 'telah_disetujui'
+                                    ? 'border-emerald-400 bg-emerald-50 text-emerald-900'
+                                    : 'border-amber-400 bg-amber-50 text-amber-900'
+                                }`}
+                              >
+                                {NOO_REGISTRATION_STATUS_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
                           ) : (
-                            <span className="font-sans text-xs font-extrabold text-emerald-700">
-                              Outlet Baru
+                            <span
+                              className={`font-sans text-xs font-extrabold ${
+                                sr.registrationStatus === 'telah_disetujui'
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {
+                                NOO_REGISTRATION_STATUS_LABELS[
+                                  sr.registrationStatus === 'telah_disetujui'
+                                    ? 'telah_disetujui'
+                                    : 'sedang_proses_registrasi'
+                                ]
+                              }
                             </span>
                           )}
                         </td>
@@ -4954,21 +5434,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             )}
+            </>
+            )}
           </section>
 
           {/* Collector Monitoring Table */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-950">
-                  Monitoring Laporan Kolektor (Penagihan Piutang)
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Menampilkan {displayedCollectionReports.length} kunjungan penagihan sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
-                </p>
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedSections.collector ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleMonitoringSection('collector')}
+              aria-expanded={!collapsedSections.collector}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedSections.collector ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                    Monitoring Laporan Kolektor (Penagihan Piutang)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    · {displayedCollectionReports.length} kunjungan
+                  </span>
+                </div>
+                {!collapsedSections.collector && (
+                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                    Kunjungan penagihan sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                  </p>
+                )}
               </div>
-            </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedSections.collector ? 'Buka' : 'Tutup'}</span>
+                {collapsedSections.collector ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
 
+            {!collapsedSections.collector && (
+            <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white whitespace-nowrap">
@@ -4996,7 +5506,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ).map((cr) => (
                       <tr key={cr.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top">
-                          <div className="font-bold text-slate-950">{cr.userName}</div>
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={cr.userId}
+                              name={cr.userName || '-'}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
                           <div className="font-mono text-[11px] text-slate-500">
                             {formatDateTimeWIB(cr.visitedAt)}
                           </div>
@@ -5011,7 +5530,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           )}
                         </td>
                         <td className="px-3.5 py-3 align-top">
-                          <div className="font-bold text-slate-900">{cr.customerName}</div>
+                          <div className="font-bold text-slate-900">
+                            <ClickableStoreName
+                              name={cr.customerName}
+                              customerId={cr.customerId ?? undefined}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold text-left"
+                            />
+                          </div>
                           <div className="font-mono text-xs text-slate-600">{cr.invoiceNumber}</div>
                         </td>
                         <td className="px-3.5 py-3 align-top whitespace-nowrap">
@@ -5169,21 +5697,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             )}
+            </>
+            )}
           </section>
 
           {/* Absence (Libur / Sakit / Izin / Cuti) Monitoring Table */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-950">
-                  Monitoring Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Menampilkan {displayedAbsenceReports.length} catatan tidak masuk kerja sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
-                </p>
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedSections.absence ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleMonitoringSection('absence')}
+              aria-expanded={!collapsedSections.absence}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedSections.absence ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                    Monitoring Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    · {displayedAbsenceReports.length} catatan
+                  </span>
+                </div>
+                {!collapsedSections.absence && (
+                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                    Catatan tidak masuk kerja sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                  </p>
+                )}
               </div>
-            </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedSections.absence ? 'Buka' : 'Tutup'}</span>
+                {collapsedSections.absence ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
 
+            {!collapsedSections.absence && (
+            <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
@@ -5210,7 +5768,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ).map((ab) => (
                       <tr key={ab.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top">
-                          <div className="font-bold text-slate-950">{ab.userName}</div>
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={ab.userId}
+                              name={ab.userName || '-'}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
                           <div className="text-xs text-slate-600">
                             {ab.employeeCategory}
                             {ab.leaderName ? ` · SPV: ${ab.leaderName}` : ''}
@@ -5340,6 +5907,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             )}
+            </>
+            )}
           </section>
         </div>
       )}
@@ -5394,7 +5963,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   const directSubCount = downlineCountByLeader.get(u.id) || 0;
                   return (
                   <tr key={u.id} className="hover:bg-slate-50">
-                    <td className="px-4 py-3 font-bold text-slate-950">{u.fullName}</td>
+                    <td className="px-4 py-3 font-bold text-slate-950">
+                      <ClickableEmployeeName
+                        userId={u.id}
+                        name={u.fullName}
+                        startDate={startDate}
+                        endDate={endDate}
+                        className="font-bold"
+                      />
+                    </td>
                     <td className="px-4 py-3 font-mono text-xs text-slate-700">
                       <div className="font-bold text-slate-950">{u.phone}</div>
                       <div className="text-slate-500">{u.emailAlias}</div>
@@ -6220,7 +6797,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <tr key={c.id} className="hover:bg-slate-50">
                         <td className="px-4 py-3 font-mono font-bold text-slate-950">{c.code}</td>
                         <td className="px-4 py-3">
-                          <div className="font-bold text-slate-900">{c.name}</div>
+                          <div className="font-bold text-slate-900">
+                            <ClickableStoreName
+                              name={c.name}
+                              customerId={c.id}
+                              allTime
+                              className="font-bold text-left"
+                            />
+                          </div>
                           {(c.areaName || c.subAreaName) && (
                             <div className="mt-1 flex flex-wrap items-center gap-1">
                               {c.areaName && (
@@ -6322,7 +6906,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {inv.invoiceNumber}
                         </td>
                         <td className="px-4 py-3 font-semibold text-slate-900">
-                          {inv.customerName}
+                          <ClickableStoreName
+                            name={inv.customerName}
+                            customerId={inv.customerId}
+                            allTime
+                            className="font-semibold text-left"
+                          />
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
                           {formatRupiah(inv.totalAmount)}
@@ -6367,6 +6956,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </section>
         </div>
+      )}
+
+      {/* ==================== TAB: WARUNG / LAPAK / PEMBAKAR (ASM KE ATAS) ==================== */}
+      {activeTab === 'spreading_customers' && currentUserRank >= 3 && (
+        <SpreadingCustomersPanel
+          currentUser={currentUser}
+          areas={effectiveAreas}
+          onOpenPhoto={onOpenPhoto}
+          onFeedback={setFeedback}
+        />
+      )}
+
+      {/* ==================== TAB: OUTLET NOO (VISIBILITAS HIRARKI KETAT) ==================== */}
+      {activeTab === 'noo_outlets' && (
+        <NooOutletsPanel
+          currentUser={currentUser}
+          areas={effectiveAreas}
+          onOpenPhoto={onOpenPhoto}
+          onFeedback={setFeedback}
+        />
       )}
 
       {/* ==================== TAB 4: TARGET PENJUALAN & PENGATURAN ==================== */}
@@ -6756,7 +7365,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-bold text-slate-950">{et.userName}</span>
+                              <ClickableEmployeeName
+                                userId={et.userId}
+                                name={et.userName || '-'}
+                                startDate={startDate}
+                                endDate={endDate}
+                                className="font-bold"
+                              />
                               {et.employeeCategory && (
                                 <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
                                   {et.employeeCategory}

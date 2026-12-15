@@ -41,6 +41,11 @@ export function sortMonitoringRowsByPerson<
       if (diff !== 0) return diff;
       return Number(b.id || 0) - Number(a.id || 0);
     }
+    if (sortBy === 'oldest') {
+      const diff = toMs(getRowTimestamp(a)) - toMs(getRowTimestamp(b));
+      if (diff !== 0) return diff;
+      return Number(a.id || 0) - Number(b.id || 0);
+    }
 
     const aStat = statsByUser.get(Number(a.userId));
     const bStat = statsByUser.get(Number(b.userId));
@@ -143,6 +148,11 @@ export function sortEmployeeSummaryRows(
         a.userId - b.userId
       );
     }
+    if (sortBy === 'oldest') {
+      const timeDiff = toMs(a.latestActivityAt) - toMs(b.latestActivityAt);
+      if (timeDiff !== 0) return timeDiff;
+      return nameCmpAsc || a.userId - b.userId;
+    }
     // latest
     const timeDiff = toMs(b.latestActivityAt) - toMs(a.latestActivityAt);
     if (timeDiff !== 0) return timeDiff;
@@ -231,6 +241,11 @@ export function sortLeaderTeamMembers(
         nameCmpAsc ||
         a.id - b.id
       );
+    }
+    if (sortBy === 'oldest') {
+      const timeDiff = getLeaderMemberLatestMs(a) - getLeaderMemberLatestMs(b);
+      if (timeDiff !== 0) return timeDiff;
+      return nameCmpAsc || a.id - b.id;
     }
     // latest
     const timeDiff = getLeaderMemberLatestMs(b) - getLeaderMemberLatestMs(a);

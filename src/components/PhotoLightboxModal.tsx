@@ -16,10 +16,10 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, o
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-700 bg-white shadow-2xl"
+        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-700 bg-white dark:bg-slate-900 dark:border-slate-800 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-slate-200 bg-slate-900 px-4 py-3 text-white">
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-slate-900 px-4 py-3 text-white">
           <div className="min-w-0">
             <h3 className="truncate text-sm sm:text-base font-bold">{photo.title}</h3>
             {photo.subtitle && (
@@ -47,15 +47,15 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, o
         </div>
 
         {(photo.notes || (photo.lat !== undefined && photo.lng !== undefined)) && (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-4 py-3 text-xs sm:text-sm text-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900 px-4 py-3 text-xs sm:text-sm text-slate-800 dark:text-slate-200">
             <div className="min-w-0 flex-1">
               {photo.notes && (
-                <p className="text-slate-700">
-                  <span className="font-bold text-slate-950">Catatan:</span> {photo.notes}
+                <p className="text-slate-700 dark:text-slate-300">
+                  <span className="font-bold text-slate-950 dark:text-white">Catatan:</span> {photo.notes}
                 </p>
               )}
               {photo.lat !== undefined && photo.lng !== undefined && (
-                <p className="mt-0.5 font-mono text-xs text-slate-600 tabular-nums">
+                <p className="mt-0.5 font-mono text-xs text-slate-600 dark:text-slate-400 tabular-nums">
                   Koordinat: {photo.lat.toFixed(6)}, {photo.lng.toFixed(6)}
                 </p>
               )}

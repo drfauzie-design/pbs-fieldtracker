@@ -23,6 +23,7 @@ import {
   formatWeightKg,
   formatWeightTons,
 } from '../utils/format';
+import { ClickableEmployeeName } from './EntityDrilldownContext';
 
 interface TargetEvaluationPanelProps {
   viewerRole: UserRole;
@@ -346,7 +347,11 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
                 className="rounded-lg border border-red-200 bg-white px-3 py-2 text-xs space-y-1"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-extrabold text-slate-950 truncate">{emp.fullName}</span>
+                  <ClickableEmployeeName
+                    userId={emp.userId}
+                    name={emp.fullName}
+                    className="font-extrabold truncate max-w-full"
+                  />
                   <span className="font-mono font-extrabold text-red-700 tabular-nums shrink-0">
                     {emp.effectivePct}%
                   </span>
@@ -544,7 +549,13 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
                   displayedEmployees.map((emp) => (
                     <tr key={emp.userId} className="hover:bg-slate-50 align-top">
                       <td className="px-3.5 py-3 whitespace-nowrap">
-                        <div className="font-bold text-slate-950">{emp.fullName}</div>
+                        <div className="font-bold text-slate-950">
+                          <ClickableEmployeeName
+                            userId={emp.userId}
+                            name={emp.fullName}
+                            className="font-bold"
+                          />
+                        </div>
                         <div className="text-xs text-slate-600">
                           {emp.employeeCategory}
                           {emp.areaName && emp.areaName !== '-' ? ` · ${emp.areaName}` : ''}

@@ -4,6 +4,7 @@ import {
   Edit3,
   MapPin,
   Plus,
+  Search,
   Send,
   ShoppingBag,
   Store,
@@ -18,6 +19,8 @@ import {
   LightboxPhoto,
   MyTodayResponse,
   Product,
+  SPREADING_PLACE_TYPES,
+  SpreadingPlaceType,
   TransactionType,
   User,
 } from '../types';
@@ -43,6 +46,7 @@ interface SalesLineItem {
   quantity: string;
   unitPrice: string;
   transactionType: TransactionType;
+  searchQuery?: string;
 }
 
 interface ExpenseLineItem {
@@ -116,11 +120,10 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   }>({ open: false, target: 'stay_activity', title: '', label: '' });
 
   // ===== 1. SPG/SPB STAY STATE =====
-  const [stayActivityKind, setStayActivityKind] = useState<'selling' | 'sampling' | 'display'>('selling');
+  const [stayActivityKind, setStayActivityKind] = useState<'selling' | 'sampling' | 'display' | 'spreading'>('selling');
   const [stayOutlet, setStayOutlet] = useState('');
   const [stayNotes, setStayNotes] = useState('');
   const [stayFieldNotes, setStayFieldNotes] = useState('');
-  const [stayProductSearch, setStayProductSearch] = useState('');
   const [stayItems, setStayItems] = useState<SalesLineItem[]>([
     {
       key: 'stay_1',
@@ -129,9 +132,24 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       quantity: '1',
       unitPrice: '',
       transactionType: 'sell_out',
+      searchQuery: '',
     },
   ]);
   const [stayPhotos, setStayPhotos] = useState<StagedPhoto[]>([]);
+
+  // ===== 1B. SPREADING CUSTOMER STATE (WARUNG / LAPAK / PEMBAKAR) =====
+  const [spPlaceType, setSpPlaceType] = useState<SpreadingPlaceType>('Warung');
+  const [spBusinessName, setSpBusinessName] = useState('');
+  const [spOwnerName, setSpOwnerName] = useState('');
+  const [spPhone, setSpPhone] = useState('');
+  const [spAddress, setSpAddress] = useState('');
+  const [spAreaName, setSpAreaName] = useState(user.areaName || '');
+  const [spProductSearch, setSpProductSearch] = useState('');
+  const [spSelectedProductId, setSpSelectedProductId] = useState('');
+  const [spSelectedProducts, setSpSelectedProducts] = useState<string[]>([]);
+  const [spProductsNote, setSpProductsNote] = useState('');
+  const [spNotes, setSpNotes] = useState('');
+  const [spRefreshingGps, setSpRefreshingGps] = useState(false);
 
   // ===== 2. SMD / MOBILE STATE =====
   const [mobClient, setMobClient] = useState('');
@@ -139,7 +157,6 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   const [mobNotes, setMobNotes] = useState('');
   const [mobOfferNotes, setMobOfferNotes] = useState('');
   const [mobFieldNotes, setMobFieldNotes] = useState('');
-  const [mobProductSearch, setMobProductSearch] = useState('');
   const [mobItems, setMobItems] = useState<SalesLineItem[]>([]);
   const [mobPhotos, setMobPhotos] = useState<StagedPhoto[]>([]);
 
@@ -163,8 +180,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     [products]
   );
 
-  const filterProducts = (query: string) => {
-    const q = query.trim().toLowerCase();
+  const filterProducts = (query?: string) => {
+    const q = (query || '').trim().toLowerCase();
     if (!q) return products;
     return products.filter(
       (p) =>
@@ -173,15 +190,6 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         p.category.toLowerCase().includes(q)
     );
   };
-
-  const stayFilteredProducts = useMemo(
-    () => filterProducts(stayProductSearch),
-    [products, stayProductSearch]
-  );
-  const mobFilteredProducts = useMemo(
-    () => filterProducts(mobProductSearch),
-    [products, mobProductSearch]
-  );
 
   const computeLineTotals = (items: SalesLineItem[], lockedTxType?: TransactionType) => {
     let totalQty = 0;
@@ -298,6 +306,20 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     else if (target === 'event_tx') setEvTxPhoto(photo);
   };
 
+  const resetSpreadingFields = () => {
+    setSpPlaceType('Warung');
+    setSpBusinessName('');
+    setSpOwnerName('');
+    setSpPhone('');
+    setSpAddress('');
+    setSpAreaName(user.areaName || '');
+    setSpProductSearch('');
+    setSpSelectedProductId('');
+    setSpSelectedProducts([]);
+    setSpProductsNote('');
+    setSpNotes('');
+  };
+
   const resetAllForms = () => {
     setStayActivityKind('selling');
     setStayOutlet('');
@@ -311,9 +333,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         quantity: '1',
         unitPrice: '',
         transactionType: 'sell_out',
+        searchQuery: '',
       },
     ]);
     setStayPhotos([]);
+    resetSpreadingFields();
     setMobClient('');
     setMobStatus('Selesai');
     setMobNotes('');
@@ -360,6 +384,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       quantity: String(it?.quantity ?? 1),
       unitPrice: it?.unitPrice !== undefined && it?.unitPrice !== null ? String(it.unitPrice) : '',
       transactionType: it?.transactionType === 'sell_in' ? 'sell_in' : 'sell_out',
+      searchQuery: '',
     }));
 
     const mappedActivityPhotos: StagedPhoto[] = safePhotos
@@ -373,7 +398,13 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
 
     if (targetMode === 'spg_stay') {
       const rawNotes = dr.notes || '';
-      if (rawNotes.startsWith('[Sampling / Icip-icip]')) {
+      if (/^\[Laporan Spreading/i.test(rawNotes)) {
+        setStayActivityKind('spreading');
+        const placeMatch = /\[Laporan Spreading\s*·\s*(Warung|Lapak|Pembakar)\]/i.exec(rawNotes);
+        setSpPlaceType((placeMatch?.[1] as SpreadingPlaceType) || 'Warung');
+        setSpBusinessName((dr.clientName || '').replace(/\s*\((Warung|Lapak|Pembakar)\)\s*$/i, '').trim());
+        setStayNotes(rawNotes.replace(/^\[Laporan Spreading[^\]]*\]\s*/i, ''));
+      } else if (rawNotes.startsWith('[Sampling / Icip-icip]')) {
         setStayActivityKind('sampling');
         setStayNotes(rawNotes.replace(/^\[Sampling \/ Icip-icip\]\s*/i, ''));
       } else if (rawNotes.startsWith('[Display & Cek Stok]')) {
@@ -396,6 +427,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 quantity: '1',
                 unitPrice: '',
                 transactionType: 'sell_out',
+                searchQuery: '',
               },
             ]
       );
@@ -531,9 +563,25 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         };
       });
 
-    const isNonSelling = stayActivityKind === 'sampling' || stayActivityKind === 'display';
+    const isSpreading = stayActivityKind === 'spreading';
+    const isNonSelling =
+      stayActivityKind === 'sampling' || stayActivityKind === 'display' || isSpreading;
 
-    if (validItems.length === 0 && !isNonSelling && !stayNotes.trim() && !stayFieldNotes.trim() && stayPhotos.length === 0) {
+    if (isSpreading && spBusinessName.trim().length < 2) {
+      onFeedback({
+        type: 'err',
+        text: 'Untuk Laporan Spreading, Nama Usaha / Kustomer (Warung / Lapak / Pembakar) wajib diisi minimal 2 karakter.',
+      });
+      return;
+    }
+
+    if (
+      validItems.length === 0 &&
+      !isNonSelling &&
+      !stayNotes.trim() &&
+      !stayFieldNotes.trim() &&
+      stayPhotos.length === 0
+    ) {
       onFeedback({
         type: 'err',
         text: 'Mohon isi catatan kegiatan / foto dokumentasi jika laporan tanpa produk terjual (Sampling / Event / Icip-icip Rp 0).',
@@ -546,28 +594,77 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       pos = await refreshPosition().catch(() => null);
     }
 
-    const activityPrefix =
-      stayActivityKind === 'sampling'
-        ? '[Sampling / Icip-icip]'
-        : stayActivityKind === 'display'
-        ? '[Display & Cek Stok]'
-        : '';
-    const finalNotes = [activityPrefix, stayNotes.trim()].filter(Boolean).join(' ');
+    const activityPrefix = isSpreading
+      ? `[Laporan Spreading · ${spPlaceType}]`
+      : stayActivityKind === 'sampling'
+      ? '[Sampling / Icip-icip]'
+      : stayActivityKind === 'display'
+      ? '[Display & Cek Stok]'
+      : '';
+    const finalNotes = [activityPrefix, isSpreading ? spNotes.trim() : '', stayNotes.trim()]
+      .filter(Boolean)
+      .join(' ');
 
-    const labelText =
-      validItems.length > 0
-        ? `Laporan SPG/SPB (${validItems.length} item · ${formatRupiah(stayTotals.totalAmount)})`
-        : `Laporan SPG/SPB: ${stayActivityKind === 'sampling' ? 'Sampling (Icip-icip)' : 'Display / Kegiatan'} (Rp 0)`;
+    const spreadingProductsCombined = [
+      ...spSelectedProducts,
+      spProductsNote.trim(),
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const spreadingOfferSummary = isSpreading
+      ? [
+          `[${spPlaceType}] ${spBusinessName.trim()}`,
+          spOwnerName.trim() ? `Pemilik/PIC: ${spOwnerName.trim()}` : '',
+          spPhone.trim() ? `WA/Kontak: ${spPhone.trim()}` : '',
+          spAddress.trim() ? `Alamat: ${spAddress.trim()}` : '',
+          spreadingProductsCombined ? `Produk: ${spreadingProductsCombined}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : '';
+
+    const resolvedClientName = isSpreading
+      ? `${spBusinessName.trim()} (${spPlaceType})`
+      : stayOutlet.trim() ||
+        (stayActivityKind === 'sampling' ? 'Stand Sampling / Icip-icip' : 'Outlet / Stand SPG/SPB');
+
+    const labelText = isSpreading
+      ? `Laporan Spreading (${spPlaceType}: ${spBusinessName.trim()})`
+      : validItems.length > 0
+      ? `Laporan SPG/SPB (${validItems.length} item · ${formatRupiah(stayTotals.totalAmount)})`
+      : `Laporan SPG/SPB: ${stayActivityKind === 'sampling' ? 'Sampling (Icip-icip)' : 'Display / Kegiatan'} (Rp 0)`;
 
     await dispatchDailyReport(
       {
         reportType: 'spg_stay',
         transactionType: 'sell_out',
-        clientName: stayOutlet.trim() || (stayActivityKind === 'sampling' ? 'Stand Sampling / Icip-icip' : 'Outlet / Stand SPG/SPB'),
+        clientName: resolvedClientName,
+        offerNotes: spreadingOfferSummary,
         notes: finalNotes,
         fieldNotes: stayFieldNotes.trim(),
         items: validItems,
         activityPhotos: stayPhotos,
+        spreadingCustomer: isSpreading
+          ? {
+              businessName: spBusinessName.trim(),
+              placeType: spPlaceType,
+              ownerName: spOwnerName.trim(),
+              phone: spPhone.trim(),
+              address: spAddress.trim(),
+              areaId: user.areaId ?? null,
+              areaName: spAreaName.trim() || user.areaName || '',
+              subAreaId: user.subAreaId ?? null,
+              subAreaName: user.subAreaName || '',
+              lat: pos?.lat ?? null,
+              lng: pos?.lng ?? null,
+              accuracy: pos?.accuracy ?? null,
+              productsText: spreadingProductsCombined,
+              spreadingNotes: [spNotes.trim(), stayNotes.trim(), stayFieldNotes.trim()]
+                .filter(Boolean)
+                .join(' · '),
+            }
+          : undefined,
         lat: pos?.lat ?? null,
         lng: pos?.lng ?? null,
         accuracy: pos?.accuracy ?? null,
@@ -585,9 +682,13 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             quantity: '1',
             unitPrice: '',
             transactionType: 'sell_out',
+            searchQuery: '',
           },
         ]);
         setStayPhotos([]);
+        if (isSpreading) {
+          resetSpreadingFields();
+        }
       }
     );
   };
@@ -728,22 +829,13 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   const renderProductLineRows = (
     items: SalesLineItem[],
     setter: React.Dispatch<React.SetStateAction<SalesLineItem[]>>,
-    filteredList: Product[],
-    searchVal: string,
-    setSearchVal: (v: string) => void,
     options: { allowTransactionSwitch: boolean; defaultTransactionType: TransactionType }
   ) => (
-    <div className="space-y-3">
-      <input
-        type="text"
-        value={searchVal}
-        onChange={(e) => setSearchVal(e.target.value)}
-        placeholder="Filter produk berdasarkan SKU, nama, atau kategori..."
-        className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-950 focus:border-orange-600 focus:bg-white focus:outline-none"
-      />
-
+    <div className="space-y-3 w-full max-w-full min-w-0">
       {items.map((item, idx) => {
         const prod = productMap.get(item.productId);
+        const rowSearch = item.searchQuery || '';
+        const rowFilteredList = filterProducts(rowSearch);
         const qty = Math.max(0, Math.round(Number(item.quantity || 0)));
         const hasPacksConfig = Boolean(prod?.packsPerCarton && prod.packsPerCarton > 0);
         const effectiveUnit: 'pack' | 'ctn' =
@@ -763,10 +855,10 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         return (
           <div
             key={item.key}
-            className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5"
+            className="w-full max-w-full min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:p-3.5 space-y-2.5"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <span className="text-xs font-extrabold text-slate-700">
                   Item Produk #{idx + 1}
                 </span>
@@ -814,29 +906,54 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               <button
                 type="button"
                 onClick={() => setter((prev) => prev.filter((r) => r.key !== item.key))}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-50"
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-bold text-red-700 hover:bg-red-50 shrink-0"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>Hapus</span>
               </button>
             </div>
 
+            <div className="relative w-full max-w-full min-w-0">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={rowSearch}
+                onChange={(e) =>
+                  updateLineItem(setter, item.key, { searchQuery: e.target.value })
+                }
+                placeholder={`Cari produk Item #${idx + 1} (SKU, nama, kategori)...`}
+                className="w-full max-w-full min-w-0 min-h-[38px] rounded-xl border border-slate-300 bg-white pl-8 pr-8 text-xs sm:text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+              />
+              {rowSearch && (
+                <button
+                  type="button"
+                  onClick={() => updateLineItem(setter, item.key, { searchQuery: '' })}
+                  aria-label="Hapus pencarian produk"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
             <select
               value={item.productId}
               onChange={(e) => updateLineItem(setter, item.key, { productId: e.target.value })}
-              className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+              className="w-full max-w-full min-w-0 truncate min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
             >
-              <option value="">-- Pilih Produk ({filteredList.length} tersedia) --</option>
-              {filteredList.map((p) => (
+              <option value="">-- Pilih Produk ({rowFilteredList.length} tersedia) --</option>
+              {prod && !rowFilteredList.some((p) => String(p.id) === String(prod.id)) && (
+                <option value={String(prod.id)}>{prod.name}</option>
+              )}
+              {rowFilteredList.map((p) => (
                 <option key={p.id} value={String(p.id)}>
-                  [{p.sku}] {p.name} — {formatRupiah(p.unitPrice)} / pack
-                  {p.packsPerCarton ? ` (Isi: ${p.packsPerCarton}/ctn)` : ''}
+                  {p.name}
                 </option>
               ))}
             </select>
 
             {prod && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 w-full max-w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px]">
                 {hasPacksConfig ? (
                   <span className="font-bold text-amber-900">
                     Info Kemasan: 1 ctn = {packsPerCarton} pack
@@ -854,9 +971,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700">Satuan</label>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-2.5 w-full max-w-full min-w-0">
+              <div className="min-w-0 max-w-full">
+                <label className="block text-[11px] font-bold text-slate-700 truncate">Satuan</label>
                 <select
                   value={effectiveUnit}
                   disabled={!prod}
@@ -865,7 +982,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                       orderUnit: e.target.value as 'pack' | 'ctn',
                     })
                   }
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-bold text-slate-950 disabled:bg-slate-100"
+                  className="mt-1 w-full max-w-full min-w-0 truncate min-h-[42px] rounded-lg border border-slate-300 bg-white px-2 text-sm font-bold text-slate-950 disabled:bg-slate-100"
                 >
                   <option value="pack">pack</option>
                   <option value="ctn" disabled={!hasPacksConfig}>
@@ -874,8 +991,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 </select>
               </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700">
+              <div className="min-w-0 max-w-full">
+                <label className="block text-[11px] font-bold text-slate-700 truncate">
                   Qty ({effectiveUnit})
                 </label>
                 <input
@@ -884,12 +1001,12 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                   step={1}
                   value={item.quantity}
                   onChange={(e) => updateLineItem(setter, item.key, { quantity: e.target.value })}
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                  className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
                 />
               </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700">
+              <div className="min-w-0 max-w-full">
+                <label className="block text-[11px] font-bold text-slate-700 truncate">
                   Harga / Pack {allowPriceAdjustment ? '(Promo/Edit)' : ''}
                 </label>
                 <input
@@ -898,16 +1015,16 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                   disabled={!allowPriceAdjustment || !prod}
                   value={prod ? item.unitPrice : ''}
                   onChange={(e) => updateLineItem(setter, item.key, { unitPrice: e.target.value })}
-                  className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm font-bold text-slate-950 disabled:bg-slate-100 disabled:text-slate-600 tabular-nums"
+                  className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-sm font-bold text-slate-950 disabled:bg-slate-100 disabled:text-slate-600 tabular-nums"
                 />
               </div>
 
-              <div className="flex flex-col justify-end">
-                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 min-h-[42px] flex flex-col justify-center">
-                  <div className="text-[10px] font-bold text-slate-600">
+              <div className="flex flex-col justify-end min-w-0 max-w-full">
+                <div className="min-w-0 max-w-full overflow-hidden rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 min-h-[42px] flex flex-col justify-center">
+                  <div className="text-[10px] font-bold text-slate-600 truncate">
                     Subtotal {effectiveUnit === 'ctn' && prod ? `(${equivalentPacks} pack)` : 'Item'}
                   </div>
-                  <div className="font-mono text-sm font-extrabold text-orange-700 tabular-nums">
+                  <div className="font-mono text-sm font-extrabold text-orange-700 tabular-nums truncate">
                     {formatRupiah(subtotal)}
                   </div>
                 </div>
@@ -929,13 +1046,14 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
               quantity: '1',
               unitPrice: '',
               transactionType: options.defaultTransactionType,
+              searchQuery: '',
             },
           ])
         }
-        className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-orange-400 bg-orange-50 px-4 py-2 text-xs sm:text-sm font-extrabold text-orange-800 hover:bg-orange-100"
+        className="inline-flex max-w-full min-h-[42px] items-center gap-1.5 rounded-xl border border-orange-400 bg-orange-50 px-4 py-2 text-xs sm:text-sm font-extrabold text-orange-800 hover:bg-orange-100"
       >
-        <Plus className="h-4 w-4" />
-        <span>
+        <Plus className="h-4 w-4 shrink-0" />
+        <span className="truncate">
           Tambah Item Produk
           {options.allowTransactionSwitch
             ? ` (${options.defaultTransactionType === 'sell_in' ? 'Sell In' : 'Sell Out'})`
@@ -946,12 +1064,12 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   );
 
   return (
-    <div ref={formTopRef} className="space-y-5">
+    <div ref={formTopRef} className="w-full max-w-full min-w-0 overflow-x-hidden space-y-5">
       {editingReport && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-400 bg-amber-50 px-4 py-3 text-amber-950 shadow-xs">
-          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-400 bg-amber-50 px-4 py-3 text-amber-950 shadow-xs min-w-0 max-w-full">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold min-w-0">
             <Edit3 className="h-4 w-4 text-orange-600 shrink-0" />
-            <span>
+            <span className="break-words">
               Mode Revisi Laporan:{' '}
               <strong>{editingReport.eventName || editingReport.clientName || 'Laporan Harian'}</strong>{' '}
               — ubah data yang keliru lalu klik <strong>Simpan Revisi</strong>.
@@ -960,7 +1078,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
           <button
             type="button"
             onClick={cancelEditReport}
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-900 hover:bg-amber-100"
+            className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-900 hover:bg-amber-100 shrink-0"
           >
             <X className="h-3.5 w-3.5" />
             <span>Batal Revisi</span>
@@ -969,9 +1087,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       )}
       {/* Mode Selector Header */}
       {!hideModeSelector && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div>
+        <div className="w-full max-w-full min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3 min-w-0">
+            <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-extrabold text-slate-950">
                 Pilih Jenis Laporan Harian
               </h2>
@@ -984,18 +1102,18 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full max-w-full min-w-0">
             <button
               type="button"
               onClick={() => setMode('spg_stay')}
-              className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition ${
+              className={`flex w-full min-w-0 items-center gap-3 rounded-xl border p-3.5 text-left transition ${
                 mode === 'spg_stay'
                   ? 'border-orange-600 bg-orange-600 text-white shadow-sm'
                   : 'border-slate-200 bg-slate-50 text-slate-900 hover:border-orange-400'
               }`}
             >
               <Store className={`h-5 w-5 shrink-0 ${mode === 'spg_stay' ? 'text-amber-300' : 'text-orange-600'}`} />
-              <div>
+              <div className="min-w-0">
                 <div className="text-sm font-extrabold">1. SPG/SPB (Stay / Outlet)</div>
                 <div className={`text-[11px] ${mode === 'spg_stay' ? 'text-orange-100' : 'text-slate-600'}`}>
                   Multi-item produk &amp; multi-foto kegiatan
@@ -1006,14 +1124,14 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             <button
               type="button"
               onClick={() => setMode('spg_mobile')}
-              className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition ${
+              className={`flex w-full min-w-0 items-center gap-3 rounded-xl border p-3.5 text-left transition ${
                 mode === 'spg_mobile'
                   ? 'border-orange-600 bg-orange-600 text-white shadow-sm'
                   : 'border-slate-200 bg-slate-50 text-slate-900 hover:border-orange-400'
               }`}
             >
               <MapPin className={`h-5 w-5 shrink-0 ${mode === 'spg_mobile' ? 'text-amber-300' : 'text-orange-600'}`} />
-              <div>
+              <div className="min-w-0">
                 <div className="text-sm font-extrabold">2. SMD / Lapangan</div>
                 <div className={`text-[11px] ${mode === 'spg_mobile' ? 'text-orange-100' : 'text-slate-600'}`}>
                   Kunjungan, penawaran, penjualan &amp; multi-foto
@@ -1024,14 +1142,14 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             <button
               type="button"
               onClick={() => setMode('event')}
-              className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition ${
+              className={`flex w-full min-w-0 items-center gap-3 rounded-xl border p-3.5 text-left transition ${
                 mode === 'event'
                   ? 'border-orange-600 bg-orange-600 text-white shadow-sm'
                   : 'border-slate-200 bg-slate-50 text-slate-900 hover:border-orange-400'
               }`}
             >
               <CalendarCheck className={`h-5 w-5 shrink-0 ${mode === 'event' ? 'text-amber-300' : 'text-orange-600'}`} />
-              <div>
+              <div className="min-w-0">
                 <div className="text-sm font-extrabold">3. Event</div>
                 <div className={`text-[11px] ${mode === 'event' ? 'text-orange-100' : 'text-slate-600'}`}>
                   Target/realisasi, rincian biaya &amp; evaluasi
@@ -1042,26 +1160,26 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         </div>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 w-full max-w-full min-w-0">
         {/* Main Structured Form */}
-        <div className="lg:col-span-8">
+        <div className="w-full max-w-full min-w-0 lg:col-span-8">
           {/* ========== MODE 1: SPG/SPB STAY ========== */}
           {mode === 'spg_stay' && (
             <form
               onSubmit={handleSubmitStay}
-              className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs space-y-5"
+              className="w-full max-w-full min-w-0 overflow-x-hidden rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs space-y-5"
             >
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
-                <div>
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-lg font-extrabold text-slate-950">
+                    <h3 className="text-base sm:text-lg font-extrabold text-slate-950">
                       Laporan Harian — SPG/SPB (Stay / Outlet)
                     </h3>
                     <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
                       SELL OUT (Otomatis)
                     </span>
                   </div>
-                  <p className="text-xs text-slate-600">
+                  <p className="mt-1 text-xs text-slate-600">
                     Transaksi SPG/SPB otomatis dikunci sebagai <strong>Sell Out</strong>. Catat penjualan multi-produk di outlet/stand beserta dokumentasi multi-foto kegiatan &amp; catatan lapangan.
                   </p>
                 </div>
@@ -1070,80 +1188,346 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 </span>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
+              <div className="w-full max-w-full min-w-0">
+                <label className="block text-xs font-bold text-slate-700 mb-2">
                   Jenis Kegiatan SPG/SPB
                 </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full max-w-full min-w-0">
                   <button
                     type="button"
                     onClick={() => setStayActivityKind('selling')}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl p-3 text-xs font-extrabold border transition ${
+                    className={`flex w-full min-w-0 max-w-full items-center justify-center gap-1 rounded-xl px-2 py-2.5 text-center text-xs font-extrabold border transition ${
                       stayActivityKind === 'selling'
                         ? 'border-orange-600 bg-orange-50 text-orange-950 ring-2 ring-orange-500'
                         : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    <span>Penjualan Stand (Sell Out)</span>
+                    <span className="truncate">Penjualan Stand</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStayActivityKind('spreading')}
+                    className={`flex w-full min-w-0 max-w-full items-center justify-center gap-1 rounded-xl px-2 py-2.5 text-center text-xs font-extrabold border transition ${
+                      stayActivityKind === 'spreading'
+                        ? 'border-emerald-600 bg-emerald-50 text-emerald-950 ring-2 ring-emerald-500'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span className="truncate">Laporan Spreading</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setStayActivityKind('sampling')}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl p-3 text-xs font-extrabold border transition ${
+                    className={`flex w-full min-w-0 max-w-full items-center justify-center gap-1 rounded-xl px-2 py-2.5 text-center text-xs font-extrabold border transition ${
                       stayActivityKind === 'sampling'
                         ? 'border-amber-600 bg-amber-50 text-amber-950 ring-2 ring-amber-500'
                         : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    <span>Event / Sampling (Icip-icip) Rp 0</span>
+                    <span className="truncate">Sampling Rp 0</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setStayActivityKind('display')}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl p-3 text-xs font-extrabold border transition ${
+                    className={`flex w-full min-w-0 max-w-full items-center justify-center gap-1 rounded-xl px-2 py-2.5 text-center text-xs font-extrabold border transition ${
                       stayActivityKind === 'display'
                         ? 'border-blue-600 bg-blue-50 text-blue-950 ring-2 ring-blue-500'
                         : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    <span>Display &amp; Cek Stok Rp 0</span>
+                    <span className="truncate">Display / Cek Stok</span>
                   </button>
                 </div>
               </div>
 
-              {stayActivityKind !== 'selling' && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 flex items-start gap-2.5">
-                  <span className="text-base leading-none">✨</span>
-                  <div>
-                    <strong className="font-extrabold block">
-                      Mode {stayActivityKind === 'sampling' ? 'Event / Sampling (Icip-icip)' : 'Display & Cek Stok'} (Penjualan Rp 0):
-                    </strong>
-                    <span>
-                      Input produk terjual bersifat opsional. Anda dapat langsung mengirim laporan dengan melampirkan foto dokumentasi serta respon konsumen/outlet di catatan lapangan di bawah.
-                    </span>
+              {stayActivityKind === 'spreading' ? (
+                <div className="w-full max-w-full min-w-0 overflow-x-hidden rounded-xl border border-emerald-300 bg-emerald-50/40 p-3.5 sm:p-4 space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200/80 pb-2.5 min-w-0">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-extrabold text-slate-950">
+                        Form Laporan Spreading &amp; Data Kustomer
+                      </h4>
+                      <p className="text-[11px] text-slate-600">
+                        Data Warung, Lapak, atau Pembakar otomatis tersimpan ke database untuk ditindaklanjuti ASM ke atas.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Jenis Tempat: Warung / Lapak / Pembakar */}
+                  <div className="w-full max-w-full min-w-0">
+                    <label className="block text-xs font-bold text-slate-800 mb-1.5">
+                      Jenis Tempat *
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5 sm:gap-2 w-full max-w-full min-w-0">
+                      {SPREADING_PLACE_TYPES.map((pt) => (
+                        <button
+                          key={pt}
+                          type="button"
+                          onClick={() => setSpPlaceType(pt)}
+                          className={`w-full min-w-0 max-w-full min-h-[40px] rounded-xl border px-2 sm:px-3 py-2 text-xs font-extrabold transition truncate ${
+                            spPlaceType === pt
+                              ? 'border-emerald-700 bg-emerald-700 text-white shadow-xs'
+                              : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                          }`}
+                        >
+                          {pt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full max-w-full min-w-0">
+                    <div className="min-w-0 max-w-full">
+                      <label className="block text-xs font-bold text-slate-900">
+                        Nama Usaha / Kustomer ({spPlaceType}) *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={spBusinessName}
+                        onChange={(e) => setSpBusinessName(e.target.value)}
+                        placeholder={
+                          spPlaceType === 'Warung'
+                            ? 'Contoh: Warung Ibu Siti'
+                            : spPlaceType === 'Lapak'
+                            ? 'Contoh: Lapak Sosis Pak Budi'
+                            : 'Contoh: Pembakar Sate Mas Jaya'
+                        }
+                        className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-950 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="min-w-0 max-w-full">
+                      <label className="block text-xs font-bold text-slate-900">
+                        Nama Pemilik / PIC (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        value={spOwnerName}
+                        onChange={(e) => setSpOwnerName(e.target.value)}
+                        placeholder="Contoh: Ibu Siti / Pak Hendra"
+                        className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-950 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full max-w-full min-w-0">
+                    <div className="min-w-0 max-w-full">
+                      <label className="block text-xs font-bold text-slate-900">
+                        Kontak / No. WA (Opsional)
+                      </label>
+                      <input
+                        type="tel"
+                        value={spPhone}
+                        onChange={(e) => setSpPhone(e.target.value)}
+                        placeholder="Contoh: 081234567890"
+                        className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 font-mono text-sm font-medium text-slate-950 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="min-w-0 max-w-full">
+                      <label className="block text-xs font-bold text-slate-900">
+                        Area / Wilayah
+                      </label>
+                      <input
+                        type="text"
+                        value={spAreaName}
+                        onChange={(e) => setSpAreaName(e.target.value)}
+                        placeholder="Contoh: Jakarta Timur"
+                        className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-950 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="w-full max-w-full min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2 min-w-0">
+                      <label className="block text-xs font-bold text-slate-900">
+                        Alamat / Lokasi Usaha
+                      </label>
+                      <button
+                        type="button"
+                        disabled={spRefreshingGps}
+                        onClick={async () => {
+                          setSpRefreshingGps(true);
+                          try {
+                            await refreshPosition();
+                          } catch {
+                            // handled by gps hook
+                          } finally {
+                            setSpRefreshingGps(false);
+                          }
+                        }}
+                        className="inline-flex max-w-full min-w-0 self-start sm:self-auto items-center gap-1 text-left text-[11px] font-bold text-emerald-800 hover:underline disabled:opacity-60"
+                      >
+                        <MapPin className="h-3 w-3 shrink-0" />
+                        <span className="truncate break-all sm:break-normal">
+                          {spRefreshingGps
+                            ? 'Mengambil GPS...'
+                            : gpsPosition
+                            ? `GPS: ${gpsPosition.lat.toFixed(5)}, ${gpsPosition.lng.toFixed(5)}`
+                            : 'Ambil Koordinat GPS'}
+                        </span>
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={spAddress}
+                      onChange={(e) => setSpAddress(e.target.value)}
+                      placeholder="Contoh: Jl. Pasar Minggu No. 12, depan pertigaan..."
+                      className="mt-1 w-full max-w-full min-w-0 min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-950 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Produk Spreading dengan pencarian terisolasi & dropdown nama produk saja */}
+                  <div className="space-y-2 w-full max-w-full min-w-0">
+                    <label className="block text-xs font-bold text-slate-900">
+                      Produk yang Disebar / Ditawarkan / Disampling
+                    </label>
+                    {products.length > 0 && (() => {
+                      const spFilteredProducts = filterProducts(spProductSearch);
+                      const selectedSpProd = productMap.get(spSelectedProductId);
+                      return (
+                        <div className="space-y-2 w-full max-w-full min-w-0">
+                          <div className="relative w-full max-w-full min-w-0">
+                            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                            <input
+                              type="text"
+                              value={spProductSearch}
+                              onChange={(e) => setSpProductSearch(e.target.value)}
+                              placeholder="Cari produk spreading (SKU, nama, kategori)..."
+                              className="w-full max-w-full min-w-0 min-h-[38px] rounded-xl border border-slate-300 bg-white pl-8 pr-8 text-xs sm:text-sm text-slate-950 focus:border-emerald-600 focus:outline-none"
+                            />
+                            {spProductSearch && (
+                              <button
+                                type="button"
+                                onClick={() => setSpProductSearch('')}
+                                aria-label="Hapus pencarian produk spreading"
+                                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex w-full max-w-full min-w-0 items-stretch gap-2">
+                            <select
+                              value={spSelectedProductId}
+                              onChange={(e) => setSpSelectedProductId(e.target.value)}
+                              className="flex-1 w-full max-w-full min-w-0 truncate min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-emerald-600 focus:outline-none"
+                            >
+                              <option value="">
+                                -- Pilih Produk ({spFilteredProducts.length} tersedia) --
+                              </option>
+                              {selectedSpProd &&
+                                !spFilteredProducts.some(
+                                  (p) => String(p.id) === String(selectedSpProd.id)
+                                ) && (
+                                  <option value={String(selectedSpProd.id)}>
+                                    {selectedSpProd.name}
+                                  </option>
+                                )}
+                              {spFilteredProducts.map((p) => (
+                                <option key={p.id} value={String(p.id)}>
+                                  {p.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={!spSelectedProductId}
+                              onClick={() => {
+                                const p = productMap.get(spSelectedProductId);
+                                if (p && !spSelectedProducts.includes(p.name)) {
+                                  setSpSelectedProducts((prev) => [...prev, p.name]);
+                                }
+                                setSpSelectedProductId('');
+                              }}
+                              className="inline-flex min-h-[42px] items-center gap-1 rounded-xl bg-emerald-700 px-3 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              <Plus className="h-3.5 w-3.5 shrink-0" />
+                              <span>Tambah</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {spSelectedProducts.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 w-full max-w-full min-w-0 rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs">
+                        {spSelectedProducts.map((name) => (
+                          <span
+                            key={name}
+                            className="inline-flex max-w-full min-w-0 items-center gap-1 font-semibold text-slate-900"
+                          >
+                            <span className="truncate">{name}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSpSelectedProducts((prev) => prev.filter((x) => x !== name))
+                              }
+                              aria-label={`Hapus ${name}`}
+                              className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-700 shrink-0"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <input
+                      type="text"
+                      value={spProductsNote}
+                      onChange={(e) => setSpProductsNote(e.target.value)}
+                      placeholder="Catatan tambahan produk / sample yang diberikan (opsional)..."
+                      className="w-full max-w-full min-w-0 min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm text-slate-950 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="w-full max-w-full min-w-0">
+                    <label className="block text-xs font-bold text-slate-900">
+                      Catatan Spreading / Respon Pemilik
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={spNotes}
+                      onChange={(e) => setSpNotes(e.target.value)}
+                      placeholder="Contoh: Tertarik coba 1 ctn minggu depan, sudah diberi tester & brosur harga..."
+                      className="mt-1 w-full max-w-full min-w-0 rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-950 focus:border-emerald-600 focus:outline-none"
+                    />
                   </div>
                 </div>
+              ) : (
+                <>
+                  {stayActivityKind !== 'selling' && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+                      <strong className="font-extrabold block">
+                        Mode {stayActivityKind === 'sampling' ? 'Event / Sampling (Icip-icip)' : 'Display & Cek Stok'} (Penjualan Rp 0):
+                      </strong>
+                      <span>
+                        Input produk terjual bersifat opsional. Anda dapat langsung mengirim laporan dengan melampirkan foto dokumentasi serta respon konsumen/outlet di catatan lapangan di bawah.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="w-full max-w-full min-w-0">
+                    <label className="block text-sm font-bold text-slate-900">
+                      Nama Outlet / Lokasi Stand
+                    </label>
+                    <input
+                      type="text"
+                      value={stayOutlet}
+                      onChange={(e) => setStayOutlet(e.target.value)}
+                      placeholder="Contoh: Supermarket Berkah Cabang Timur"
+                      className="mt-1.5 w-full max-w-full min-w-0 min-h-[46px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium text-slate-950 focus:border-orange-600 focus:outline-none"
+                    />
+                  </div>
+                </>
               )}
 
-              <div>
-                <label className="block text-sm font-bold text-slate-900">
-                  Nama Outlet / Lokasi Stand
-                </label>
-                <input
-                  type="text"
-                  value={stayOutlet}
-                  onChange={(e) => setStayOutlet(e.target.value)}
-                  placeholder="Contoh: Supermarket Berkah Cabang Timur"
-                  className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-4 text-sm font-medium text-slate-950 focus:border-orange-600 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <div className="mb-2 flex items-center justify-between">
+              <div className="w-full max-w-full min-w-0">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 min-w-0">
                   <span className="text-sm font-bold text-slate-900">
                     Daftar Produk Terjual (Multi-Item) {stayActivityKind !== 'selling' ? '(Opsional)' : ''}
                   </span>
-                  <span className="font-mono text-xs font-bold text-orange-700">
+                  <span className="font-mono text-xs font-bold text-orange-700 shrink-0">
                     {stayTotals.totalQty} pack
                   </span>
                 </div>
@@ -1152,18 +1536,14 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                     Master produk kosong. Minta Admin menambahkan master produk terlebih dahulu.
                   </div>
                 ) : (
-                  renderProductLineRows(
-                    stayItems,
-                    setStayItems,
-                    stayFilteredProducts,
-                    stayProductSearch,
-                    setStayProductSearch,
-                    { allowTransactionSwitch: false, defaultTransactionType: 'sell_out' }
-                  )
+                  renderProductLineRows(stayItems, setStayItems, {
+                    allowTransactionSwitch: false,
+                    defaultTransactionType: 'sell_out',
+                  })
                 )}
               </div>
 
-              <div className="rounded-xl border border-amber-400 bg-slate-900 p-4 text-white flex flex-wrap items-center justify-between gap-3 overflow-hidden">
+              <div className="w-full max-w-full min-w-0 rounded-xl border border-amber-400 bg-slate-900 p-4 text-white flex flex-wrap items-center justify-between gap-3 overflow-hidden">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-amber-400">
@@ -1205,7 +1585,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 onOpenPhoto={onOpenPhoto}
               />
 
-              <div>
+              <div className="w-full max-w-full min-w-0">
                 <label className="block text-sm font-bold text-slate-900">
                   Catatan Transaksi / Display (Opsional)
                 </label>
@@ -1214,11 +1594,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                   value={stayNotes}
                   onChange={(e) => setStayNotes(e.target.value)}
                   placeholder="Contoh: Stok display aman, promo bundling diminati."
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 p-3 text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1.5 w-full max-w-full min-w-0 rounded-xl border border-slate-300 p-3 text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
                 />
               </div>
 
-              <div className="rounded-xl border border-amber-300 bg-amber-50/40 p-4">
+              <div className="w-full max-w-full min-w-0 rounded-xl border border-amber-300 bg-amber-50/40 p-3.5 sm:p-4">
                 <label className="block text-sm font-extrabold text-slate-900">
                   Catatan Lapangan (Respon Konsumen / Stok Kosong / Kompetitor)
                 </label>
@@ -1227,11 +1607,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                   value={stayFieldNotes}
                   onChange={(e) => setStayFieldNotes(e.target.value)}
                   placeholder="Catat temuan lapangan penting dari outlet hari ini..."
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+                  className="mt-1.5 w-full max-w-full min-w-0 rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
                 />
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="flex flex-col sm:flex-row gap-2.5 w-full max-w-full min-w-0">
                 {editingReport && (
                   <button
                     type="button"
@@ -1264,7 +1644,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
           {mode === 'spg_mobile' && (
             <form
               onSubmit={handleSubmitMobile}
-              className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs space-y-5"
+              className="w-full max-w-full min-w-0 overflow-x-hidden rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs space-y-5"
             >
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
@@ -1415,17 +1795,10 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 )}
 
                 {products.length > 0 &&
-                  renderProductLineRows(
-                    mobItems,
-                    setMobItems,
-                    mobFilteredProducts,
-                    mobProductSearch,
-                    setMobProductSearch,
-                    {
-                      allowTransactionSwitch: canChooseMobileTxType,
-                      defaultTransactionType: canChooseMobileTxType ? mobDefaultTxType : 'sell_out',
-                    }
-                  )}
+                  renderProductLineRows(mobItems, setMobItems, {
+                    allowTransactionSwitch: canChooseMobileTxType,
+                    defaultTransactionType: canChooseMobileTxType ? mobDefaultTxType : 'sell_out',
+                  })}
 
                 {mobTotals.totalQty > 0 && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1542,7 +1915,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
           {mode === 'event' && (
             <form
               onSubmit={handleSubmitEvent}
-              className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xs space-y-5"
+              className="w-full max-w-full min-w-0 overflow-x-hidden rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs space-y-5"
             >
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
                 <div>
@@ -1863,8 +2236,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         </div>
 
         {/* Right Summary Panel */}
-        <div className="space-y-4 lg:col-span-4">
-          <div className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs space-y-3">
+        <div className="w-full max-w-full min-w-0 space-y-4 lg:col-span-4">
+          <div className="w-full max-w-full min-w-0 overflow-hidden rounded-2xl border border-amber-400 bg-white p-4 sm:p-5 shadow-xs space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-950">
                 Akumulasi Penjualan Hari Ini

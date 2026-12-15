@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpDown,
   CalendarRange,
   CheckSquare,
   FileSpreadsheet,
@@ -14,15 +15,19 @@ import {
   AttendanceRecapScopeMode,
   EmployeeCategory,
   getRoleRank,
+  TimeSortOrder,
   UserRole,
 } from '../types';
 import { apiFetch, getAuthToken } from '../utils/api';
 import {
+  detectRollingDatePreset,
   formatDateID,
   formatTimeWIB,
+  getRollingDateRange,
   getTodayDateKeyJakarta,
 } from '../utils/format';
 import { downloadAttendanceRecapExcel } from '../services/excelExport';
+import { ClickableEmployeeName } from './EntityDrilldownContext';
 
 interface AttendanceRecapPanelProps {
   viewerRole: UserRole;
@@ -50,11 +55,39 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
   const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
   const [employeeSearch, setEmployeeSearch] = useState('');
   const [viewMode, setViewMode] = useState<'summary' | 'daily_log'>('summary');
+  const [logSortOrder, setLogSortOrder] = useState<TimeSortOrder>('desc');
 
   const [recap, setRecap] = useState<AttendanceRecapResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const activePreset = useMemo(() => {
+    if (startDate === defaultMonthStart && endDate === todayKey) return 'month';
+    return detectRollingDatePreset(startDate, endDate, false);
+  }, [startDate, endDate, defaultMonthStart, todayKey]);
+
+  const applyRecapPreset = (preset: 'today' | '7d' | '30d' | 'month') => {
+    if (preset === 'month') {
+      setStartDate(defaultMonthStart);
+      setEndDate(todayKey);
+      return;
+    }
+    const r = getRollingDateRange(preset, todayKey);
+    setStartDate(r.startDate);
+    setEndDate(r.endDate);
+  };
+
+  const sortedDailyLogs = useMemo(() => {
+    const logs = [...(recap?.dailyLogs || [])];
+    const dir = logSortOrder === 'asc' ? 1 : -1;
+    logs.sort((a, b) => {
+      const cmp = String(a.dateKey || '').localeCompare(String(b.dateKey || ''));
+      if (cmp !== 0) return cmp * dir;
+      return String(a.fullName || '').localeCompare(String(b.fullName || ''), 'id');
+    });
+    return logs.map((row, idx) => ({ ...row, no: idx + 1 }));
+  }, [recap?.dailyLogs, logSortOrder]);
 
   const effectiveUserIdsParam = useMemo(() => {
     if (scopeMode === 'single') {
@@ -246,6 +279,44 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
 
       {/* Filters & Employee Scope Controls */}
       <div className="border-b border-slate-200 bg-slate-50/70 px-4 py-4 sm:px-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'today', label: 'Hari Ini' },
+                { id: '7d', label: '7 Hari' },
+                { id: '30d', label: '30 Hari' },
+                { id: 'month', label: 'Bulan Ini' },
+              ] as const
+            ).map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => applyRecapPreset(p.id)}
+                className={`min-h-[30px] rounded-lg px-2.5 py-1 text-[11px] font-bold transition whitespace-nowrap ${
+                  activePreset === p.id
+                    ? 'bg-slate-900 text-white'
+                    : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <div className="inline-flex items-center gap-1.5">
+            <ArrowUpDown className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+            <select
+              aria-label="Urutkan Log Harian"
+              value={logSortOrder}
+              onChange={(e) => setLogSortOrder(e.target.value as TimeSortOrder)}
+              className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold text-slate-800 focus:border-orange-600 focus:outline-none"
+            >
+              <option value="desc">Log: Terbaru ke Terlama</option>
+              <option value="asc">Log: Terlama ke Terbaru</option>
+            </select>
+          </div>
+        </div>
+
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label className="block text-xs font-bold text-slate-700">Tanggal Mulai</label>
@@ -556,7 +627,14 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
                           {row.no}
                         </td>
                         <td className="px-3 py-2.5 font-bold text-slate-950 whitespace-nowrap">
-                          {row.fullName}
+                          <ClickableEmployeeName
+                            userId={row.userId}
+                            name={row.fullName}
+                            startDate={startDate}
+                            endDate={endDate}
+                            sortOrder={logSortOrder}
+                            className="font-bold"
+                          />
                         </td>
                         <td className="px-3 py-2.5 text-slate-700 whitespace-nowrap">
                           {row.employeeCategory || row.role}
@@ -628,14 +706,14 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white">
-                    {!recap?.dailyLogs.length ? (
+                    {!sortedDailyLogs.length ? (
                       <tr>
                         <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
                           Tidak ada rincian log harian untuk ditampilkan.
                         </td>
                       </tr>
                     ) : (
-                      recap.dailyLogs.map((log) => (
+                      sortedDailyLogs.map((log) => (
                         <tr key={`${log.userId}-${log.dateKey}`} className="hover:bg-slate-50">
                           <td className="px-3 py-2 font-mono text-xs text-slate-600 tabular-nums">
                             {log.no}
@@ -644,7 +722,14 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
                             {formatDateID(log.dateKey)}
                           </td>
                           <td className="px-3 py-2 font-bold text-slate-950 whitespace-nowrap">
-                            {log.fullName}
+                            <ClickableEmployeeName
+                              userId={log.userId}
+                              name={log.fullName}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={logSortOrder}
+                              className="font-bold"
+                            />
                           </td>
                           <td className="px-3 py-2 text-slate-700 whitespace-nowrap">
                             {log.employeeCategory || log.role}

@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -11,9 +13,19 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  html.dark {
+    color-scheme: dark;
+  }
+
   body {
     background-color: #f8fafc;
     color: #0f172a;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  html.dark body {
+    background-color: #0b0f19;
+    color: #f1f5f9;
   }
 }
 
@@ -33,3 +45,238 @@
   border: 1px solid #e2e8f0;
   box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.16);
 }
+
+/* ==================== DARK MODE ENHANCEMENTS ==================== */
+html.dark .leaflet-container {
+  background-color: #0b0f19;
+}
+
+html.dark .leaflet-tile {
+  filter: brightness(0.72) invert(1) contrast(2.6) hue-rotate(205deg) saturate(0.35);
+}
+
+html.dark .leaflet-popup-content-wrapper {
+  background-color: #0f172a;
+  color: #f1f5f9;
+  border-color: #334155;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.65);
+}
+
+html.dark .leaflet-popup-tip {
+  background-color: #0f172a;
+}
+
+/* Dark mode inputs, dropdowns, and date pickers readability */
+html.dark input[type="text"],
+html.dark input[type="password"],
+html.dark input[type="number"],
+html.dark input[type="date"],
+html.dark input[type="time"],
+html.dark input[type="search"],
+html.dark select,
+html.dark textarea {
+  background-color: #111827;
+  border-color: #334155;
+  color: #f8fafc;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #64748b;
+}
+
+html.dark select option {
+  background-color: #0f172a;
+  color: #f8fafc;
+}
+
+/* Dark mode scrollbars */
+html.dark ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #0b0f19;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* ==================== GLOBAL DARK MODE PALETTE & SURFACES ==================== */
+html.dark .bg-white {
+  background-color: #111827;
+}
+
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/60,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-50\/80,
+html.dark .bg-slate-50\/90 {
+  background-color: #0b0f19;
+}
+
+html.dark .bg-slate-100 {
+  background-color: #182235;
+}
+
+html.dark .border-slate-200,
+html.dark .border-slate-100 {
+  border-color: #1e293b;
+}
+
+html.dark .border-slate-300 {
+  border-color: #334155;
+}
+
+html.dark .text-slate-950,
+html.dark .text-slate-900 {
+  color: #f8fafc;
+}
+
+html.dark .text-slate-800,
+html.dark .text-slate-700 {
+  color: #cbd5e1;
+}
+
+html.dark .text-slate-600 {
+  color: #94a3b8;
+}
+
+html.dark .text-slate-500 {
+  color: #64748b;
+}
+
+html.dark .hover\:bg-slate-50:hover,
+html.dark .hover\:bg-slate-100:hover {
+  background-color: #182235;
+}
+
+html.dark .hover\:bg-slate-200:hover {
+  background-color: #1e293b;
+}
+
+html.dark .hover\:text-slate-950:hover,
+html.dark .hover\:text-slate-900:hover {
+  color: #ffffff;
+}
+
+/* Status Cards & Badges in Dark Mode (High Contrast) */
+html.dark .bg-amber-50,
+html.dark .bg-amber-50\/40,
+html.dark .bg-amber-50\/50,
+html.dark .bg-amber-50\/60,
+html.dark .bg-amber-100 {
+  background-color: rgba(146, 64, 14, 0.35) !important;
+}
+html.dark .border-amber-300,
+html.dark .border-amber-200,
+html.dark .border-amber-400 {
+  border-color: rgba(245, 158, 11, 0.6) !important;
+}
+html.dark .text-amber-800,
+html.dark .text-amber-900,
+html.dark .text-amber-950,
+html.dark .text-amber-700 {
+  color: #fde047 !important;
+}
+
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/40,
+html.dark .bg-emerald-50\/50,
+html.dark .bg-emerald-50\/60,
+html.dark .bg-emerald-100 {
+  background-color: rgba(6, 95, 70, 0.35) !important;
+}
+html.dark .border-emerald-300,
+html.dark .border-emerald-200,
+html.dark .border-emerald-600 {
+  border-color: rgba(16, 185, 129, 0.6) !important;
+}
+html.dark .text-emerald-700,
+html.dark .text-emerald-800,
+html.dark .text-emerald-900,
+html.dark .text-emerald-950 {
+  color: #34d399 !important;
+}
+
+html.dark .bg-red-50,
+html.dark .bg-red-50\/40,
+html.dark .bg-red-50\/50,
+html.dark .bg-red-50\/60,
+html.dark .bg-red-100 {
+  background-color: rgba(153, 27, 27, 0.35) !important;
+}
+html.dark .border-red-300,
+html.dark .border-red-200 {
+  border-color: rgba(239, 68, 68, 0.6) !important;
+}
+html.dark .text-red-700,
+html.dark .text-red-800,
+html.dark .text-red-900,
+html.dark .text-red-950 {
+  color: #fca5a5 !important;
+}
+
+html.dark .bg-blue-50,
+html.dark .bg-blue-50\/40,
+html.dark .bg-blue-50\/50,
+html.dark .bg-blue-50\/60,
+html.dark .bg-blue-100 {
+  background-color: rgba(30, 64, 175, 0.35) !important;
+}
+html.dark .border-blue-300,
+html.dark .border-blue-200 {
+  border-color: rgba(59, 130, 246, 0.6) !important;
+}
+html.dark .text-blue-700,
+html.dark .text-blue-800,
+html.dark .text-blue-900,
+html.dark .text-blue-950 {
+  color: #93c5fd !important;
+}
+
+/* Active segmented buttons and dividers in dark mode */
+html.dark .rounded-lg.bg-slate-100,
+html.dark .rounded-xl.bg-slate-100,
+html.dark .rounded-lg.bg-slate-200\/70 {
+  background-color: #151d2f;
+  border: 1px solid #1e293b;
+}
+
+html.dark .rounded-lg.bg-slate-100 button.bg-white,
+html.dark .rounded-lg.bg-slate-200\/70 button.bg-slate-900,
+html.dark .rounded-xl.bg-slate-100 button.bg-slate-900 {
+  background-color: #ea580c !important;
+  color: #ffffff !important;
+}
+
+html.dark table thead {
+  background-color: #151d2f;
+}
+
+html.dark table th {
+  border-color: #1e293b;
+  color: #cbd5e1;
+}
+
+html.dark table td {
+  border-color: #1e293b;
+}
+
+html.dark table tbody tr:hover {
+  background-color: rgba(30, 41, 59, 0.4);
+}
+
+html.dark .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
+html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #1e293b;
+}
+
+

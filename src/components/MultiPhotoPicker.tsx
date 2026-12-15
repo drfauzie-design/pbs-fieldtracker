@@ -69,8 +69,8 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
   };
 
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="w-full max-w-full min-w-0 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
         <label className="block text-sm font-bold text-slate-900">
           {label}{' '}
           <span className="font-mono text-xs font-semibold text-slate-500">
@@ -129,23 +129,23 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
       />
 
       {photos.length < maxPhotos && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full max-w-full min-w-0">
           <button
             type="button"
             onClick={onOpenCamera}
-            className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border-2 border-dashed border-orange-400 bg-orange-50/60 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-orange-800 hover:bg-orange-100/70 transition"
+            className="flex w-full min-w-0 max-w-full min-h-[46px] items-center justify-center gap-2 rounded-xl border-2 border-dashed border-orange-400 bg-orange-50/60 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-orange-800 hover:bg-orange-100/70 transition"
           >
-            <Camera className="h-4 w-4 text-orange-600" />
-            <span>Ambil Foto Kamera</span>
+            <Camera className="h-4 w-4 shrink-0 text-orange-600" />
+            <span className="truncate">Ambil Foto Kamera</span>
           </button>
           <button
             type="button"
             disabled={processing}
             onClick={() => fileInputRef.current?.click()}
-            className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60 transition"
+            className="flex w-full min-w-0 max-w-full min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60 transition"
           >
-            <ImagePlus className="h-4 w-4 text-slate-700" />
-            <span>{processing ? 'Memberi Stempel...' : 'Upload Multi-Foto (File)'}</span>
+            <ImagePlus className="h-4 w-4 shrink-0 text-slate-700" />
+            <span className="truncate">{processing ? 'Memberi Stempel...' : 'Upload Multi-Foto (File)'}</span>
           </button>
         </div>
       )}

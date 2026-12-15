@@ -3,6 +3,8 @@ import {
   ArrowUpDown,
   Building2,
   CalendarClock,
+  ChevronDown,
+  ChevronUp,
   CreditCard,
   Download,
   FileSpreadsheet,
@@ -32,6 +34,7 @@ import {
   formatWeightTons,
 } from '../utils/format';
 import { formatWaQtyText } from '../utils/whatsappReport';
+import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownContext';
 
 interface StoreRecapSectionProps {
   storeSummary: StoreRecapSummaryItem[];
@@ -54,6 +57,8 @@ interface StoreRecapSectionProps {
   onOpenWaStoreReport?: (detailMode?: WhatsAppStoreDetailMode, storeQuery?: string) => void;
   onDownloadStoreCsv?: (stores: StoreRecapSummaryItem[]) => void;
   onDownloadExcel?: () => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }
 
 function paymentStatusBadgeClass(status: string): string {
@@ -93,7 +98,18 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
   onOpenWaStoreReport,
   onDownloadStoreCsv,
   onDownloadExcel,
+  collapsed,
+  onToggleCollapse,
 }) => {
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const isCollapsed = collapsed !== undefined ? collapsed : internalCollapsed;
+  const handleToggleCollapse = () => {
+    if (onToggleCollapse) {
+      onToggleCollapse();
+    } else {
+      setInternalCollapsed((v) => !v);
+    }
+  };
   const canSwitchAreaFilter = viewerRole !== 'Leader/SPV' && viewerRole !== 'Karyawan';
   const [viewMode, setViewMode] = useState<'table' | 'detail'>('table');
   const [focusedStoreKey, setFocusedStoreKey] = useState<string>('');
@@ -181,95 +197,120 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
   return (
     <section className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3.5 sm:px-5">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <Store className="h-5 w-5 text-orange-600 shrink-0" />
-            <h3 className="text-sm sm:text-base font-extrabold text-slate-950">
-              Rekap Per Toko / Customer / Outlet
-            </h3>
-            <span className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 whitespace-nowrap">
-              {storeSummary.length} toko
-            </span>
+      <div
+        className={`flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-3.5 py-2.5 sm:px-5 sm:py-3.5 ${
+          isCollapsed ? '' : 'border-b border-slate-200'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={handleToggleCollapse}
+          aria-expanded={!isCollapsed}
+          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left group"
+        >
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <Store className="h-4 w-4 sm:h-5 sm:w-5 text-orange-600 shrink-0" />
+              <h3 className="text-xs sm:text-base font-extrabold text-slate-950 truncate">
+                Rekap Per Toko / Customer / Outlet
+              </h3>
+              <span className="text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                · {storeSummary.length} toko
+              </span>
+            </div>
+            {!isCollapsed && (
+              <p className="mt-0.5 text-[11px] sm:text-xs text-slate-600">
+                Periode {periodStr} ({totalDays} hari) · Kunjungan &amp; Tim Penangan, Penjualan Sell In/Out, Tonase, serta Penagihan &amp; Piutang
+              </p>
+            )}
           </div>
-          <p className="mt-0.5 text-xs text-slate-600">
-            Periode {periodStr} ({totalDays} hari) · Kunjungan &amp; Tim Penangan, Penjualan Sell In/Out, Tonase, serta Penagihan &amp; Piutang
-          </p>
-        </div>
+          <span className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 group-hover:bg-slate-100 whitespace-nowrap shrink-0">
+            <span>{isCollapsed ? 'Buka' : 'Tutup'}</span>
+            {isCollapsed ? (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-600" />
+            ) : (
+              <ChevronUp className="h-3.5 w-3.5 text-slate-600" />
+            )}
+          </span>
+        </button>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* View mode toggle */}
-          <div className="inline-flex rounded-xl border border-slate-300 bg-white p-0.5">
-            <button
-              type="button"
-              onClick={() => setViewMode('table')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
-                viewMode === 'table'
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              Ringkasan Semua Toko
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('detail')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
-                viewMode === 'detail'
-                  ? 'bg-orange-600 text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              Detail Per Toko
-            </button>
+        {!isCollapsed && (
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
+            {/* View mode toggle */}
+            <div className="inline-flex rounded-xl border border-slate-300 bg-white p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                className={`rounded-lg px-2.5 py-1 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                  viewMode === 'table'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                Semua Toko
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('detail')}
+                className={`rounded-lg px-2.5 py-1 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                  viewMode === 'detail'
+                    ? 'bg-orange-600 text-white'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                Detail Toko
+              </button>
+            </div>
+
+            {onOpenWaStoreReport && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenWaStoreReport(
+                    viewMode === 'detail' ? 'detail' : 'summary',
+                    viewMode === 'detail' && focusedStore
+                      ? focusedStore.storeName
+                      : storeSearch.trim() || undefined
+                  )
+                }
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-xl bg-emerald-600 px-2.5 py-1 text-[11px] sm:text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>WA Toko</span>
+              </button>
+            )}
+
+            {onDownloadStoreCsv && storeSummary.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onDownloadStoreCsv(storeSummary)}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5 text-orange-600" />
+                <span>CSV</span>
+              </button>
+            )}
+
+            {onDownloadExcel && (
+              <button
+                type="button"
+                onClick={onDownloadExcel}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-xl bg-emerald-800 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-white hover:bg-emerald-900 whitespace-nowrap"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>Excel</span>
+              </button>
+            )}
           </div>
-
-          {onOpenWaStoreReport && (
-            <button
-              type="button"
-              onClick={() =>
-                onOpenWaStoreReport(
-                  viewMode === 'detail' ? 'detail' : 'summary',
-                  viewMode === 'detail' && focusedStore
-                    ? focusedStore.storeName
-                    : storeSearch.trim() || undefined
-                )
-              }
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap"
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Laporan WA Per Toko</span>
-            </button>
-          )}
-
-          {onDownloadStoreCsv && storeSummary.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onDownloadStoreCsv(storeSummary)}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
-            >
-              <Download className="h-3.5 w-3.5 text-orange-600" />
-              <span>CSV Toko</span>
-            </button>
-          )}
-
-          {onDownloadExcel && (
-            <button
-              type="button"
-              onClick={onDownloadExcel}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-emerald-800 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-900 whitespace-nowrap"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              <span>Excel (.xlsx)</span>
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Filter & Sort Controls */}
-      <div className="border-b border-slate-200 bg-white px-4 py-3 sm:px-5">
+      {!isCollapsed && (
+      <>
+      <div className="border-b border-slate-200 bg-white px-3.5 py-2.5 sm:px-5 sm:py-3">
         <div
-          className={`grid grid-cols-1 gap-2.5 sm:grid-cols-2 ${
+          className={`grid grid-cols-2 gap-2 sm:gap-2.5 ${
             canSwitchAreaFilter && onSelectSubAreaId && subAreas.length > 0
               ? 'lg:grid-cols-4'
               : 'lg:grid-cols-3'
@@ -491,7 +532,13 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
                           <td className="px-3.5 py-3 align-top max-w-[260px]">
                             <div className="flex flex-wrap items-center gap-1.5 font-extrabold text-slate-950">
                               <Building2 className="h-3.5 w-3.5 text-orange-600 shrink-0" />
-                              <span className="break-words">{st.storeName}</span>
+                              <ClickableStoreName
+                                name={st.storeName}
+                                customerId={st.customerId}
+                                startDate={startDate}
+                                endDate={endDate}
+                                className="font-extrabold text-left break-words"
+                              />
                               {st.customerCode && (
                                 <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700 whitespace-nowrap">
                                   {st.customerCode}
@@ -517,15 +564,28 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
                             </div>
                             <div className="mt-1 text-[11px] text-slate-700 leading-snug">
                               <span className="font-bold text-slate-800">Tim: </span>
-                              {st.handledByUsers.length > 0
-                                ? st.handledByUsers
-                                    .slice(0, 3)
-                                    .map((u) => `${u.fullName} (${u.employeeCategory})`)
-                                    .join(', ') +
-                                  (st.handledByUsers.length > 3
-                                    ? ` +${st.handledByUsers.length - 3} lainnya`
-                                    : '')
-                                : '-'}
+                              {st.handledByUsers.length > 0 ? (
+                                <>
+                                  {st.handledByUsers.slice(0, 3).map((u, uIdx) => (
+                                    <React.Fragment key={u.userId}>
+                                      {uIdx > 0 && ', '}
+                                      <ClickableEmployeeName
+                                        userId={u.userId}
+                                        name={u.fullName}
+                                        startDate={startDate}
+                                        endDate={endDate}
+                                        className="text-[11px] font-semibold"
+                                      />{' '}
+                                      <span className="text-slate-500">({u.employeeCategory})</span>
+                                    </React.Fragment>
+                                  ))}
+                                  {st.handledByUsers.length > 3 && (
+                                    <span> +{st.handledByUsers.length - 3} lainnya</span>
+                                  )}
+                                </>
+                              ) : (
+                                '-'
+                              )}
                             </div>
                           </td>
 
@@ -668,7 +728,13 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
                         <div className="flex flex-wrap items-center gap-2">
                           <Building2 className="h-5 w-5 text-orange-600 shrink-0" />
                           <h4 className="text-base sm:text-lg font-extrabold text-slate-950">
-                            {focusedStore.storeName}
+                            <ClickableStoreName
+                              name={focusedStore.storeName}
+                              customerId={focusedStore.customerId}
+                              startDate={startDate}
+                              endDate={endDate}
+                              className="text-base sm:text-lg font-extrabold"
+                            />
                           </h4>
                           {focusedStore.customerCode && (
                             <span className="rounded bg-slate-200 px-2 py-0.5 font-mono text-xs font-bold text-slate-800 whitespace-nowrap">
@@ -749,7 +815,14 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
                             <ul className="space-y-0.5 text-[11px] text-slate-700 max-h-24 overflow-y-auto">
                               {focusedStore.handledByUsers.map((u) => (
                                 <li key={u.userId} className="truncate">
-                                  • <span className="font-semibold text-slate-900">{u.fullName}</span>{' '}
+                                  •{' '}
+                                  <ClickableEmployeeName
+                                    userId={u.userId}
+                                    name={u.fullName}
+                                    startDate={startDate}
+                                    endDate={endDate}
+                                    className="text-[11px] font-semibold"
+                                  />{' '}
                                   <span className="text-slate-500">({u.employeeCategory})</span>
                                 </li>
                               ))}
@@ -892,6 +965,8 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
           </>
         )}
       </div>
+      </>
+      )}
     </section>
   );
 };

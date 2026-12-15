@@ -355,3 +355,67 @@ export function detectQuickPeriodMode(
   }
   return 'custom';
 }
+
+export function getRollingDateRange(
+  preset: 'today' | '7d' | '30d' | 'all',
+  refDateKey?: string
+): { startDate: string; endDate: string; allTime: boolean } {
+  if (preset === 'all') {
+    return { startDate: '', endDate: '', allTime: true };
+  }
+  const ref =
+    refDateKey && /^\d{4}-\d{2}-\d{2}$/.test(refDateKey)
+      ? refDateKey
+      : getTodayDateKeyJakarta();
+  if (preset === 'today') {
+    return { startDate: ref, endDate: ref, allTime: false };
+  }
+  const [yStr, mStr, dStr] = ref.split('-');
+  const dt = new Date(Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr)));
+  const offsetDays = preset === '7d' ? 6 : 29;
+  dt.setUTCDate(dt.getUTCDate() - offsetDays);
+  const startDate = dt.toISOString().slice(0, 10);
+  return { startDate, endDate: ref, allTime: false };
+}
+
+export function detectRollingDatePreset(
+  startDate: string,
+  endDate: string,
+  allTime?: boolean,
+  refDateKey?: string
+): 'today' | '7d' | '30d' | 'all' | 'custom' {
+  if (allTime || (!startDate && !endDate)) return 'all';
+  for (const preset of ['today', '7d', '30d'] as const) {
+    const r = getRollingDateRange(preset, refDateKey);
+    if (r.startDate === startDate && r.endDate === (endDate || startDate)) {
+      return preset;
+    }
+  }
+  return 'custom';
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+

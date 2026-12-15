@@ -3,9 +3,13 @@ import { downloadMonitoringExcel } from '../services/excelExport';
 import {
   AlertTriangle,
   ArrowUpDown,
+  Bell,
+  Calendar,
   CalendarOff,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   Clock,
   ExternalLink,
@@ -18,6 +22,7 @@ import {
   Receipt,
   RefreshCw,
   ShoppingCart,
+  Store,
   Target,
   Users,
   WifiOff,
@@ -27,7 +32,9 @@ import { useOfflineQueue } from '../hooks/useOfflineQueue';
 import {
   Announcement,
   DailyReportType,
+  DateRangePreset,
   EmployeeCategory,
+  EmployeeTasksResponse,
   LeaderEmployeeTarget,
   LeaderTeamMember,
   LightboxPhoto,
@@ -35,12 +42,15 @@ import {
   MONITORING_SORT_OPTIONS,
   MonitoringSortBy,
   MyTodayResponse,
+  NOO_REGISTRATION_STATUS_LABELS,
   Product,
   TargetsProgress,
+  TimeSortOrder,
   User,
 } from '../types';
 import { apiFetch, getAuthToken } from '../utils/api';
 import {
+  detectRollingDatePreset,
   formatDateID,
   formatDateTimeWIB,
   formatLineItemQtyText,
@@ -50,6 +60,7 @@ import {
   formatTimeWIB,
   formatWeightKg,
   formatWeightTons,
+  getRollingDateRange,
   getTodayDateKeyJakarta,
 } from '../utils/format';
 import { sortLeaderTeamMembers } from '../utils/monitoringSort';
@@ -60,7 +71,10 @@ import { AttendanceRecapPanel } from './AttendanceRecapPanel';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { CollectorReportPanel } from './CollectorReportPanel';
 import { DailyReportPanels } from './DailyReportPanels';
+import { EmployeeTasksPanel } from './EmployeeTasksPanel';
+import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownContext';
 import { LeaderTargetsPanel } from './LeaderTargetsPanel';
+import { NooOutletsPanel } from './NooOutletsPanel';
 import { SalesRepPanel } from './SalesRepPanel';
 import { TargetEvaluationPanel } from './TargetEvaluationPanel';
 import { WhatsAppReportPanel } from './WhatsAppReportPanel';
@@ -73,7 +87,7 @@ interface FieldWorkspaceProps {
   onAttendanceRecorded?: () => void;
 }
 
-type FieldTab = 'home' | 'report' | 'absence' | 'team' | 'history';
+type FieldTab = 'home' | 'report' | 'tasks' | 'noo' | 'absence' | 'team' | 'history';
 
 function reportTypeLabel(rt: DailyReportType): string {
   if (rt === 'spg_stay') return 'SPG/SPB';
@@ -112,8 +126,65 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   const [teamExportEnd, setTeamExportEnd] = useState(() => getTodayDateKeyJakarta());
   const [exportingTeamExcel, setExportingTeamExcel] = useState(false);
   const [showWaReportModal, setShowWaReportModal] = useState(false);
+  const [collapsedHistory, setCollapsedHistory] = useState<{
+    visits: boolean;
+    sales: boolean;
+    salesRep: boolean;
+    daily: boolean;
+    collector: boolean;
+    absence: boolean;
+  }>({
+    visits: false,
+    sales: false,
+    salesRep: false,
+    daily: false,
+    collector: false,
+    absence: false,
+  });
+
+  const toggleHistorySection = useCallback(
+    (key: 'visits' | 'sales' | 'salesRep' | 'daily' | 'collector' | 'absence') => {
+      setCollapsedHistory((prev) => ({ ...prev, [key]: !prev[key] }));
+    },
+    []
+  );
+
+  const allHistoryCollapsed = useMemo(
+    () => Object.values(collapsedHistory).every(Boolean),
+    [collapsedHistory]
+  );
+
+  const toggleAllHistorySections = useCallback(() => {
+    setCollapsedHistory((prev) => {
+      const next = !Object.values(prev).every(Boolean);
+      return {
+        visits: next,
+        sales: next,
+        salesRep: next,
+        daily: next,
+        collector: next,
+        absence: next,
+      };
+    });
+  }, []);
 
   const [todayData, setTodayData] = useState<MyTodayResponse | null>(null);
+  const [targetCardCollapsed, setTargetCardCollapsed] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem('pbs_target_card_collapsed');
+      return stored === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [historyStartDate, setHistoryStartDate] = useState<string>(() => getTodayDateKeyJakarta());
+  const [historyEndDate, setHistoryEndDate] = useState<string>(() => getTodayDateKeyJakarta());
+  const [historyAllTime, setHistoryAllTime] = useState<boolean>(false);
+  const [historySortOrder, setHistorySortOrder] = useState<TimeSortOrder>('desc');
+  const [historyData, setHistoryData] = useState<MyTodayResponse | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState<number>(0);
+
   const [products, setProducts] = useState<Product[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [teamMembers, setTeamMembers] = useState<LeaderTeamMember[]>([]);
@@ -122,6 +193,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   const [leaderGlobalTarget, setLeaderGlobalTarget] = useState<TargetsProgress['globalTarget'] | null>(null);
   const [leaderAreaMissing, setLeaderAreaMissing] = useState(false);
   const [targetEvalRefreshKey, setTargetEvalRefreshKey] = useState(0);
+  const [taskBadgeCount, setTaskBadgeCount] = useState<number>(0);
+  const [taskHasDueToday, setTaskHasDueToday] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -136,8 +209,23 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         apiFetch<{ announcements: Announcement[] }>('/api/announcements'),
       ]);
       setTodayData(myRes);
+      setHistoryRefreshKey((k) => k + 1);
       setProducts(prodRes.products);
       setAnnouncements(annRes.announcements);
+
+      // Fetch employee notes & reminders count for badge
+      apiFetch<EmployeeTasksResponse>('/api/employee-tasks')
+        .then((tasksRes) => {
+          if (tasksRes?.counts) {
+            setTaskBadgeCount(
+              tasksRes.counts.jatuhTempoHariIni > 0
+                ? tasksRes.counts.jatuhTempoHariIni
+                : tasksRes.counts.aktif
+            );
+            setTaskHasDueToday(tasksRes.counts.jatuhTempoHariIni > 0);
+          }
+        })
+        .catch(() => {});
 
       if (isLeader) {
         const teamParams = new URLSearchParams();
@@ -169,6 +257,99 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
       setLoading(false);
     }
   }, [isLeader, teamTxFilter, teamSortBy]);
+
+  const loadHistoryData = useCallback(async () => {
+    const todayKey = getTodayDateKeyJakarta();
+    const isDefaultToday =
+      !historyAllTime &&
+      historyStartDate === todayKey &&
+      historyEndDate === todayKey;
+
+    setLoadingHistory(true);
+    try {
+      const params = new URLSearchParams();
+      if (historyAllTime) {
+        params.set('allTime', '1');
+      } else {
+        if (historyStartDate) params.set('startDate', historyStartDate);
+        if (historyEndDate) params.set('endDate', historyEndDate);
+      }
+      const qs = params.toString();
+      const res = await apiFetch<MyTodayResponse>(
+        `/api/attendance/my-today${qs ? `?${qs}` : ''}`
+      );
+      setHistoryData(res);
+    } catch {
+      if (isDefaultToday && todayData) {
+        setHistoryData(todayData);
+      }
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [historyAllTime, historyStartDate, historyEndDate, todayData]);
+
+  useEffect(() => {
+    if (activeTab === 'history') {
+      void loadHistoryData();
+    }
+  }, [activeTab, historyAllTime, historyStartDate, historyEndDate, historyRefreshKey]);
+
+  const applyHistoryPreset = useCallback((preset: DateRangePreset) => {
+    if (preset === 'custom') return;
+    if (preset === 'all') {
+      setHistoryAllTime(true);
+      setHistoryStartDate('');
+      setHistoryEndDate('');
+      return;
+    }
+    const r = getRollingDateRange(preset);
+    setHistoryAllTime(false);
+    setHistoryStartDate(r.startDate);
+    setHistoryEndDate(r.endDate);
+  }, []);
+
+  const historyActivePreset = useMemo(
+    () =>
+      detectRollingDatePreset(historyStartDate, historyEndDate, historyAllTime),
+    [historyStartDate, historyEndDate, historyAllTime]
+  );
+
+  const historyIsMultiDay = useMemo(() => {
+    if (historyAllTime) return true;
+    return Boolean(historyStartDate && historyEndDate && historyStartDate !== historyEndDate);
+  }, [historyAllTime, historyStartDate, historyEndDate]);
+
+  const formatHistoryTs = useCallback(
+    (iso?: string | null) =>
+      historyIsMultiDay ? formatDateTimeWIB(iso) : formatTimeWIB(iso),
+    [historyIsMultiDay]
+  );
+
+  const sortedHistory = useMemo(() => {
+    const src = historyData ?? todayData;
+    const dir = historySortOrder === 'asc' ? 1 : -1;
+    const byIso = (aIso?: string | null, bIso?: string | null) => {
+      const aT = aIso ? new Date(aIso).getTime() : 0;
+      const bT = bIso ? new Date(bIso).getTime() : 0;
+      return (aT - bT) * dir;
+    };
+    return {
+      visits: [...(src?.visits || [])].sort((a, b) => byIso(a.capturedAt, b.capturedAt)),
+      sales: [...(src?.sales || [])].sort((a, b) => byIso(a.reportedAt, b.reportedAt)),
+      salesRepReports: [...(src?.salesRepReports || [])].sort((a, b) =>
+        byIso(a.reportedAt, b.reportedAt)
+      ),
+      dailyReports: [...(src?.dailyReports || [])].sort((a, b) =>
+        byIso(a.reportedAt, b.reportedAt)
+      ),
+      collectionReports: [...(src?.collectionReports || [])].sort((a, b) =>
+        byIso(a.visitedAt, b.visitedAt)
+      ),
+      absenceReports: [...(src?.absenceReports || [])].sort((a, b) =>
+        byIso(a.submittedAt, b.submittedAt)
+      ),
+    };
+  }, [historyData, todayData, historySortOrder]);
 
   const sortedTeamMembers = useMemo(
     () => sortLeaderTeamMembers(teamMembers, teamSortBy),
@@ -401,18 +582,50 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     }
   };
 
-  const navItems: Array<{ id: FieldTab; label: string; icon: React.ReactNode }> = isLeader
+  const canShowNooTab =
+    isLeader ||
+    user.employeeCategory === 'Sales Representatif' ||
+    (todayData?.salesRepReports || []).some((r) => r.subType === 'noo');
+
+  const taskIconNode = (
+    <div className="relative inline-flex items-center justify-center">
+      <Bell className="h-5 w-5" />
+      {taskBadgeCount > 0 && (
+        <span
+          className={`absolute -top-1 -right-2 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-0.5 text-[8.5px] font-black text-white shadow-xs ${
+            taskHasDueToday ? 'bg-red-600 animate-pulse' : 'bg-amber-600'
+          }`}
+          title={taskHasDueToday ? `${taskBadgeCount} jatuh tempo hari ini` : `${taskBadgeCount} aktif`}
+        >
+          {taskBadgeCount > 99 ? '99+' : taskBadgeCount}
+        </span>
+      )}
+    </div>
+  );
+
+  const navItems: Array<{
+    id: FieldTab;
+    label: string;
+    mobileLabel?: string;
+    icon: React.ReactNode;
+  }> = isLeader
     ? [
-        { id: 'home', label: 'Absen & GPS', icon: <Home className="h-5 w-5" /> },
-        { id: 'team', label: 'Tim Downline', icon: <Users className="h-5 w-5" /> },
-        { id: 'report', label: 'Laporan Kerja', icon: <ClipboardList className="h-5 w-5" /> },
-        { id: 'absence', label: 'Tidak Masuk', icon: <CalendarOff className="h-5 w-5" /> },
-        { id: 'history', label: 'Riwayat', icon: <History className="h-5 w-5" /> },
+        { id: 'home', label: 'Absen & GPS', mobileLabel: 'Absen', icon: <Home className="h-5 w-5" /> },
+        { id: 'team', label: 'Tim Downline', mobileLabel: 'Tim', icon: <Users className="h-5 w-5" /> },
+        { id: 'report', label: 'Laporan Kerja', mobileLabel: 'Laporan', icon: <ClipboardList className="h-5 w-5" /> },
+        { id: 'tasks', label: 'Catatan & Pengingat', mobileLabel: 'Catatan', icon: taskIconNode },
+        { id: 'noo', label: 'Outlet NOO', mobileLabel: 'NOO', icon: <Store className="h-5 w-5" /> },
+        { id: 'absence', label: 'Tidak Masuk', mobileLabel: 'Izin', icon: <CalendarOff className="h-5 w-5" /> },
+        { id: 'history', label: 'Riwayat', mobileLabel: 'Riwayat', icon: <History className="h-5 w-5" /> },
       ]
     : [
         { id: 'home', label: 'Beranda', icon: <Home className="h-5 w-5" /> },
-        { id: 'report', label: 'Laporan Kerja', icon: <ClipboardList className="h-5 w-5" /> },
-        { id: 'absence', label: 'Tidak Masuk', icon: <CalendarOff className="h-5 w-5" /> },
+        { id: 'report', label: 'Laporan Kerja', mobileLabel: 'Laporan', icon: <ClipboardList className="h-5 w-5" /> },
+        { id: 'tasks', label: 'Catatan & Pengingat', mobileLabel: 'Catatan', icon: taskIconNode },
+        ...(canShowNooTab
+          ? [{ id: 'noo' as FieldTab, label: 'Outlet NOO', mobileLabel: 'NOO', icon: <Store className="h-5 w-5" /> }]
+          : []),
+        { id: 'absence', label: 'Tidak Masuk', mobileLabel: 'Izin', icon: <CalendarOff className="h-5 w-5" /> },
         { id: 'history', label: 'Riwayat', icon: <History className="h-5 w-5" /> },
       ];
 
@@ -421,10 +634,10 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     : user.employeeCategory || 'Sales Representatif';
 
   return (
-    <div className="mx-auto max-w-6xl px-3 pt-4 pb-24 sm:px-6 lg:pb-10">
+    <div className="mx-auto w-full max-w-6xl min-w-0 overflow-x-clip px-3 pt-4 pb-24 sm:px-6 lg:pb-10">
       {/* Desktop Top Segmented Nav */}
-      <div className="hidden lg:flex items-center justify-between gap-4 mb-5 border-b border-slate-200 pb-3">
-        <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+      <div className="hidden lg:flex items-center justify-between gap-4 mb-5 border-b border-slate-200 dark:border-slate-800 pb-3 transition-colors duration-150">
+        <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-900/90 dark:border dark:border-slate-800 p-1">
           {navItems.map((item) => (
             <button
               key={item.id}
@@ -432,8 +645,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
               onClick={() => setActiveTab(item.id)}
               className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold transition whitespace-nowrap ${
                 activeTab === item.id
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-700 hover:text-slate-950'
+                  ? 'bg-slate-900 text-white shadow-xs dark:bg-orange-600 dark:text-white'
+                  : 'text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-800/60'
               }`}
             >
               {item.icon}
@@ -895,17 +1108,52 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
 
             {/* Right Column: Target Penjualan Saya & Ringkasan */}
             <div className="space-y-5 lg:col-span-5">
-              <section className="rounded-2xl border border-amber-400 bg-white p-4 sm:p-5 shadow-xs">
+              <section className="rounded-2xl border border-amber-400 bg-white p-4 sm:p-5 shadow-xs dark:bg-slate-900 dark:border-amber-500/60 transition-colors duration-150">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-base font-extrabold text-slate-950">
-                    Target &amp; Pencapaian Saya
-                  </h2>
-                  <Target className="h-5 w-5 text-amber-600" />
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Target className="h-5 w-5 text-amber-600 shrink-0" />
+                    <h2 className="text-base font-extrabold text-slate-950 dark:text-white truncate">
+                      Target &amp; Pencapaian Saya
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {/* Collapsed summary pill if collapsed */}
+                    {targetCardCollapsed && !loading && todayData && (
+                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-50 border border-amber-300 dark:bg-amber-950/40 dark:border-amber-600 px-2.5 py-1 font-mono text-xs font-extrabold text-amber-800 dark:text-amber-300">
+                        <span>
+                          {isPersonalTargetOnly
+                            ? `${todayData.targets.specificTargets.length} Target`
+                            : `${todayData.targets.globalTarget?.pct ?? 0}% Global`}
+                        </span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !targetCardCollapsed;
+                        setTargetCardCollapsed(next);
+                        try {
+                          localStorage.setItem('pbs_target_card_collapsed', String(next));
+                        } catch {
+                          // ignore storage error
+                        }
+                      }}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 transition"
+                      aria-label={targetCardCollapsed ? 'Tampilkan rincian target' : 'Sembunyikan rincian target'}
+                    >
+                      <span>{targetCardCollapsed ? 'Tampilkan' : 'Sembunyikan'}</span>
+                      {targetCardCollapsed ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
                 </div>
 
                 {loading && !todayData ? (
                   <p className="mt-4 text-sm text-slate-500">Memuat target...</p>
-                ) : (
+                ) : targetCardCollapsed ? null : (
                   <div className="mt-4 space-y-4">
                     {/* Global Target Card (disembunyikan untuk SPG/SPB, SMD, & Event) */}
                     {!isPersonalTargetOnly && todayData?.targets.globalTarget && (
@@ -1252,7 +1500,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
 
       {/* TAB: AUTO-ADAPTED REPORT FORM BY EMPLOYEE CATEGORY */}
       {activeTab === 'report' && (
-        <div className="space-y-4">
+        <div className="w-full max-w-full min-w-0 overflow-x-hidden space-y-4">
           {isLeader && (
             <div className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -1736,7 +1984,16 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-base font-extrabold text-slate-950">{m.fullName}</h3>
+                        <h3 className="text-base font-extrabold text-slate-950">
+                          <ClickableEmployeeName
+                            userId={m.id}
+                            name={m.fullName}
+                            startDate={teamExportStart}
+                            endDate={teamExportEnd}
+                            sortOrder={teamSortBy === 'oldest' ? 'asc' : 'desc'}
+                            className="text-base font-extrabold"
+                          />
+                        </h3>
                         <span className="rounded-md border border-amber-400 bg-amber-50 px-2 py-0.5 text-[10px] font-extrabold text-slate-900">
                           {m.employeeCategory}
                         </span>
@@ -1927,7 +2184,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                                 <span className="font-extrabold text-slate-950">
-                                  [{sr.subType.toUpperCase()}] {sr.subType === 'noo' ? sr.outletName : sr.clientName}
+                                  [{sr.subType.toUpperCase()}]{' '}
+                                  <ClickableStoreName
+                                    name={sr.subType === 'noo' ? sr.outletName : sr.clientName}
+                                    customerId={sr.customerId ?? undefined}
+                                    startDate={teamExportStart}
+                                    endDate={teamExportEnd}
+                                    sortOrder={teamSortBy === 'oldest' ? 'asc' : 'desc'}
+                                    className="font-extrabold"
+                                  />
                                 </span>
                                 {sr.subType === 'po' && (
                                   <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
@@ -1977,10 +2242,34 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               </div>
                             )}
                             {sr.subType === 'noo' && (
-                              <div className="text-[11px] text-slate-700">
-                                {sr.outletType}
-                                {sr.outletOwner ? ` · ${sr.outletOwner}` : ''}
-                                {sr.outletAddress ? ` · ${sr.outletAddress}` : ''}
+                              <div className="space-y-0.5 text-[11px] text-slate-700">
+                                <div>
+                                  {sr.outletType}
+                                  {sr.outletOwner ? ` · ${sr.outletOwner}` : ''}
+                                  {sr.outletAddress ? ` · ${sr.outletAddress}` : ''}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  <span
+                                    className={`font-extrabold ${
+                                      sr.registrationStatus === 'telah_disetujui'
+                                        ? 'text-emerald-700'
+                                        : 'text-amber-700'
+                                    }`}
+                                  >
+                                    {
+                                      NOO_REGISTRATION_STATUS_LABELS[
+                                        sr.registrationStatus === 'telah_disetujui'
+                                          ? 'telah_disetujui'
+                                          : 'sedang_proses_registrasi'
+                                      ]
+                                    }
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-mono text-[10px] text-slate-600">
+                                    Form {sr.formFilled ? '✓' : '—'} · KTP {sr.ktpCompleted ? '✓' : '—'} · NPWP{' '}
+                                    {sr.npwpCompleted ? '✓' : '—'} · SIUP {sr.siupCompleted ? '✓' : '—'}
+                                  </span>
+                                </div>
                               </div>
                             )}
                             {sr.fieldNotes && (
@@ -2056,7 +2345,13 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                                 <span className="font-extrabold text-slate-950">
                                   {reportTypeLabel(dr.reportType)} ·{' '}
-                                  {dr.reportType === 'event' ? dr.eventName : dr.clientName}
+                                  <ClickableStoreName
+                                    name={dr.reportType === 'event' ? dr.eventName : dr.clientName}
+                                    startDate={teamExportStart}
+                                    endDate={teamExportEnd}
+                                    sortOrder={teamSortBy === 'oldest' ? 'asc' : 'desc'}
+                                    className="font-extrabold"
+                                  />
                                 </span>
                                 {(drTx === 'sell_in' || drTx === 'mixed') && (
                                   <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
@@ -2184,7 +2479,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                           >
                             <div className="min-w-0 flex-1">
                               <div className="truncate font-bold text-slate-900">
-                                {cr.customerName} · {cr.invoiceNumber}
+                                <ClickableStoreName
+                                  name={cr.customerName}
+                                  customerId={cr.customerId ?? undefined}
+                                  startDate={teamExportStart}
+                                  endDate={teamExportEnd}
+                                  sortOrder={teamSortBy === 'oldest' ? 'asc' : 'desc'}
+                                  className="font-bold"
+                                />{' '}
+                                · {cr.invoiceNumber}
                               </div>
                               <div className="text-[11px] font-mono text-slate-600">
                                 {cr.visitStatus} ({cr.paymentMethod}) · Tertagih{' '}
@@ -2260,7 +2563,14 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                           >
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-xs font-bold text-slate-900">
-                                {v.clientName} ({v.visitStatus})
+                                <ClickableStoreName
+                                  name={v.clientName}
+                                  startDate={teamExportStart}
+                                  endDate={teamExportEnd}
+                                  sortOrder={teamSortBy === 'oldest' ? 'asc' : 'desc'}
+                                  className="text-xs font-bold"
+                                />{' '}
+                                ({v.visitStatus})
                               </div>
                               <div className="text-[11px] font-mono text-slate-500">
                                 {formatTimeWIB(v.capturedAt)}
@@ -2317,723 +2627,1201 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB: PERSONAL HISTORY TODAY */}
+      {/* TAB: PERSONAL HISTORY */}
       {activeTab === 'history' && (
-        <div className="space-y-5">
-          <div className="grid gap-5 lg:grid-cols-2">
-            {/* Absensi */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-              <h2 className="text-base font-extrabold text-slate-950">
-                Riwayat Absensi &amp; GPS Hari Ini
-              </h2>
-              {!todayData?.visits.length ? (
-                <p className="mt-4 text-sm text-slate-500">
-                  Belum ada catatan Check-In atau Check-Out hari ini.
+        <div className="space-y-3 sm:space-y-4">
+          {/* Compact Top Toolbar with Date Range, Sort & Tutup Semua / Buka Semua */}
+          <div className="rounded-2xl border border-slate-200 bg-white px-3.5 py-3 sm:px-4 sm:py-3.5 shadow-xs space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950">
+                    Riwayat Aktivitas
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    ·{' '}
+                    {sortedHistory.visits.length +
+                      sortedHistory.sales.length +
+                      sortedHistory.salesRepReports.length +
+                      sortedHistory.dailyReports.length +
+                      sortedHistory.collectionReports.length +
+                      sortedHistory.absenceReports.length}{' '}
+                    catatan
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500">
+                  Klik nama toko untuk Detail Toko, atau lihat{' '}
+                  <ClickableEmployeeName
+                    userId={user.id}
+                    name="Rekapan Kegiatan Saya"
+                    startDate={historyStartDate}
+                    endDate={historyEndDate}
+                    allTime={historyAllTime}
+                    sortOrder={historySortOrder}
+                    className="text-[11px] font-bold"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void loadHistoryData()}
+                  disabled={loadingHistory}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 transition disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingHistory ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">Muat Ulang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleAllHistorySections}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0 transition"
+                >
+                  {allHistoryCollapsed ? (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5 text-orange-600" />
+                      <span>Buka Semua</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5 text-slate-600" />
+                      <span>Tutup Semua</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Presets + Date Range + Time Sort */}
+            <div className="space-y-2 border-t border-slate-100 pt-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'today', label: 'Hari Ini' },
+                    { id: '7d', label: '7 Hari' },
+                    { id: '30d', label: '30 Hari' },
+                    { id: 'all', label: 'Semua' },
+                  ] as { id: DateRangePreset; label: string }[]
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyHistoryPreset(p.id)}
+                    className={`min-h-[30px] rounded-lg px-2.5 py-1 text-[11px] font-bold transition whitespace-nowrap ${
+                      historyActivePreset === p.id
+                        ? 'bg-slate-900 text-white'
+                        : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                <div className="min-w-0">
+                  <label className="mb-0.5 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                    <Calendar className="h-3 w-3 shrink-0" />
+                    <span>Tanggal Mulai</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={historyAllTime ? '' : historyStartDate}
+                    onChange={(e) => {
+                      setHistoryAllTime(false);
+                      setHistoryStartDate(e.target.value);
+                      if (!historyEndDate && e.target.value) setHistoryEndDate(e.target.value);
+                    }}
+                    className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-900 focus:border-orange-500 focus:outline-none"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label className="mb-0.5 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                    <Calendar className="h-3 w-3 shrink-0" />
+                    <span>Tanggal Akhir</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={historyAllTime ? '' : historyEndDate}
+                    onChange={(e) => {
+                      setHistoryAllTime(false);
+                      setHistoryEndDate(e.target.value);
+                      if (!historyStartDate && e.target.value) setHistoryStartDate(e.target.value);
+                    }}
+                    className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-900 focus:border-orange-500 focus:outline-none"
+                  />
+                </div>
+                <div className="col-span-2 sm:col-span-1 min-w-0">
+                  <label className="mb-0.5 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                    <ArrowUpDown className="h-3 w-3 shrink-0" />
+                    <span>Urutkan Waktu</span>
+                  </label>
+                  <select
+                    value={historySortOrder}
+                    onChange={(e) => setHistorySortOrder(e.target.value as TimeSortOrder)}
+                    className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-bold text-slate-900 focus:border-orange-500 focus:outline-none"
+                  >
+                    <option value="desc">Terbaru ke Terlama</option>
+                    <option value="asc">Terlama ke Terbaru</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:gap-4 lg:grid-cols-2 items-start">
+            {/* 1. Riwayat Absensi & GPS */}
+            <section
+              className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                collapsedHistory.visits ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('visits')}
+                aria-expanded={!collapsedHistory.visits}
+                className={`flex w-full items-center justify-between gap-2 text-left group ${
+                  collapsedHistory.visits ? '' : 'mb-3'
+                }`}
+              >
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                    Riwayat Absensi &amp; GPS
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.visits.length} data
+                  </span>
+                </div>
+                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                  <span>{collapsedHistory.visits ? 'Buka' : 'Tutup'}</span>
+                  {collapsedHistory.visits ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  )}
+                </span>
+              </button>
+
+              {!collapsedHistory.visits && (
+                !sortedHistory.visits.length ? (
+                  <p className="text-xs sm:text-sm text-slate-500">
+                    Belum ada catatan Check-In atau Check-Out pada rentang waktu ini.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100">
+                    {sortedHistory.visits.map((v) => (
+                      <div key={v.id} className="flex items-start gap-2.5 py-2.5 first:pt-0 last:pb-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPhoto({
+                              url: v.photoUrl,
+                              title: `${user.fullName} · ${v.clientName}`,
+                              subtitle: `${v.visitStatus} · ${formatDateTimeWIB(v.capturedAt)}`,
+                              notes: v.notes,
+                              lat: v.lat,
+                              lng: v.lng,
+                            })
+                          }
+                          className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-200"
+                        >
+                          <img
+                            src={v.photoUrl}
+                            alt={v.clientName}
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <ClickableStoreName
+                              name={v.clientName}
+                              startDate={historyStartDate}
+                              endDate={historyEndDate}
+                              allTime={historyAllTime}
+                              sortOrder={historySortOrder}
+                              className="text-xs sm:text-sm font-bold truncate max-w-full"
+                            />
+                            <div className="flex items-baseline gap-1.5 shrink-0 whitespace-nowrap">
+                              <span className="text-[11px] font-extrabold text-orange-700">
+                                {v.visitStatus}
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                                · {formatHistoryTs(v.capturedAt)}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                            <span>
+                              {v.lat.toFixed(5)}, {v.lng.toFixed(5)}
+                            </span>
+                            <a
+                              href={`https://www.google.com/maps?q=${v.lat},${v.lng}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-0.5 font-sans font-bold text-blue-900 hover:underline whitespace-nowrap"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              <span>Maps</span>
+                            </a>
+                          </div>
+                          {v.notes && (
+                            <p className="text-xs text-slate-700 leading-snug">{v.notes}</p>
+                          )}
+                          {v.adminAttachments && v.adminAttachments.length > 0 && (
+                            <div className="pt-1 flex flex-wrap gap-1.5">
+                              {v.adminAttachments.map((att) => (
+                                <button
+                                  key={`att-${att.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: att.photoUrl,
+                                      title: `Lampiran Admin · ${v.clientName}`,
+                                      subtitle: formatDateTimeWIB(att.createdAt),
+                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                    })
+                                  }
+                                  className="h-8 w-8 overflow-hidden rounded-md border-2 border-amber-500"
+                                >
+                                  <img
+                                    src={att.photoUrl}
+                                    alt="Lampiran Admin"
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              )}
+            </section>
+
+            {/* 2. Riwayat Item Penjualan */}
+            <section
+              className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                collapsedHistory.sales ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('sales')}
+                aria-expanded={!collapsedHistory.sales}
+                className={`flex w-full items-center justify-between gap-2 text-left group ${
+                  collapsedHistory.sales ? '' : 'mb-3'
+                }`}
+              >
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                    Riwayat Item Penjualan
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.sales.length} item
+                  </span>
+                </div>
+                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                  <span>{collapsedHistory.sales ? 'Buka' : 'Tutup'}</span>
+                  {collapsedHistory.sales ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  )}
+                </span>
+              </button>
+
+              {!collapsedHistory.sales && (
+                !sortedHistory.sales.length ? (
+                  <p className="text-xs sm:text-sm text-slate-500">
+                    Belum ada item produk terjual pada rentang waktu ini.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100">
+                    {sortedHistory.sales.map((s) => {
+                      const isSellIn = (s.transactionType || 'sell_in') === 'sell_in';
+                      return (
+                        <div key={s.id} className="py-2 first:pt-0 last:pb-0">
+                          <div className="flex items-start justify-between gap-2.5">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs sm:text-sm font-bold text-slate-950 leading-snug">
+                                {s.productName}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600">
+                                <span
+                                  className={`font-extrabold uppercase tracking-wide whitespace-nowrap ${
+                                    isSellIn ? 'text-blue-800' : 'text-emerald-800'
+                                  }`}
+                                >
+                                  {isSellIn ? 'Sell In' : 'Sell Out'}
+                                </span>
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                                <span className="font-mono font-bold text-slate-800 tabular-nums whitespace-nowrap">
+                                  {formatLineItemQtyText({
+                                    quantity: s.orderQty ?? s.quantity,
+                                    productUnit: s.productUnit,
+                                    orderUnit: s.orderUnit,
+                                    packsPerCarton: s.packsPerCarton,
+                                    equivalentPacks: s.orderQty != null ? s.quantity : undefined,
+                                  })}
+                                </span>
+                                <span className="font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                                  ×{' '}
+                                  {(s.orderUnit === 'ctn' || s.orderUnit === 'dus') &&
+                                  s.packsPerCarton &&
+                                  s.packsPerCarton > 0
+                                    ? `${formatRupiah(s.appliedUnitPrice * s.packsPerCarton)}/ctn`
+                                    : `${formatRupiah(s.appliedUnitPrice)}/pack`}
+                                </span>
+                                {s.clientName && (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-300">·</span>
+                                    <ClickableStoreName
+                                      name={s.clientName}
+                                      startDate={historyStartDate}
+                                      endDate={historyEndDate}
+                                      allTime={historyAllTime}
+                                      sortOrder={historySortOrder}
+                                      className="text-[11px] font-bold truncate max-w-full"
+                                    />
+                                  </>
+                                )}
+                              </div>
+                              {s.notes && (
+                                <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                                  {s.notes}
+                                </p>
+                              )}
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div className="font-mono text-xs sm:text-sm font-extrabold text-orange-700 tabular-nums whitespace-nowrap">
+                                {formatRupiah(s.totalAmount)}
+                              </div>
+                              <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                                {formatHistoryTs(s.reportedAt)}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+            </section>
+          </div>
+
+          {/* 3. Riwayat Laporan Sales Representatif (Penawaran / PO / NOO) */}
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedHistory.salesRep ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleHistorySection('salesRep')}
+              aria-expanded={!collapsedHistory.salesRep}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedHistory.salesRep ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                  Riwayat Laporan Sales Representatif (Penawaran / PO / NOO)
+                </h2>
+                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                  · {sortedHistory.salesRepReports.length} laporan
+                </span>
+              </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedHistory.salesRep ? 'Buka' : 'Tutup'}</span>
+                {collapsedHistory.salesRep ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {!collapsedHistory.salesRep && (
+              !sortedHistory.salesRepReports.length ? (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Belum ada laporan Penawaran, PO, atau NOO pada rentang waktu ini.
                 </p>
               ) : (
-                <div className="mt-4 space-y-3">
-                  {todayData.visits.map((v) => (
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {sortedHistory.salesRepReports.map((sr) => (
                     <div
-                      key={v.id}
-                      className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3"
+                      key={sr.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1.5"
                     >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenPhoto({
-                            url: v.photoUrl,
-                            title: `${user.fullName} · ${v.clientName}`,
-                            subtitle: `${v.visitStatus} · ${formatDateTimeWIB(v.capturedAt)}`,
-                            notes: v.notes,
-                            lat: v.lat,
-                            lng: v.lng,
-                          })
-                        }
-                        className="h-16 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-200"
-                      >
-                        <img
-                          src={v.photoUrl}
-                          alt={v.clientName}
-                          className="h-full w-full object-cover"
-                        />
-                      </button>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-sm font-bold text-slate-950">{v.clientName}</span>
-                          <span className="text-xs font-extrabold text-orange-700">
-                            {v.visitStatus}
-                          </span>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h3 className="text-xs sm:text-sm font-extrabold text-slate-950 leading-snug truncate">
+                            <ClickableStoreName
+                              name={sr.subType === 'noo' ? sr.outletName : sr.clientName}
+                              customerId={sr.customerId ?? undefined}
+                              startDate={historyStartDate}
+                              endDate={historyEndDate}
+                              allTime={historyAllTime}
+                              sortOrder={historySortOrder}
+                              className="text-xs sm:text-sm font-extrabold truncate max-w-full"
+                            />
+                          </h3>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600">
+                            <span className="font-extrabold text-slate-900">
+                              {sr.subType === 'po'
+                                ? 'PO'
+                                : sr.subType === 'noo'
+                                ? 'NOO'
+                                : 'Penawaran'}
+                            </span>
+                            {sr.subType === 'po' && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                                <span className="font-extrabold text-blue-800">Sell In</span>
+                              </>
+                            )}
+                            {sr.subType === 'po' && sr.customerAreaName && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                                <span>{sr.customerAreaName}</span>
+                              </>
+                            )}
+                            {sr.subType === 'po' && sr.customerCode && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                                <span className="font-mono text-slate-500">{sr.customerCode}</span>
+                              </>
+                            )}
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-xs font-mono text-slate-600 tabular-nums">
-                          {formatTimeWIB(v.capturedAt)} · GPS: {v.lat.toFixed(5)}, {v.lng.toFixed(5)}
+                        <div className="text-right shrink-0">
+                          {sr.subType === 'po' && (
+                            <div className="font-mono text-xs sm:text-sm font-extrabold tabular-nums whitespace-nowrap text-orange-700">
+                              {formatRupiah(sr.poTotalAmount)}
+                            </div>
+                          )}
+                          <div className="font-mono text-[10px] sm:text-[11px] tabular-nums whitespace-nowrap text-slate-500">
+                            {formatHistoryTs(sr.reportedAt)}
+                          </div>
                         </div>
-                        {v.notes && <p className="mt-1 text-xs text-slate-700">{v.notes}</p>}
-                        {v.adminAttachments && v.adminAttachments.length > 0 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1.5">
-                            {v.adminAttachments.map((att) => (
+                      </div>
+
+                      {sr.subType === 'po' && (sr.customerPhone || sr.customerAddress) && (
+                        <div className="text-[11px] text-slate-600 leading-snug">
+                          {sr.customerPhone && <span className="font-mono">{sr.customerPhone}</span>}
+                          {sr.customerPhone && sr.customerAddress ? ' · ' : ''}
+                          {sr.customerAddress}
+                        </div>
+                      )}
+
+                      {sr.subType === 'po' && sr.poItems.length > 0 && (
+                        <div className="space-y-0.5 border-t border-slate-200/80 pt-1.5">
+                          {sr.poItems.map((it, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-baseline justify-between gap-2 text-[11px] text-slate-700"
+                            >
+                              <span className="min-w-0 truncate">
+                                {it.productName}{' '}
+                                <span className="font-mono font-bold text-slate-900">
+                                  ({formatLineItemQtyText(it)})
+                                </span>
+                              </span>
+                              <span className="font-mono font-semibold text-slate-800 tabular-nums shrink-0 whitespace-nowrap">
+                                {formatRupiah(it.totalAmount)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {sr.subType === 'penawaran' && (
+                        <div className="text-xs text-slate-700 leading-snug">
+                          <strong className="text-blue-900">{sr.offerStatus}:</strong> {sr.offerNotes}
+                          {sr.followUpDate ? ` · Follow-Up: ${formatDateID(sr.followUpDate)}` : ''}
+                        </div>
+                      )}
+
+                      {sr.subType === 'noo' && (
+                        <div className="text-[11px] text-slate-700 space-y-0.5">
+                          <div>
+                            {sr.outletType}
+                            {sr.outletOwner ? ` · ${sr.outletOwner}` : ''}
+                            {sr.outletPhone ? ` (${sr.outletPhone})` : ''}
+                          </div>
+                          {sr.outletAddress && <div>Alamat: {sr.outletAddress}</div>}
+                          {sr.outletPotential && <div>Potensi: {sr.outletPotential}</div>}
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
+                            <span
+                              className={`font-extrabold ${
+                                sr.registrationStatus === 'telah_disetujui'
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {
+                                NOO_REGISTRATION_STATUS_LABELS[
+                                  sr.registrationStatus === 'telah_disetujui'
+                                    ? 'telah_disetujui'
+                                    : 'sedang_proses_registrasi'
+                                ]
+                              }
+                            </span>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span className="font-mono text-[10px] text-slate-600">
+                              Form {sr.formFilled ? '✓' : '—'} · KTP {sr.ktpCompleted ? '✓' : '—'} · NPWP{' '}
+                              {sr.npwpCompleted ? '✓' : '—'} · SIUP {sr.siupCompleted ? '✓' : '—'}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {sr.notes && (
+                        <div className="text-[11px] text-slate-600">
+                          <strong>Catatan:</strong> {sr.notes}
+                        </div>
+                      )}
+                      {sr.fieldNotes && (
+                        <div className="text-[11px] text-amber-900 bg-amber-50/80 rounded-lg px-2 py-1 border border-amber-200">
+                          <strong>Catatan Lapangan:</strong> {sr.fieldNotes}
+                        </div>
+                      )}
+
+                      {(sr.photos.length > 0 ||
+                        (sr.adminAttachments?.length ?? 0) > 0 ||
+                        (sr.lat !== null && sr.lng !== null)) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="flex flex-wrap gap-1.5">
+                            {sr.photos.map((ph, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() =>
+                                  onOpenPhoto({
+                                    url: ph.photoUrl,
+                                    title: `${sr.subType.toUpperCase()} · ${sr.outletName || sr.clientName}`,
+                                    subtitle: formatDateTimeWIB(ph.capturedAt),
+                                    notes: sr.fieldNotes || sr.notes,
+                                    lat: sr.lat ?? undefined,
+                                    lng: sr.lng ?? undefined,
+                                  })
+                                }
+                                className="h-10 w-10 overflow-hidden rounded-lg border border-slate-300 bg-black"
+                              >
+                                <img
+                                  src={ph.photoUrl}
+                                  alt="Foto Sales Rep"
+                                  loading="lazy"
+                                  className="h-full w-full object-cover"
+                                />
+                              </button>
+                            ))}
+                            {sr.adminAttachments?.map((att) => (
                               <button
                                 key={`att-${att.id}`}
                                 type="button"
                                 onClick={() =>
                                   onOpenPhoto({
                                     url: att.photoUrl,
-                                    title: `Lampiran Admin · ${v.clientName}`,
+                                    title: `Lampiran Admin · ${sr.outletName || sr.clientName}`,
                                     subtitle: formatDateTimeWIB(att.createdAt),
                                     notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
                                   })
                                 }
                                 className="h-10 w-10 overflow-hidden rounded-lg border-2 border-amber-500"
                               >
-                                <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
+                                <img
+                                  src={att.photoUrl}
+                                  alt="Lampiran Admin"
+                                  loading="lazy"
+                                  className="h-full w-full object-cover"
+                                />
                               </button>
                             ))}
                           </div>
-                        )}
-                        <a
-                          href={`https://www.google.com/maps?q=${v.lat},${v.lng}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="mt-1.5 inline-flex items-center gap-1 text-xs font-bold text-blue-900 hover:underline"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          <span>Lihat di Google Maps</span>
-                        </a>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Rincian Item Penjualan */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-              <h2 className="text-base font-extrabold text-slate-950">
-                Riwayat Item Penjualan Hari Ini
-              </h2>
-              {!todayData?.sales.length ? (
-                <p className="mt-4 text-sm text-slate-500">
-                  Belum ada item produk terjual hari ini.
-                </p>
-              ) : (
-                <div className="mt-4 divide-y divide-slate-100">
-                  {todayData.sales.map((s) => (
-                    <div key={s.id} className="py-3 first:pt-0 last:pb-0">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <div className="flex flex-wrap items-center gap-1.5 text-sm font-bold text-slate-950">
-                            <span>
-                              [{s.productSku}] {s.productName}
-                            </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
-                                (s.transactionType || 'sell_in') === 'sell_in'
-                                  ? 'border-blue-300 bg-blue-50 text-blue-900'
-                                  : 'border-emerald-300 bg-emerald-50 text-emerald-900'
-                              }`}
+                          {sr.lat !== null && sr.lng !== null && (
+                            <a
+                              href={`https://www.google.com/maps?q=${sr.lat},${sr.lng}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-900 hover:underline whitespace-nowrap"
                             >
-                              {(s.transactionType || 'sell_in') === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-xs text-slate-600">
-                            <strong className="font-mono">
-                              {formatLineItemQtyText({
-                                quantity: s.orderQty ?? s.quantity,
-                                productUnit: s.productUnit,
-                                orderUnit: s.orderUnit,
-                                packsPerCarton: s.packsPerCarton,
-                                equivalentPacks: s.orderQty != null ? s.quantity : undefined,
-                              })}
-                            </strong>{' '}
-                            ×{' '}
-                            <span className="font-mono">
-                              {(s.orderUnit === 'ctn' || s.orderUnit === 'dus') &&
-                              s.packsPerCarton &&
-                              s.packsPerCarton > 0
-                                ? `${formatRupiah(s.appliedUnitPrice * s.packsPerCarton)}/ctn`
-                                : `${formatRupiah(s.appliedUnitPrice)}/pack`}
-                            </span>
-                            {s.clientName ? ` · ${s.clientName}` : ''}
-                          </div>
-                          {s.notes && <p className="mt-0.5 text-xs text-slate-500">{s.notes}</p>}
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-mono text-sm font-extrabold text-orange-700 tabular-nums">
-                            {formatRupiah(s.totalAmount)}
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-500">
-                            {formatTimeWIB(s.reportedAt)}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Laporan Sales Representatif (Penawaran / PO / NOO) */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-extrabold text-slate-950">
-                Riwayat Laporan Sales Representatif (Penawaran / PO / NOO)
-              </h2>
-              <ShoppingCart className="h-4 w-4 text-orange-600" />
-            </div>
-            {!todayData?.salesRepReports?.length ? (
-              <p className="mt-3 text-sm text-slate-500">
-                Belum ada laporan Penawaran, PO, atau NOO hari ini.
-              </p>
-            ) : (
-              <div className="mt-4 grid gap-3 md:grid-cols-2">
-                {todayData.salesRepReports.map((sr) => (
-                  <div
-                    key={sr.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="inline-block rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                            {sr.subType === 'po'
-                              ? 'PO (Purchase Order)'
-                              : sr.subType === 'noo'
-                              ? 'NOO (Outlet Baru)'
-                              : 'Penawaran Produk'}
-                          </span>
-                          {sr.subType === 'po' && (
-                            <span className="rounded px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
-                              SELL IN
-                            </span>
+                              <ExternalLink className="h-3 w-3" />
+                              <span>Lokasi GPS</span>
+                            </a>
                           )}
                         </div>
-                        <h3 className="mt-1 text-sm font-extrabold text-slate-950">
-                          {sr.subType === 'noo' ? sr.outletName : sr.clientName}
-                        </h3>
-                        {sr.subType === 'po' && (sr.customerCode || sr.customerAreaName || sr.customerPhone || sr.customerAddress) && (
-                          <div className="mt-1 space-y-0.5 text-[11px] text-slate-600">
-                            <div className="flex flex-wrap gap-1">
-                              {sr.customerCode && (
-                                <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-blue-900">
-                                  {sr.customerCode}
-                                </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
+          </section>
+
+          {/* 4. Riwayat Laporan Harian (SPG/SPB / SMD / Event) */}
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedHistory.daily ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleHistorySection('daily')}
+              aria-expanded={!collapsedHistory.daily}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedHistory.daily ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                  Riwayat Laporan Harian (SPG/SPB / SMD / Event)
+                </h2>
+                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                  · {sortedHistory.dailyReports.length} laporan
+                </span>
+              </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedHistory.daily ? 'Buka' : 'Tutup'}</span>
+                {collapsedHistory.daily ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {!collapsedHistory.daily && (
+              !sortedHistory.dailyReports.length ? (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Belum ada laporan harian terstruktur pada rentang waktu ini.
+                </p>
+              ) : (
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {sortedHistory.dailyReports.map((dr) => {
+                    const drTx =
+                      dr.transactionType ||
+                      (dr.reportType === 'spg_stay' || dr.reportType === 'event' ? 'sell_out' : '');
+                    return (
+                      <div
+                        key={dr.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h3 className="text-xs sm:text-sm font-extrabold text-slate-950 leading-snug truncate">
+                              <ClickableStoreName
+                                name={dr.reportType === 'event' ? dr.eventName : dr.clientName}
+                                startDate={historyStartDate}
+                                endDate={historyEndDate}
+                                allTime={historyAllTime}
+                                sortOrder={historySortOrder}
+                                className="text-xs sm:text-sm font-extrabold truncate max-w-full"
+                              />
+                            </h3>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600">
+                              <span className="font-extrabold text-slate-900">
+                                {reportTypeLabel(dr.reportType)}
+                              </span>
+                              {(drTx === 'sell_in' || drTx === 'mixed') && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-extrabold text-blue-800">Sell In</span>
+                                </>
                               )}
-                              {sr.customerAreaName && (
-                                <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-800">
-                                  {sr.customerAreaName}
-                                </span>
+                              {(drTx === 'sell_out' || drTx === 'mixed') && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-extrabold text-emerald-800">Sell Out</span>
+                                </>
+                              )}
+                              {dr.totalQty > 0 && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-mono font-semibold text-slate-700 tabular-nums">
+                                    {dr.totalQty} pack
+                                  </span>
+                                </>
                               )}
                             </div>
-                            {(sr.customerPhone || sr.customerAddress) && (
-                              <div>
-                                {sr.customerPhone && <span className="font-mono">{sr.customerPhone}</span>}
-                                {sr.customerPhone && sr.customerAddress ? ' · ' : ''}
-                                {sr.customerAddress}
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="font-mono text-xs sm:text-sm font-extrabold tabular-nums whitespace-nowrap text-orange-700">
+                              {formatRupiah(
+                                dr.reportType === 'event'
+                                  ? dr.realizedSalesAmount
+                                  : dr.totalSalesAmount
+                              )}
+                            </div>
+                            <div className="font-mono text-[10px] sm:text-[11px] tabular-nums whitespace-nowrap text-slate-500">
+                              {formatHistoryTs(dr.reportedAt)}
+                            </div>
+                          </div>
+                        </div>
+
+                        {dr.salesItems.length > 0 && (
+                          <div className="space-y-0.5 border-t border-slate-200/80 pt-1.5">
+                            {dr.salesItems.map((it, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-baseline justify-between gap-2 text-[11px] text-slate-700"
+                              >
+                                <span className="min-w-0 truncate">
+                                  {it.productName}{' '}
+                                  <span className="font-mono font-bold text-slate-900">
+                                    ({formatLineItemQtyText(it)})
+                                  </span>
+                                  {drTx === 'mixed' && (
+                                    <span
+                                      className={`ml-1 font-bold ${
+                                        it.transactionType === 'sell_in'
+                                          ? 'text-blue-800'
+                                          : 'text-emerald-800'
+                                      }`}
+                                    >
+                                      · {it.transactionType === 'sell_in' ? 'In' : 'Out'}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono font-semibold text-slate-800 tabular-nums shrink-0 whitespace-nowrap">
+                                  {formatRupiah(it.totalAmount)}
+                                </span>
                               </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {dr.offerNotes && (
+                          <div className="text-[11px] text-slate-700">
+                            <strong>Penawaran:</strong> {dr.offerNotes}
+                          </div>
+                        )}
+                        {dr.notes && (
+                          <div className="text-[11px] text-slate-600">
+                            <strong>Catatan:</strong> {dr.notes}
+                          </div>
+                        )}
+                        {dr.fieldNotes && (
+                          <div className="text-[11px] text-amber-900 bg-amber-50/80 rounded-lg px-2 py-1 border border-amber-200">
+                            <strong>Catatan Lapangan:</strong> {dr.fieldNotes}
+                          </div>
+                        )}
+
+                        {dr.reportType === 'event' && (
+                          <div className="text-[11px] text-slate-700 space-y-0.5 border-t border-slate-200/80 pt-1.5">
+                            <div>
+                              Target / Realisasi: {formatRupiah(dr.targetSalesAmount)} /{' '}
+                              <strong className="font-mono">
+                                {formatRupiah(dr.realizedSalesAmount)}
+                              </strong>
+                            </div>
+                            <div>
+                              Pengunjung: {dr.realizedVisitors}/{dr.targetVisitors} · Biaya:{' '}
+                              <strong className="font-mono">{formatRupiah(dr.totalExpense)}</strong>
+                            </div>
+                            {dr.obstacles && <div>Kendala: {dr.obstacles}</div>}
+                            {dr.suggestions && <div>Saran: {dr.suggestions}</div>}
+                          </div>
+                        )}
+
+                        {(dr.photos.length > 0 ||
+                          (dr.adminAttachments?.length ?? 0) > 0 ||
+                          (dr.lat !== null && dr.lng !== null)) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <div className="flex flex-wrap gap-1.5">
+                              {dr.photos.map((ph) => (
+                                <button
+                                  key={ph.id}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: ph.photoUrl,
+                                      title: `${reportTypeLabel(dr.reportType)} · ${
+                                        dr.reportType === 'event' ? dr.eventName : dr.clientName
+                                      }`,
+                                      subtitle: `${
+                                        ph.photoKind === 'transaction_proof'
+                                          ? 'Bukti Transaksi'
+                                          : 'Foto Kegiatan'
+                                      } · ${formatDateTimeWIB(ph.capturedAt)}`,
+                                      notes: dr.fieldNotes || dr.notes,
+                                      lat: dr.lat ?? undefined,
+                                      lng: dr.lng ?? undefined,
+                                    })
+                                  }
+                                  className="h-10 w-10 overflow-hidden rounded-lg border border-slate-300 bg-black"
+                                >
+                                  <img
+                                    src={ph.photoUrl}
+                                    alt="Foto kegiatan"
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                              {dr.adminAttachments?.map((att) => (
+                                <button
+                                  key={`att-${att.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: att.photoUrl,
+                                      title: `Lampiran Admin · ${dr.eventName || dr.clientName}`,
+                                      subtitle: formatDateTimeWIB(att.createdAt),
+                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                    })
+                                  }
+                                  className="h-10 w-10 overflow-hidden rounded-lg border-2 border-amber-500"
+                                >
+                                  <img
+                                    src={att.photoUrl}
+                                    alt="Lampiran Admin"
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                            {dr.lat !== null && dr.lng !== null && (
+                              <a
+                                href={`https://www.google.com/maps?q=${dr.lat},${dr.lng}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-900 hover:underline whitespace-nowrap"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                <span>Lokasi GPS</span>
+                              </a>
                             )}
                           </div>
                         )}
                       </div>
-                      <div className="text-right shrink-0">
-                        {sr.subType === 'po' && (
-                          <div className="font-mono text-sm font-extrabold tabular-nums whitespace-nowrap text-orange-700">
-                            {formatRupiah(sr.poTotalAmount)}
+                    );
+                  })}
+                </div>
+              )
+            )}
+          </section>
+
+          {/* 5. Riwayat Penagihan Kolektor */}
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedHistory.collector ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleHistorySection('collector')}
+              aria-expanded={!collapsedHistory.collector}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedHistory.collector ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                  Riwayat Penagihan Kolektor
+                </h2>
+                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                  · {sortedHistory.collectionReports.length} kunjungan
+                </span>
+              </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedHistory.collector ? 'Buka' : 'Tutup'}</span>
+                {collapsedHistory.collector ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {!collapsedHistory.collector && (
+              !sortedHistory.collectionReports.length ? (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Belum ada riwayat penagihan kolektor pada rentang waktu ini.
+                </p>
+              ) : (
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {sortedHistory.collectionReports.map((cr) => (
+                    <div
+                      key={cr.id}
+                      className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3"
+                    >
+                      {cr.photoUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPhoto({
+                              url: cr.photoUrl,
+                              title: `${cr.customerName} · ${cr.invoiceNumber}`,
+                              subtitle: `${cr.visitStatus} · Tertagih ${formatRupiah(cr.collectedAmount)}`,
+                              notes: cr.fieldNotes || cr.notes || cr.reason,
+                              lat: cr.lat ?? undefined,
+                              lng: cr.lng ?? undefined,
+                            })
+                          }
+                          className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-black"
+                        >
+                          <img
+                            src={cr.photoUrl}
+                            alt={cr.customerName}
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                      )}
+                      <div className="min-w-0 flex-1 text-xs space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs sm:text-sm font-extrabold text-slate-950 truncate">
+                              <ClickableStoreName
+                                name={cr.customerName}
+                                customerId={cr.customerId ?? undefined}
+                                startDate={historyStartDate}
+                                endDate={historyEndDate}
+                                allTime={historyAllTime}
+                                sortOrder={historySortOrder}
+                                className="text-xs sm:text-sm font-extrabold truncate max-w-full"
+                              />
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-600 truncate">
+                              {cr.invoiceNumber} · {cr.paymentMethod}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-[11px] font-extrabold text-orange-700 whitespace-nowrap">
+                              {cr.visitStatus}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 tabular-nums whitespace-nowrap">
+                              {formatHistoryTs(cr.visitedAt)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="font-mono text-[11px] tabular-nums">
+                          Tertagih:{' '}
+                          <strong className="text-emerald-700">
+                            {formatRupiah(cr.collectedAmount)}
+                          </strong>{' '}
+                          · Sisa: <strong>{formatRupiah(cr.remainingAmount)}</strong>
+                        </div>
+                        {cr.promiseDate && (
+                          <div className="text-[11px] text-amber-800 font-semibold">
+                            Janji Bayar: {formatDateID(cr.promiseDate)}
                           </div>
                         )}
-                        <div className="font-mono text-[11px] whitespace-nowrap text-slate-500">
-                          {formatTimeWIB(sr.reportedAt)}
-                        </div>
-                      </div>
-                    </div>
-
-                    {sr.subType === 'po' && sr.poItems.length > 0 && (
-                      <div className="text-xs text-slate-700 space-y-0.5 border-t border-slate-200 pt-2">
-                        {sr.poItems.map((it, idx) => (
-                          <div key={idx} className="flex justify-between gap-2 font-mono text-[11px]">
-                            <span>
-                              {it.productName} ({formatLineItemQtyText(it)})
-                            </span>
-                            <span className="shrink-0">{formatRupiah(it.totalAmount)}</span>
+                        {(cr.reason || cr.notes) && (
+                          <div className="text-[11px] text-slate-600 leading-snug">
+                            {cr.reason ? `[${cr.reason}] ` : ''}
+                            {cr.notes}
                           </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {sr.subType === 'penawaran' && (
-                      <div className="text-xs text-slate-700">
-                        <strong className="text-blue-900">[{sr.offerStatus}]</strong> {sr.offerNotes}
-                        {sr.followUpDate ? ` · Follow-Up: ${formatDateID(sr.followUpDate)}` : ''}
-                      </div>
-                    )}
-
-                    {sr.subType === 'noo' && (
-                      <div className="text-xs text-slate-700 space-y-0.5">
-                        <div>
-                          {sr.outletType}
-                          {sr.outletOwner ? ` · Pemilik: ${sr.outletOwner}` : ''}
-                          {sr.outletPhone ? ` (${sr.outletPhone})` : ''}
-                        </div>
-                        {sr.outletAddress && <div>Alamat: {sr.outletAddress}</div>}
-                        {sr.outletPotential && <div>Potensi: {sr.outletPotential}</div>}
-                      </div>
-                    )}
-
-                    {sr.notes && (
-                      <div className="text-xs text-slate-600">
-                        <strong>Catatan:</strong> {sr.notes}
-                      </div>
-                    )}
-                    {sr.fieldNotes && (
-                      <div className="text-xs text-amber-900 bg-amber-50/80 rounded-lg px-2.5 py-1.5 border border-amber-200">
-                        <strong>Catatan Lapangan:</strong> {sr.fieldNotes}
-                      </div>
-                    )}
-
-                    {(sr.photos.length > 0 || (sr.adminAttachments?.length ?? 0) > 0) && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {sr.photos.map((ph, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() =>
-                              onOpenPhoto({
-                                url: ph.photoUrl,
-                                title: `${sr.subType.toUpperCase()} · ${sr.outletName || sr.clientName}`,
-                                subtitle: formatDateTimeWIB(ph.capturedAt),
-                                notes: sr.fieldNotes || sr.notes,
-                                lat: sr.lat ?? undefined,
-                                lng: sr.lng ?? undefined,
-                              })
-                            }
-                            className="h-12 w-12 overflow-hidden rounded-lg border border-slate-300 bg-black"
-                          >
-                            <img src={ph.photoUrl} alt="Foto Sales Rep" className="h-full w-full object-cover" />
-                          </button>
-                        ))}
-                        {sr.adminAttachments?.map((att) => (
-                          <button
-                            key={`att-${att.id}`}
-                            type="button"
-                            onClick={() =>
-                              onOpenPhoto({
-                                url: att.photoUrl,
-                                title: `Lampiran Admin · ${sr.outletName || sr.clientName}`,
-                                subtitle: formatDateTimeWIB(att.createdAt),
-                                notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                              })
-                            }
-                            className="h-12 w-12 overflow-hidden rounded-lg border-2 border-amber-500"
-                          >
-                            <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {sr.lat !== null && sr.lng !== null && (
-                      <a
-                        href={`https://www.google.com/maps?q=${sr.lat},${sr.lng}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-bold text-blue-900 hover:underline"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        <span>Lokasi GPS</span>
-                      </a>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Laporan Harian Terstruktur */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="text-base font-extrabold text-slate-950">
-              Riwayat Laporan Harian (SPG/SPB / SMD / Event)
-            </h2>
-            {!todayData?.dailyReports?.length ? (
-              <p className="mt-3 text-sm text-slate-500">
-                Belum ada laporan harian terstruktur hari ini.
-              </p>
-            ) : (
-              <div className="mt-4 grid gap-3 md:grid-cols-2">
-                {todayData.dailyReports.map((dr) => {
-                  const drTx =
-                    dr.transactionType ||
-                    (dr.reportType === 'spg_stay' || dr.reportType === 'event' ? 'sell_out' : '');
-                  return (
-                  <div
-                    key={dr.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="inline-block rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                            {reportTypeLabel(dr.reportType)}
-                          </span>
-                          {(drTx === 'sell_in' || drTx === 'mixed') && (
-                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
-                              SELL IN
-                            </span>
-                          )}
-                          {(drTx === 'sell_out' || drTx === 'mixed') && (
-                            <span className="rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-emerald-300 bg-emerald-50 text-emerald-900">
-                              SELL OUT
-                            </span>
-                          )}
-                        </div>
-                        <h3 className="mt-1 text-sm font-extrabold text-slate-950">
-                          {dr.reportType === 'event' ? dr.eventName : dr.clientName}
-                        </h3>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="font-mono text-sm font-extrabold tabular-nums whitespace-nowrap text-orange-700">
-                          {formatRupiah(
-                            dr.reportType === 'event'
-                              ? dr.realizedSalesAmount
-                              : dr.totalSalesAmount
-                          )}
-                        </div>
-                        <div className="font-mono text-[11px] whitespace-nowrap text-slate-500">
-                          {formatTimeWIB(dr.reportedAt)}
-                        </div>
-                      </div>
-                    </div>
-
-                    {dr.salesItems.length > 0 && (
-                      <div className="text-xs text-slate-700 space-y-0.5 border-t border-slate-200 pt-2">
-                        {dr.salesItems.map((it, idx) => (
-                          <div key={idx} className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                            <span className="flex items-center gap-1.5 flex-wrap">
-                              <span>
-                                {it.productName} ({formatLineItemQtyText(it)})
-                              </span>
-                              <span
-                                className={`rounded px-1.5 py-0.5 text-[9px] font-sans font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border ${
-                                  it.transactionType === 'sell_in'
-                                    ? 'border-blue-300 bg-blue-50 text-blue-900'
-                                    : 'border-emerald-300 bg-emerald-50 text-emerald-900'
-                                }`}
+                        )}
+                        {cr.fieldNotes && (
+                          <div className="text-[11px] text-amber-900 bg-amber-50/80 rounded-lg px-2 py-1 border border-amber-200">
+                            <strong>Catatan Lapangan:</strong> {cr.fieldNotes}
+                          </div>
+                        )}
+                        {((cr.adminAttachments && cr.adminAttachments.length > 0) ||
+                          (cr.lat !== null && cr.lng !== null)) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <div className="flex flex-wrap gap-1.5">
+                              {cr.adminAttachments?.map((att) => (
+                                <button
+                                  key={`att-${att.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: att.photoUrl,
+                                      title: `Lampiran Admin · ${cr.customerName}`,
+                                      subtitle: formatDateTimeWIB(att.createdAt),
+                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                    })
+                                  }
+                                  className="h-8 w-8 overflow-hidden rounded-md border-2 border-amber-500"
+                                >
+                                  <img
+                                    src={att.photoUrl}
+                                    alt="Lampiran Admin"
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                            {cr.lat !== null && cr.lng !== null && (
+                              <a
+                                href={`https://www.google.com/maps?q=${cr.lat},${cr.lng}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-900 hover:underline whitespace-nowrap"
                               >
-                                {it.transactionType === 'sell_in' ? 'SELL IN' : 'SELL OUT'}
-                              </span>
-                            </span>
-                            <span className="shrink-0">{formatRupiah(it.totalAmount)}</span>
+                                <ExternalLink className="h-3 w-3" />
+                                <span>Peta GPS</span>
+                              </a>
+                            )}
                           </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {dr.offerNotes && (
-                      <div className="text-xs text-slate-700">
-                        <strong>Penawaran:</strong> {dr.offerNotes}
-                      </div>
-                    )}
-                    {dr.notes && (
-                      <div className="text-xs text-slate-600">
-                        <strong>Catatan:</strong> {dr.notes}
-                      </div>
-                    )}
-                    {dr.fieldNotes && (
-                      <div className="text-xs text-amber-900 bg-amber-50/80 rounded-lg px-2.5 py-1.5 border border-amber-200">
-                        <strong>Catatan Lapangan:</strong> {dr.fieldNotes}
-                      </div>
-                    )}
-
-                    {dr.reportType === 'event' && (
-                      <div className="text-xs text-slate-700 space-y-1 border-t border-slate-200 pt-2">
-                        <div>
-                          Target / Realisasi Sales: {formatRupiah(dr.targetSalesAmount)} /{' '}
-                          <strong>{formatRupiah(dr.realizedSalesAmount)}</strong>
-                        </div>
-                        <div>
-                          Pengunjung: {dr.realizedVisitors} / {dr.targetVisitors} orang · Total
-                          Biaya: <strong>{formatRupiah(dr.totalExpense)}</strong>
-                        </div>
-                        {dr.obstacles && <div>Kendala: {dr.obstacles}</div>}
-                        {dr.suggestions && <div>Saran: {dr.suggestions}</div>}
-                      </div>
-                    )}
-
-                    {(dr.photos.length > 0 || (dr.adminAttachments?.length ?? 0) > 0) && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {dr.photos.map((ph) => (
-                          <button
-                            key={ph.id}
-                            type="button"
-                            onClick={() =>
-                              onOpenPhoto({
-                                url: ph.photoUrl,
-                                title: `${reportTypeLabel(dr.reportType)} · ${
-                                  dr.reportType === 'event' ? dr.eventName : dr.clientName
-                                }`,
-                                subtitle: `${
-                                  ph.photoKind === 'transaction_proof'
-                                    ? 'Bukti Transaksi'
-                                    : 'Foto Kegiatan'
-                                } · ${formatDateTimeWIB(ph.capturedAt)}`,
-                                notes: dr.fieldNotes || dr.notes,
-                                lat: dr.lat ?? undefined,
-                                lng: dr.lng ?? undefined,
-                              })
-                            }
-                            className="h-12 w-12 overflow-hidden rounded-lg border border-slate-300 bg-black"
-                          >
-                            <img
-                              src={ph.photoUrl}
-                              alt="Foto kegiatan"
-                              className="h-full w-full object-cover"
-                            />
-                          </button>
-                        ))}
-                        {dr.adminAttachments?.map((att) => (
-                          <button
-                            key={`att-${att.id}`}
-                            type="button"
-                            onClick={() =>
-                              onOpenPhoto({
-                                url: att.photoUrl,
-                                title: `Lampiran Admin · ${dr.eventName || dr.clientName}`,
-                                subtitle: formatDateTimeWIB(att.createdAt),
-                                notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                              })
-                            }
-                            className="h-12 w-12 overflow-hidden rounded-lg border-2 border-amber-500"
-                          >
-                            <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {dr.lat !== null && dr.lng !== null && (
-                      <a
-                        href={`https://www.google.com/maps?q=${dr.lat},${dr.lng}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-bold text-blue-900 hover:underline"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        <span>Lokasi GPS</span>
-                      </a>
-                    )}
-                  </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Riwayat Kolektor */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-extrabold text-slate-950">
-                Riwayat Penagihan Kolektor Hari Ini
-              </h2>
-              <Receipt className="h-4 w-4 text-slate-500" />
-            </div>
-            {!todayData?.collectionReports?.length ? (
-              <p className="mt-3 text-sm text-slate-500">
-                Belum ada riwayat penagihan kolektor hari ini.
-              </p>
-            ) : (
-              <div className="mt-4 grid gap-3 md:grid-cols-2">
-                {todayData.collectionReports.map((cr) => (
-                  <div
-                    key={cr.id}
-                    className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5"
-                  >
-                    {cr.photoUrl && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenPhoto({
-                            url: cr.photoUrl,
-                            title: `${cr.customerName} · ${cr.invoiceNumber}`,
-                            subtitle: `${cr.visitStatus} · Tertagih ${formatRupiah(cr.collectedAmount)}`,
-                            notes: cr.fieldNotes || cr.notes || cr.reason,
-                            lat: cr.lat ?? undefined,
-                            lng: cr.lng ?? undefined,
-                          })
-                        }
-                        className="h-16 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-black"
-                      >
-                        <img
-                          src={cr.photoUrl}
-                          alt={cr.customerName}
-                          className="h-full w-full object-cover"
-                        />
-                      </button>
-                    )}
-                    <div className="min-w-0 flex-1 text-xs space-y-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <div className="text-sm font-extrabold text-slate-950">
-                            {cr.customerName}
-                          </div>
-                          <div className="font-mono text-[11px] text-slate-600">
-                            {cr.invoiceNumber} · {cr.paymentMethod}
-                          </div>
-                        </div>
-                        <span className="font-extrabold text-orange-700">{cr.visitStatus}</span>
-                      </div>
-                      <div className="font-mono text-xs">
-                        Tertagih:{' '}
-                        <strong className="text-emerald-700">
-                          {formatRupiah(cr.collectedAmount)}
-                        </strong>{' '}
-                        · Sisa: <strong>{formatRupiah(cr.remainingAmount)}</strong>
-                      </div>
-                      {cr.promiseDate && (
-                        <div className="text-amber-800 font-semibold">
-                          Janji Bayar: {formatDateID(cr.promiseDate)}
-                        </div>
-                      )}
-                      {(cr.reason || cr.notes) && (
-                        <div className="text-slate-600">
-                          {cr.reason ? `[${cr.reason}] ` : ''}
-                          {cr.notes}
-                        </div>
-                      )}
-                      {cr.fieldNotes && (
-                        <div className="text-xs text-amber-900 bg-amber-50/80 rounded-lg px-2 py-1 border border-amber-200">
-                          <strong>Catatan Lapangan:</strong> {cr.fieldNotes}
-                        </div>
-                      )}
-                      {cr.adminAttachments && cr.adminAttachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {cr.adminAttachments.map((att) => (
-                            <button
-                              key={`att-${att.id}`}
-                              type="button"
-                              onClick={() =>
-                                onOpenPhoto({
-                                  url: att.photoUrl,
-                                  title: `Lampiran Admin · ${cr.customerName}`,
-                                  subtitle: formatDateTimeWIB(att.createdAt),
-                                  notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                })
-                              }
-                              className="h-10 w-10 overflow-hidden rounded-lg border-2 border-amber-500"
-                            >
-                              <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      <div className="flex items-center gap-3 text-[11px] text-slate-500">
-                        <span className="font-mono">{formatTimeWIB(cr.visitedAt)}</span>
-                        {cr.lat !== null && cr.lng !== null && (
-                          <a
-                            href={`https://www.google.com/maps?q=${cr.lat},${cr.lng}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-bold text-blue-900 hover:underline"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            <span>Peta GPS</span>
-                          </a>
                         )}
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )
             )}
-          </div>
+          </section>
 
-          {/* Riwayat Tidak Masuk Kerja */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-extrabold text-slate-950">
-                Riwayat Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
-              </h2>
-              <CalendarOff className="h-4 w-4 text-orange-600" />
-            </div>
-            {!todayData?.absenceReports?.length ? (
-              <p className="mt-3 text-sm text-slate-500">
-                Tidak ada catatan Tidak Masuk Kerja yang aktif hari ini.
-              </p>
-            ) : (
-              <div className="mt-4 grid gap-3 md:grid-cols-2">
-                {todayData.absenceReports.map((ab) => (
-                  <div
-                    key={ab.id}
-                    className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50/40 p-3.5"
-                  >
-                    {ab.photoUrl && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenPhoto({
-                            url: ab.photoUrl,
-                            title: `${user.fullName} · ${ab.absenceType}`,
-                            subtitle: `${formatDateID(ab.startDate)} - ${formatDateID(ab.endDate)}`,
-                            notes: ab.fieldNotes || ab.reason,
-                          })
-                        }
-                        className="h-16 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-black"
-                      >
-                        <img src={ab.photoUrl} alt={ab.absenceType} className="h-full w-full object-cover" />
-                      </button>
-                    )}
-                    <div className="min-w-0 flex-1 text-xs space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                          {ab.absenceType}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          {formatTimeWIB(ab.submittedAt)}
-                        </span>
-                      </div>
-                      <div className="font-mono font-bold text-slate-900">
-                        {formatDateID(ab.startDate)}
-                        {ab.endDate !== ab.startDate ? ` s.d. ${formatDateID(ab.endDate)}` : ''}
-                      </div>
-                      <div className="text-slate-700">{ab.reason}</div>
-                      {ab.fieldNotes && (
-                        <div className="text-amber-900 italic">
-                          Catatan Lapangan: {ab.fieldNotes}
-                        </div>
-                      )}
-                      {ab.adminAttachments && ab.adminAttachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {ab.adminAttachments.map((att) => (
-                            <button
-                              key={`att-${att.id}`}
-                              type="button"
-                              onClick={() =>
-                                onOpenPhoto({
-                                  url: att.photoUrl,
-                                  title: `Lampiran Admin · ${ab.absenceType}`,
-                                  subtitle: formatDateTimeWIB(att.createdAt),
-                                  notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                })
-                              }
-                              className="h-10 w-10 overflow-hidden rounded-lg border-2 border-amber-500"
-                            >
-                              <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
+          {/* 6. Riwayat Tidak Masuk Kerja */}
+          <section
+            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+              collapsedHistory.absence ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleHistorySection('absence')}
+              aria-expanded={!collapsedHistory.absence}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedHistory.absence ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                  Riwayat Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
+                </h2>
+                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                  · {sortedHistory.absenceReports.length} catatan
+                </span>
               </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedHistory.absence ? 'Buka' : 'Tutup'}</span>
+                {collapsedHistory.absence ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {!collapsedHistory.absence && (
+              !sortedHistory.absenceReports.length ? (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Tidak ada catatan Tidak Masuk Kerja pada rentang waktu ini.
+                </p>
+              ) : (
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {sortedHistory.absenceReports.map((ab) => (
+                    <div
+                      key={ab.id}
+                      className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50/40 p-3"
+                    >
+                      {ab.photoUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPhoto({
+                              url: ab.photoUrl,
+                              title: `${user.fullName} · ${ab.absenceType}`,
+                              subtitle: `${formatDateID(ab.startDate)} - ${formatDateID(ab.endDate)}`,
+                              notes: ab.fieldNotes || ab.reason,
+                            })
+                          }
+                          className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-black"
+                        >
+                          <img
+                            src={ab.photoUrl}
+                            alt={ab.absenceType}
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                      )}
+                      <div className="min-w-0 flex-1 text-xs space-y-0.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
+                            <span className="text-xs sm:text-sm font-extrabold text-slate-950">
+                              {ab.absenceType}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-slate-700 tabular-nums whitespace-nowrap">
+                              · {formatDateID(ab.startDate)}
+                              {ab.endDate !== ab.startDate ? ` s.d. ${formatDateID(ab.endDate)}` : ''}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] sm:text-[11px] text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+                            {formatHistoryTs(ab.submittedAt)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] sm:text-xs text-slate-700 leading-snug">
+                          {ab.reason}
+                        </div>
+                        {ab.fieldNotes && (
+                          <div className="text-[11px] text-amber-900 italic">
+                            Catatan Lapangan: {ab.fieldNotes}
+                          </div>
+                        )}
+                        {ab.adminAttachments && ab.adminAttachments.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {ab.adminAttachments.map((att) => (
+                              <button
+                                key={`att-${att.id}`}
+                                type="button"
+                                onClick={() =>
+                                  onOpenPhoto({
+                                    url: att.photoUrl,
+                                    title: `Lampiran Admin · ${ab.absenceType}`,
+                                    subtitle: formatDateTimeWIB(att.createdAt),
+                                    notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                  })
+                                }
+                                className="h-8 w-8 overflow-hidden rounded-md border-2 border-amber-500"
+                              >
+                                <img
+                                  src={att.photoUrl}
+                                  alt="Lampiran Admin"
+                                  loading="lazy"
+                                  className="h-full w-full object-cover"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
             )}
-          </div>
+          </section>
         </div>
       )}
 
+      {/* ==================== TAB: CATATAN & PENGINGAT ==================== */}
+      {activeTab === 'tasks' && (
+        <EmployeeTasksPanel
+          currentUser={user}
+          onFeedback={setFeedback}
+          onCountsChange={(c) => {
+            setTaskBadgeCount(c.jatuhTempoHariIni > 0 ? c.jatuhTempoHariIni : c.aktif);
+            setTaskHasDueToday(c.jatuhTempoHariIni > 0);
+          }}
+        />
+      )}
+
+      {/* ==================== TAB: OUTLET NOO (VISIBILITAS HIRARKI KETAT) ==================== */}
+      {activeTab === 'noo' && canShowNooTab && (
+        <NooOutletsPanel
+          currentUser={user}
+          onOpenPhoto={onOpenPhoto}
+          onFeedback={setFeedback}
+        />
+      )}
+
       {/* Mobile Fixed Bottom Thumb Navigation Bar (56px height + safe area) */}
-      <nav className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md lg:hidden">
+      <nav className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md lg:hidden dark:bg-slate-900/95 dark:border-slate-800 transition-colors duration-150">
         <div
-          className={`mx-auto grid h-14 max-w-lg items-center pb-safe ${
-            isLeader ? 'grid-cols-5' : 'grid-cols-4'
-          }`}
+          className="mx-auto grid h-14 max-w-lg items-center pb-safe"
+          style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
         >
           {navItems.map((item) => {
             const active = activeTab === item.id;
@@ -3042,13 +3830,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex h-full flex-col items-center justify-center gap-0.5 px-1 transition ${
-                  active ? 'text-orange-600' : 'text-slate-600 hover:text-slate-950'
+                className={`flex h-full min-w-0 flex-col items-center justify-center gap-0.5 px-0.5 transition ${
+                  active
+                    ? 'text-orange-600 font-extrabold dark:text-orange-400'
+                    : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
                 {item.icon}
-                <span className="text-[10px] font-bold tracking-tight whitespace-nowrap">
-                  {item.label}
+                <span className="max-w-full truncate text-[9.5px] leading-tight font-bold tracking-tight whitespace-nowrap">
+                  {item.mobileLabel || item.label}
                 </span>
               </button>
             );

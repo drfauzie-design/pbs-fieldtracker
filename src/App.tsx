@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
+import { EntityDrilldownProvider } from './components/EntityDrilldownContext';
 import { FieldWorkspace } from './components/FieldWorkspace';
 import { PhotoLightboxModal } from './components/PhotoLightboxModal';
 import { getRoleRank, LightboxPhoto, User } from './types';
@@ -48,7 +49,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-950">
+    <div className="min-h-screen bg-slate-50 text-slate-950 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-150">
       {/* Persistent Header on ALL pages with CV. Pangan Berkah Sentosa in top-right corner */}
       <AppHeader
         user={user}
@@ -58,7 +59,7 @@ export default function App() {
 
       {booting ? (
         <div className="flex min-h-[calc(100vh-3.5rem)] items-center justify-center p-6">
-          <div className="text-sm font-bold text-slate-600">Memuat sistem...</div>
+          <div className="text-sm font-bold text-slate-600 dark:text-slate-400">Memuat sistem...</div>
         </div>
       ) : !user ? (
         <AuthScreen
@@ -69,15 +70,19 @@ export default function App() {
             setUser(loggedInUser);
           }}
         />
-      ) : getRoleRank(user.role) >= 3 ? (
-        <AdminDashboard
-          currentUser={user}
-          logoUrl={customLogoUrl}
-          onLogoUpdated={setCustomLogoUrl}
-          onOpenPhoto={setLightboxPhoto}
-        />
       ) : (
-        <FieldWorkspace user={user} onOpenPhoto={setLightboxPhoto} />
+        <EntityDrilldownProvider onOpenPhoto={setLightboxPhoto}>
+          {getRoleRank(user.role) >= 3 ? (
+            <AdminDashboard
+              currentUser={user}
+              logoUrl={customLogoUrl}
+              onLogoUpdated={setCustomLogoUrl}
+              onOpenPhoto={setLightboxPhoto}
+            />
+          ) : (
+            <FieldWorkspace user={user} onOpenPhoto={setLightboxPhoto} />
+          )}
+        </EntityDrilldownProvider>
       )}
 
       <PhotoLightboxModal photo={lightboxPhoto} onClose={() => setLightboxPhoto(null)} />

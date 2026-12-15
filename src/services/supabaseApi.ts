@@ -461,6 +461,744 @@ function isMissingTargetOptionalColumnError(err: any): boolean {
   return msg.includes('transaction_type') || msg.includes('created_by');
 }
 
+function isMissingColumnOrSchemaCacheError(err: any, columnNames?: string[]): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || err.hint || '').toLowerCase();
+  const isSchemaMissing =
+    code === 'PGRST204' ||
+    code === '42703' ||
+    /column .* does not exist/i.test(msg) ||
+    /could not find the ['"`]?[\w_]+['"`]? column/i.test(msg) ||
+    /schema cache/i.test(msg);
+  if (!isSchemaMissing) return false;
+  if (!columnNames || columnNames.length === 0) return true;
+  return columnNames.some((col) => msg.includes(col.toLowerCase()));
+}
+
+function isMissingTableOrSchemaCacheError(err: any, tableName?: string): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || err.hint || '').toLowerCase();
+  const missing =
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    /relation .* does not exist/i.test(msg) ||
+    /could not find the table/i.test(msg) ||
+    /schema cache/i.test(msg);
+  if (!missing) return false;
+  if (!tableName) return true;
+  return msg.includes(tableName.toLowerCase()) || code === '42P01' || code === 'PGRST205';
+}
+
+function enumerateDateKeys(startDate: string, endDate: string, maxDays = 366): string[] {
+  const s = parseDateKeyParts(startDate);
+  const e = parseDateKeyParts(endDate);
+  const startUtc = Date.UTC(s.year, s.month - 1, s.day);
+  const endUtc = Date.UTC(e.year, e.month - 1, e.day);
+  if (!Number.isFinite(startUtc) || !Number.isFinite(endUtc) || endUtc < startUtc) {
+    return [];
+  }
+  const list: string[] = [];
+  const oneDayMs = 86_400_000;
+  const totalDays = Math.min(maxDays, Math.floor((endUtc - startUtc) / oneDayMs) + 1);
+  for (let i = 0; i < totalDays; i++) {
+    list.push(formatUtcDateKey(new Date(startUtc + i * oneDayMs)));
+  }
+  return list;
+}
+
+const SPREADING_FALLBACK_SETTINGS_KEY = 'spreading_customers_fallback_json';
+
+function normalizeSpreadingPlaceType(raw: unknown): 'Warung' | 'Lapak' | 'Pembakar' {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'lapak') return 'Lapak';
+  if (s === 'pembakar') return 'Pembakar';
+  return 'Warung';
+}
+
+function mapSpreadingCustomerRow(row: any) {
+  const photoFilename = String(row.photo_filename ?? row.photoFilename ?? '').trim();
+  const rawPhotoUrl = String(row.photo_url ?? row.photoUrl ?? '').trim();
+  const photoUrl = rawPhotoUrl || (photoFilename ? resolveStorageUrl(photoFilename) : '');
+  const latRaw = row.lat;
+  const lngRaw = row.lng;
+  const accRaw = row.accuracy;
+  return {
+    id: Number(row.id || 0),
+    businessName: String(row.business_name ?? row.businessName ?? '').trim(),
+    placeType: normalizeSpreadingPlaceType(row.place_type ?? row.placeType),
+    ownerName: String(row.owner_name ?? row.ownerName ?? '').trim(),
+    phone: String(row.phone ?? '').trim(),
+    address: String(row.address ?? '').trim(),
+    areaId:
+      row.area_id !== undefined && row.area_id !== null && row.area_id !== ''
+        ? Number(row.area_id)
+        : row.areaId !== undefined && row.areaId !== null && row.areaId !== ''
+        ? Number(row.areaId)
+        : null,
+    areaName: String(row.area_name ?? row.areaName ?? row.areas?.name ?? '').trim(),
+    subAreaId:
+      row.sub_area_id !== undefined && row.sub_area_id !== null && row.sub_area_id !== ''
+        ? Number(row.sub_area_id)
+        : row.subAreaId !== undefined && row.subAreaId !== null && row.subAreaId !== ''
+        ? Number(row.subAreaId)
+        : null,
+    subAreaName: String(row.sub_area_name ?? row.subAreaName ?? row.sub_areas?.name ?? '').trim(),
+    lat: latRaw !== null && latRaw !== undefined && latRaw !== '' && Number.isFinite(Number(latRaw)) ? Number(latRaw) : null,
+    lng: lngRaw !== null && lngRaw !== undefined && lngRaw !== '' && Number.isFinite(Number(lngRaw)) ? Number(lngRaw) : null,
+    accuracy: accRaw !== null && accRaw !== undefined && accRaw !== '' && Number.isFinite(Number(accRaw)) ? Number(accRaw) : null,
+    productsText: String(row.products_text ?? row.productsText ?? '').trim(),
+    spreadingNotes: String(row.spreading_notes ?? row.spreadingNotes ?? '').trim(),
+    photoFilename,
+    photoUrl,
+    dailyReportId:
+      row.daily_report_id !== null && row.daily_report_id !== undefined
+        ? Number(row.daily_report_id)
+        : row.dailyReportId !== null && row.dailyReportId !== undefined
+        ? Number(row.dailyReportId)
+        : null,
+    createdByUserId:
+      row.created_by_user_id !== null && row.created_by_user_id !== undefined
+        ? Number(row.created_by_user_id)
+        : row.createdByUserId !== null && row.createdByUserId !== undefined
+        ? Number(row.createdByUserId)
+        : null,
+    createdByName: String(row.created_by_name ?? row.createdByName ?? '').trim(),
+    updatedByUserId:
+      row.updated_by_user_id !== null && row.updated_by_user_id !== undefined
+        ? Number(row.updated_by_user_id)
+        : row.updatedByUserId !== null && row.updatedByUserId !== undefined
+        ? Number(row.updatedByUserId)
+        : null,
+    updatedByName: String(row.updated_by_name ?? row.updatedByName ?? '').trim(),
+    dateKey: String(row.date_key ?? row.dateKey ?? '').trim(),
+    createdAt: String(row.created_at ?? row.createdAt ?? '').trim(),
+    updatedAt: String(row.updated_at ?? row.updatedAt ?? row.created_at ?? row.createdAt ?? '').trim(),
+  };
+}
+
+async function loadSpreadingCustomersFallback(supabase: any): Promise<any[]> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', SPREADING_FALLBACK_SETTINGS_KEY)
+      .maybeSingle();
+    const parsed = safeJsonParse<any[]>(data?.value, []);
+    return Array.isArray(parsed) ? parsed.map(mapSpreadingCustomerRow) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveSpreadingCustomersFallback(supabase: any, list: any[]): Promise<void> {
+  await supabase.from('app_settings').upsert({
+    key: SPREADING_FALLBACK_SETTINGS_KEY,
+    value: JSON.stringify(list),
+  });
+}
+
+async function insertSpreadingCustomerSafe(
+  supabase: any,
+  payload: {
+    businessName: string;
+    placeType: 'Warung' | 'Lapak' | 'Pembakar';
+    ownerName: string;
+    phone: string;
+    address: string;
+    areaId: number | null;
+    areaName: string;
+    subAreaId: number | null;
+    subAreaName: string;
+    lat: number | null;
+    lng: number | null;
+    accuracy: number | null;
+    productsText: string;
+    spreadingNotes: string;
+    photoFilename: string;
+    photoUrl: string;
+    dailyReportId: number | null;
+    createdByUserId: number | null;
+    createdByName: string;
+    dateKey: string;
+    createdAt: string;
+  }
+): Promise<{ customer: ReturnType<typeof mapSpreadingCustomerRow>; usingFallbackStorage: boolean }> {
+  const insertRow = {
+    business_name: payload.businessName,
+    place_type: payload.placeType,
+    owner_name: payload.ownerName,
+    phone: payload.phone,
+    address: payload.address,
+    area_id: payload.areaId,
+    area_name: payload.areaName,
+    sub_area_id: payload.subAreaId,
+    sub_area_name: payload.subAreaName,
+    lat: payload.lat,
+    lng: payload.lng,
+    accuracy: payload.accuracy,
+    products_text: payload.productsText,
+    spreading_notes: payload.spreadingNotes,
+    photo_filename: payload.photoFilename,
+    photo_url: payload.photoUrl,
+    daily_report_id: payload.dailyReportId,
+    created_by_user_id: payload.createdByUserId,
+    created_by_name: payload.createdByName,
+    updated_by_user_id: payload.createdByUserId,
+    updated_by_name: payload.createdByName,
+    date_key: payload.dateKey,
+    created_at: payload.createdAt,
+    updated_at: payload.createdAt,
+  };
+
+  let res = await supabase.from('spreading_customers').insert(insertRow).select().single();
+  if (res.error && isMissingTableOrSchemaCacheError(res.error, 'spreading_customers')) {
+    const existing = await loadSpreadingCustomersFallback(supabase);
+    const nextId = existing.reduce((max, item) => Math.max(max, Number(item.id || 0)), 0) + 1;
+    const mapped = mapSpreadingCustomerRow({
+      ...insertRow,
+      id: nextId,
+    });
+    await saveSpreadingCustomersFallback(supabase, [mapped, ...existing]);
+    return { customer: mapped, usingFallbackStorage: true };
+  }
+
+  if (res.error && isMissingColumnOrSchemaCacheError(res.error)) {
+    const minimalRow = {
+      business_name: payload.businessName,
+      place_type: payload.placeType,
+      owner_name: payload.ownerName,
+      phone: payload.phone,
+      address: payload.address,
+      area_name: payload.areaName,
+      lat: payload.lat,
+      lng: payload.lng,
+      products_text: payload.productsText,
+      spreading_notes: payload.spreadingNotes,
+      photo_url: payload.photoUrl,
+      created_by_name: payload.createdByName,
+      date_key: payload.dateKey,
+    };
+    res = await supabase.from('spreading_customers').insert(minimalRow).select().single();
+  }
+
+  if (res.error || !res.data) {
+    throw new ApiError(res.error?.message || 'Gagal menyimpan data kustomer spreading.', 400);
+  }
+  return { customer: mapSpreadingCustomerRow(res.data), usingFallbackStorage: false };
+}
+
+const NOO_OUTLETS_FALLBACK_SETTINGS_KEY = 'noo_outlets_fallback_json';
+const NOO_META_FALLBACK_SETTINGS_KEY = 'noo_meta_fallback_json';
+
+type NooRegistrationStatusValue = 'sedang_proses_registrasi' | 'telah_disetujui';
+
+function normalizeNooRegistrationStatus(raw: unknown): NooRegistrationStatusValue {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_');
+  if (
+    s === 'telah_disetujui' ||
+    s === 'disetujui' ||
+    s === 'approved' ||
+    s === 'aktif'
+  ) {
+    return 'telah_disetujui';
+  }
+  return 'sedang_proses_registrasi';
+}
+
+interface NooChecklistMeta {
+  formFilled: boolean;
+  ktpCompleted: boolean;
+  npwpCompleted: boolean;
+  siupCompleted: boolean;
+  registrationStatus: NooRegistrationStatusValue;
+}
+
+/**
+ * Strict recursive hierarchy resolver for NOO (New Open Outlet):
+ * - Sales (no subordinates): can ONLY view/edit NOO created by themselves.
+ * - Upline managers (Leader, ASM, RSM, NSM, etc.): can ONLY view/manage NOO created by
+ *   themselves OR by any direct/indirect subordinate in their recursive `leader_id` chain.
+ * - Super Admin: root of the organization hierarchy.
+ * No area-based bleed or peer visibility is permitted.
+ */
+function resolveNooHierarchyScope(
+  viewer: { id: number; role: string; fullName?: string },
+  rawUsers: any[]
+) {
+  const viewerId = Number(viewer.id);
+  const viewerRank = getRoleRank(viewer.role);
+  const isSuperAdmin = viewer.role === 'Super Admin';
+
+  const userById = new Map<number, any>();
+  const childrenByLeader = new Map<number, number[]>();
+
+  for (const u of rawUsers || []) {
+    const uid = Number(u.id);
+    if (!Number.isInteger(uid) || uid <= 0) continue;
+    userById.set(uid, u);
+    const lid = u.leader_id !== null && u.leader_id !== undefined ? Number(u.leader_id) : null;
+    if (lid && Number.isInteger(lid) && lid > 0 && lid !== uid) {
+      const list = childrenByLeader.get(lid) || [];
+      list.push(uid);
+      childrenByLeader.set(lid, list);
+    }
+  }
+
+  const subordinateUserIds = new Set<number>();
+  const queue: number[] = [viewerId];
+  const visited = new Set<number>([viewerId]);
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const children = childrenByLeader.get(currentId) || [];
+    for (const childId of children) {
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        subordinateUserIds.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+
+  const allowedCreatorUserIds = new Set<number>([viewerId, ...subordinateUserIds]);
+
+  const canViewCreator = (creatorUserId: number | null | undefined): boolean => {
+    if (isSuperAdmin) return true;
+    const cid = Number(creatorUserId || 0);
+    if (!cid) return false;
+    return allowedCreatorUserIds.has(cid);
+  };
+
+  const canEditCreator = (creatorUserId: number | null | undefined): boolean => {
+    return canViewCreator(creatorUserId);
+  };
+
+  const canApproveCreator = (creatorUserId: number | null | undefined): boolean => {
+    if (isSuperAdmin) return true;
+    const cid = Number(creatorUserId || 0);
+    if (!cid || !allowedCreatorUserIds.has(cid)) return false;
+    if (subordinateUserIds.has(cid)) return true;
+    if (cid === viewerId && viewerRank >= 2) return true;
+    return false;
+  };
+
+  const canDeleteCreator = (creatorUserId: number | null | undefined): boolean => {
+    if (isSuperAdmin) return true;
+    if (viewerRank < 3) return false;
+    return canViewCreator(creatorUserId);
+  };
+
+  const scopeDescription = isSuperAdmin
+    ? 'Seluruh hirarki organisasi (Super Admin)'
+    : subordinateUserIds.size > 0
+    ? `NOO milik Anda + ${subordinateUserIds.size} bawahan dalam rantai hirarki`
+    : 'Hanya NOO yang Anda buat sendiri';
+
+  return {
+    viewerId,
+    viewerRank,
+    isSuperAdmin,
+    userById,
+    subordinateUserIds,
+    allowedCreatorUserIds,
+    canViewCreator,
+    canEditCreator,
+    canApproveCreator,
+    canDeleteCreator,
+    scopeDescription,
+  };
+}
+
+async function loadNooMetaFallbackMap(supabase: any): Promise<Record<string, NooChecklistMeta>> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', NOO_META_FALLBACK_SETTINGS_KEY)
+      .maybeSingle();
+    const parsed = safeJsonParse<Record<string, NooChecklistMeta>>(data?.value, {});
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveNooMetaFallbackEntry(
+  supabase: any,
+  keys: string[],
+  meta: NooChecklistMeta
+): Promise<void> {
+  const cleanKeys = keys.filter(Boolean);
+  if (cleanKeys.length === 0) return;
+  try {
+    const current = await loadNooMetaFallbackMap(supabase);
+    for (const k of cleanKeys) {
+      current[k] = meta;
+    }
+    await supabase.from('app_settings').upsert({
+      key: NOO_META_FALLBACK_SETTINGS_KEY,
+      value: JSON.stringify(current),
+    });
+  } catch {
+    // Non-fatal fallback persistence
+  }
+}
+
+function resolveNooChecklistFromRow(
+  row: any,
+  fallbackMeta?: Partial<NooChecklistMeta> | null
+): NooChecklistMeta {
+  const hasColForm = row?.form_filled !== undefined || row?.formFilled !== undefined;
+  const hasColKtp = row?.ktp_completed !== undefined || row?.ktpCompleted !== undefined;
+  const hasColNpwp = row?.npwp_completed !== undefined || row?.npwpCompleted !== undefined;
+  const hasColSiup = row?.siup_completed !== undefined || row?.siupCompleted !== undefined;
+  const hasColStatus =
+    (row?.registration_status !== undefined && row?.registration_status !== null && row?.registration_status !== '') ||
+    (row?.registrationStatus !== undefined && row?.registrationStatus !== null && row?.registrationStatus !== '');
+
+  return {
+    formFilled: hasColForm
+      ? Boolean(row.form_filled ?? row.formFilled)
+      : Boolean(fallbackMeta?.formFilled),
+    ktpCompleted: hasColKtp
+      ? Boolean(row.ktp_completed ?? row.ktpCompleted)
+      : Boolean(fallbackMeta?.ktpCompleted),
+    npwpCompleted: hasColNpwp
+      ? Boolean(row.npwp_completed ?? row.npwpCompleted)
+      : Boolean(fallbackMeta?.npwpCompleted),
+    siupCompleted: hasColSiup
+      ? Boolean(row.siup_completed ?? row.siupCompleted)
+      : Boolean(fallbackMeta?.siupCompleted),
+    registrationStatus: hasColStatus
+      ? normalizeNooRegistrationStatus(row.registration_status ?? row.registrationStatus)
+      : normalizeNooRegistrationStatus(fallbackMeta?.registrationStatus),
+  };
+}
+
+function mapNooOutletRow(row: any, fallbackMap?: Record<string, NooChecklistMeta>) {
+  const id = Number(row.id || 0);
+  const salesRepReportId =
+    row.sales_rep_report_id !== null && row.sales_rep_report_id !== undefined
+      ? Number(row.sales_rep_report_id)
+      : row.salesRepReportId !== null && row.salesRepReportId !== undefined
+      ? Number(row.salesRepReportId)
+      : null;
+  const metaFallback =
+    (id && fallbackMap?.[`noo:${id}`]) ||
+    (salesRepReportId && fallbackMap?.[`sr:${salesRepReportId}`]) ||
+    null;
+  const checklist = resolveNooChecklistFromRow(row, metaFallback);
+  const photoFilename = String(row.photo_filename ?? row.photoFilename ?? '').trim();
+  const rawPhotoUrl = String(row.photo_url ?? row.photoUrl ?? '').trim();
+  const photoUrl = rawPhotoUrl || (photoFilename ? resolveStorageUrl(photoFilename) : '');
+  const latRaw = row.lat;
+  const lngRaw = row.lng;
+  const accRaw = row.accuracy;
+
+  return {
+    id,
+    outletName: String(row.outlet_name ?? row.outletName ?? '').trim(),
+    outletAddress: String(row.outlet_address ?? row.outletAddress ?? '').trim(),
+    outletOwner: String(row.outlet_owner ?? row.outletOwner ?? '').trim(),
+    outletPhone: String(row.outlet_phone ?? row.outletPhone ?? '').trim(),
+    outletType: String(row.outlet_type ?? row.outletType ?? '').trim(),
+    outletPotential: String(row.outlet_potential ?? row.outletPotential ?? '').trim(),
+    areaId:
+      row.area_id !== undefined && row.area_id !== null && row.area_id !== ''
+        ? Number(row.area_id)
+        : row.areaId !== undefined && row.areaId !== null && row.areaId !== ''
+        ? Number(row.areaId)
+        : null,
+    areaName: String(row.area_name ?? row.areaName ?? row.areas?.name ?? '').trim(),
+    subAreaId:
+      row.sub_area_id !== undefined && row.sub_area_id !== null && row.sub_area_id !== ''
+        ? Number(row.sub_area_id)
+        : row.subAreaId !== undefined && row.subAreaId !== null && row.subAreaId !== ''
+        ? Number(row.subAreaId)
+        : null,
+    subAreaName: String(row.sub_area_name ?? row.subAreaName ?? row.sub_areas?.name ?? '').trim(),
+    lat: latRaw !== null && latRaw !== undefined && latRaw !== '' && Number.isFinite(Number(latRaw)) ? Number(latRaw) : null,
+    lng: lngRaw !== null && lngRaw !== undefined && lngRaw !== '' && Number.isFinite(Number(lngRaw)) ? Number(lngRaw) : null,
+    accuracy: accRaw !== null && accRaw !== undefined && accRaw !== '' && Number.isFinite(Number(accRaw)) ? Number(accRaw) : null,
+    formFilled: checklist.formFilled,
+    ktpCompleted: checklist.ktpCompleted,
+    npwpCompleted: checklist.npwpCompleted,
+    siupCompleted: checklist.siupCompleted,
+    registrationStatus: checklist.registrationStatus,
+    notes: String(row.notes ?? '').trim(),
+    fieldNotes: String(row.field_notes ?? row.fieldNotes ?? '').trim(),
+    photoFilename,
+    photoUrl,
+    salesRepReportId,
+    createdByUserId:
+      row.created_by_user_id !== null && row.created_by_user_id !== undefined
+        ? Number(row.created_by_user_id)
+        : row.createdByUserId !== null && row.createdByUserId !== undefined
+        ? Number(row.createdByUserId)
+        : null,
+    createdByName: String(row.created_by_name ?? row.createdByName ?? '').trim(),
+    updatedByUserId:
+      row.updated_by_user_id !== null && row.updated_by_user_id !== undefined
+        ? Number(row.updated_by_user_id)
+        : row.updatedByUserId !== null && row.updatedByUserId !== undefined
+        ? Number(row.updatedByUserId)
+        : null,
+    updatedByName: String(row.updated_by_name ?? row.updatedByName ?? '').trim(),
+    dateKey: String(row.date_key ?? row.dateKey ?? '').trim(),
+    createdAt: String(row.created_at ?? row.createdAt ?? '').trim(),
+    updatedAt: String(row.updated_at ?? row.updatedAt ?? row.created_at ?? row.createdAt ?? '').trim(),
+  };
+}
+
+async function loadNooOutletsFallback(supabase: any): Promise<ReturnType<typeof mapNooOutletRow>[]> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', NOO_OUTLETS_FALLBACK_SETTINGS_KEY)
+      .maybeSingle();
+    const parsed = safeJsonParse<any[]>(data?.value, []);
+    return Array.isArray(parsed) ? parsed.map((r) => mapNooOutletRow(r)) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveNooOutletsFallback(supabase: any, list: any[]): Promise<void> {
+  await supabase.from('app_settings').upsert({
+    key: NOO_OUTLETS_FALLBACK_SETTINGS_KEY,
+    value: JSON.stringify(list),
+  });
+}
+
+async function loadNooOutletsAndMetaSafe(supabase: any): Promise<{
+  outlets: ReturnType<typeof mapNooOutletRow>[];
+  bySalesRepId: Map<number, ReturnType<typeof mapNooOutletRow>>;
+  metaFallbackMap: Record<string, NooChecklistMeta>;
+  usingFallbackStorage: boolean;
+}> {
+  const metaFallbackMap = await loadNooMetaFallbackMap(supabase);
+  let outlets: ReturnType<typeof mapNooOutletRow>[] = [];
+  let usingFallbackStorage = false;
+  try {
+    const res = await supabase.from('noo_outlets').select('*').order('created_at', { ascending: false });
+    if (res.error) {
+      if (isMissingTableOrSchemaCacheError(res.error, 'noo_outlets')) {
+        usingFallbackStorage = true;
+        outlets = await loadNooOutletsFallback(supabase);
+      }
+    } else {
+      outlets = (res.data || []).map((r: any) => mapNooOutletRow(r, metaFallbackMap));
+    }
+  } catch {
+    usingFallbackStorage = true;
+    outlets = await loadNooOutletsFallback(supabase);
+  }
+  const bySalesRepId = new Map<number, ReturnType<typeof mapNooOutletRow>>();
+  for (const o of outlets) {
+    if (o.salesRepReportId) {
+      bySalesRepId.set(o.salesRepReportId, o);
+    }
+  }
+  return { outlets, bySalesRepId, metaFallbackMap, usingFallbackStorage };
+}
+
+async function upsertNooOutletSafe(
+  supabase: any,
+  payload: {
+    outletName: string;
+    outletAddress: string;
+    outletOwner: string;
+    outletPhone: string;
+    outletType: string;
+    outletPotential: string;
+    areaId: number | null;
+    areaName: string;
+    subAreaId: number | null;
+    subAreaName: string;
+    lat: number | null;
+    lng: number | null;
+    accuracy: number | null;
+    formFilled: boolean;
+    ktpCompleted: boolean;
+    npwpCompleted: boolean;
+    siupCompleted: boolean;
+    registrationStatus: NooRegistrationStatusValue;
+    notes: string;
+    fieldNotes: string;
+    photoFilename: string;
+    photoUrl: string;
+    salesRepReportId: number | null;
+    createdByUserId: number | null;
+    createdByName: string;
+    updatedByUserId?: number | null;
+    updatedByName?: string;
+    dateKey: string;
+    timestampIso: string;
+  }
+): Promise<{ outlet: ReturnType<typeof mapNooOutletRow>; usingFallbackStorage: boolean }> {
+  const checklistMeta: NooChecklistMeta = {
+    formFilled: Boolean(payload.formFilled),
+    ktpCompleted: Boolean(payload.ktpCompleted),
+    npwpCompleted: Boolean(payload.npwpCompleted),
+    siupCompleted: Boolean(payload.siupCompleted),
+    registrationStatus: normalizeNooRegistrationStatus(payload.registrationStatus),
+  };
+
+  const fullRow: Record<string, any> = {
+    outlet_name: payload.outletName,
+    outlet_address: payload.outletAddress,
+    outlet_owner: payload.outletOwner,
+    outlet_phone: payload.outletPhone,
+    outlet_type: payload.outletType,
+    outlet_potential: payload.outletPotential,
+    area_id: payload.areaId,
+    area_name: payload.areaName,
+    sub_area_id: payload.subAreaId,
+    sub_area_name: payload.subAreaName,
+    lat: payload.lat,
+    lng: payload.lng,
+    accuracy: payload.accuracy,
+    form_filled: checklistMeta.formFilled,
+    ktp_completed: checklistMeta.ktpCompleted,
+    npwp_completed: checklistMeta.npwpCompleted,
+    siup_completed: checklistMeta.siupCompleted,
+    registration_status: checklistMeta.registrationStatus,
+    notes: payload.notes,
+    field_notes: payload.fieldNotes,
+    photo_filename: payload.photoFilename,
+    photo_url: payload.photoUrl,
+    sales_rep_report_id: payload.salesRepReportId,
+    created_by_user_id: payload.createdByUserId,
+    created_by_name: payload.createdByName,
+    updated_by_user_id: payload.updatedByUserId ?? payload.createdByUserId,
+    updated_by_name: payload.updatedByName ?? payload.createdByName,
+    date_key: payload.dateKey,
+    updated_at: payload.timestampIso,
+  };
+
+  const minimalRow: Record<string, any> = {
+    outlet_name: payload.outletName,
+    outlet_address: payload.outletAddress,
+    outlet_owner: payload.outletOwner,
+    outlet_phone: payload.outletPhone,
+    outlet_type: payload.outletType,
+    outlet_potential: payload.outletPotential,
+    area_name: payload.areaName,
+    lat: payload.lat,
+    lng: payload.lng,
+    notes: payload.notes,
+    field_notes: payload.fieldNotes,
+    photo_url: payload.photoUrl,
+    created_by_name: payload.createdByName,
+    date_key: payload.dateKey,
+  };
+
+  // Check if linked row already exists by sales_rep_report_id
+  let existingRow: any = null;
+  if (payload.salesRepReportId) {
+    const findRes = await supabase
+      .from('noo_outlets')
+      .select('*')
+      .eq('sales_rep_report_id', payload.salesRepReportId)
+      .maybeSingle();
+    if (findRes.error && isMissingTableOrSchemaCacheError(findRes.error, 'noo_outlets')) {
+      const list = await loadNooOutletsFallback(supabase);
+      const idx = list.findIndex((o) => o.salesRepReportId === payload.salesRepReportId);
+      if (idx >= 0) {
+        const updated = mapNooOutletRow({
+          ...list[idx],
+          ...fullRow,
+          id: list[idx].id,
+          created_at: list[idx].createdAt || payload.timestampIso,
+        });
+        list[idx] = updated;
+        await saveNooOutletsFallback(supabase, list);
+        await saveNooMetaFallbackEntry(supabase, [`noo:${updated.id}`, `sr:${payload.salesRepReportId}`], checklistMeta);
+        return { outlet: updated, usingFallbackStorage: true };
+      }
+      const nextId = list.reduce((m, item) => Math.max(m, Number(item.id || 0)), 0) + 1;
+      const inserted = mapNooOutletRow({ ...fullRow, id: nextId, created_at: payload.timestampIso });
+      await saveNooOutletsFallback(supabase, [inserted, ...list]);
+      await saveNooMetaFallbackEntry(supabase, [`noo:${inserted.id}`, `sr:${payload.salesRepReportId}`], checklistMeta);
+      return { outlet: inserted, usingFallbackStorage: true };
+    }
+    if (!findRes.error && findRes.data) {
+      existingRow = findRes.data;
+    }
+  }
+
+  let res: any;
+  let usedColumnFallback = false;
+  if (existingRow) {
+    res = await supabase
+      .from('noo_outlets')
+      .update(fullRow)
+      .eq('id', Number(existingRow.id))
+      .select()
+      .single();
+    if (res.error && isMissingColumnOrSchemaCacheError(res.error)) {
+      usedColumnFallback = true;
+      res = await supabase
+        .from('noo_outlets')
+        .update(minimalRow)
+        .eq('id', Number(existingRow.id))
+        .select()
+        .single();
+    }
+  } else {
+    res = await supabase
+      .from('noo_outlets')
+      .insert({ ...fullRow, created_at: payload.timestampIso })
+      .select()
+      .single();
+    if (res.error && isMissingTableOrSchemaCacheError(res.error, 'noo_outlets')) {
+      const list = await loadNooOutletsFallback(supabase);
+      const nextId = list.reduce((m, item) => Math.max(m, Number(item.id || 0)), 0) + 1;
+      const inserted = mapNooOutletRow({ ...fullRow, id: nextId, created_at: payload.timestampIso });
+      await saveNooOutletsFallback(supabase, [inserted, ...list]);
+      await saveNooMetaFallbackEntry(
+        supabase,
+        [`noo:${inserted.id}`, payload.salesRepReportId ? `sr:${payload.salesRepReportId}` : ''],
+        checklistMeta
+      );
+      return { outlet: inserted, usingFallbackStorage: true };
+    }
+    if (res.error && isMissingColumnOrSchemaCacheError(res.error)) {
+      usedColumnFallback = true;
+      res = await supabase
+        .from('noo_outlets')
+        .insert(minimalRow)
+        .select()
+        .single();
+    }
+  }
+
+  if (res.error || !res.data) {
+    throw new ApiError(res.error?.message || 'Gagal menyimpan data NOO outlet.', 400);
+  }
+
+  const savedId = Number(res.data.id || 0);
+  if (usedColumnFallback) {
+    await saveNooMetaFallbackEntry(
+      supabase,
+      [savedId ? `noo:${savedId}` : '', payload.salesRepReportId ? `sr:${payload.salesRepReportId}` : ''],
+      checklistMeta
+    );
+  }
+
+  const mapped = mapNooOutletRow(res.data, {
+    ...(savedId ? { [`noo:${savedId}`]: checklistMeta } : {}),
+    ...(payload.salesRepReportId ? { [`sr:${payload.salesRepReportId}`]: checklistMeta } : {}),
+  });
+  return { outlet: mapped, usingFallbackStorage: usedColumnFallback };
+}
+
 export async function handleSupabaseApiRequest<T>(
   url: string,
   options: RequestInit = {},
@@ -579,12 +1317,47 @@ export async function handleSupabaseApiRequest<T>(
     return { ok: true, syncedAt: nowIso } as T;
   }
 
-  // 4. ATTENDANCE & MY-TODAY
+  // 4. ATTENDANCE & MY-TODAY (supports optional startDate / endDate / allTime for History tab)
   if (pathname === '/api/attendance/my-today' && method === 'GET') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
     const todayKey = getJakartaDateKey();
     const targetWindow = getEarliestTargetWindow(todayKey);
+
+    const rawStartParam = String(searchParams.get('startDate') || '').trim();
+    const rawEndParam = String(searchParams.get('endDate') || '').trim();
+    const allTimeParam = searchParams.get('allTime') === '1' || searchParams.get('allTime') === 'true';
+    const validStart = /^\d{4}-\d{2}-\d{2}$/.test(rawStartParam) ? rawStartParam : '';
+    const validEnd = /^\d{4}-\d{2}-\d{2}$/.test(rawEndParam) ? rawEndParam : '';
+    const rangeStart = allTimeParam ? '' : validStart || todayKey;
+    const rangeEnd = allTimeParam ? '' : validEnd || rangeStart;
+
+    let visitsQ = supabase.from('attendance_visits').select('*').eq('user_id', user.id);
+    let salesQ = supabase.from('sales_reports').select('*').eq('user_id', user.id);
+    let dailyQ = supabase.from('daily_reports').select('*').eq('user_id', user.id);
+    let salesRepQ = supabase.from('sales_rep_reports').select('*').eq('user_id', user.id);
+    let colQ = supabase.from('collection_reports').select('*').eq('user_id', user.id);
+    let absQ = supabase.from('absence_reports').select('*').eq('user_id', user.id);
+
+    if (!allTimeParam) {
+      if (rangeStart === rangeEnd) {
+        visitsQ = visitsQ.eq('date_key', rangeStart);
+        salesQ = salesQ.eq('date_key', rangeStart);
+        dailyQ = dailyQ.eq('date_key', rangeStart);
+        salesRepQ = salesRepQ.eq('date_key', rangeStart);
+        colQ = colQ.eq('date_key', rangeStart);
+        absQ = absQ.or(`date_key.eq.${rangeStart},and(start_date.lte.${rangeStart},end_date.gte.${rangeStart})`);
+      } else {
+        visitsQ = visitsQ.gte('date_key', rangeStart).lte('date_key', rangeEnd);
+        salesQ = salesQ.gte('date_key', rangeStart).lte('date_key', rangeEnd);
+        dailyQ = dailyQ.gte('date_key', rangeStart).lte('date_key', rangeEnd);
+        salesRepQ = salesRepQ.gte('date_key', rangeStart).lte('date_key', rangeEnd);
+        colQ = colQ.gte('date_key', rangeStart).lte('date_key', rangeEnd);
+        absQ = absQ.or(
+          `and(date_key.gte.${rangeStart},date_key.lte.${rangeEnd}),and(start_date.lte.${rangeEnd},end_date.gte.${rangeStart})`
+        );
+      }
+    }
 
     const [
       visitsRes,
@@ -598,12 +1371,12 @@ export async function handleSupabaseApiRequest<T>(
       myTargetsRes,
       windowSalesRes,
     ] = await Promise.all([
-      supabase.from('attendance_visits').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('captured_at', { ascending: false }),
-      supabase.from('sales_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
-      supabase.from('daily_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
-      supabase.from('sales_rep_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('reported_at', { ascending: false }),
-      supabase.from('collection_reports').select('*').eq('user_id', user.id).eq('date_key', todayKey).order('visited_at', { ascending: false }),
-      supabase.from('absence_reports').select('*').eq('user_id', user.id).or(`date_key.eq.${todayKey},and(start_date.lte.${todayKey},end_date.gte.${todayKey})`).order('submitted_at', { ascending: false }),
+      visitsQ.order('captured_at', { ascending: false }).limit(500),
+      salesQ.order('reported_at', { ascending: false }).limit(1000),
+      dailyQ.order('reported_at', { ascending: false }).limit(500),
+      salesRepQ.order('reported_at', { ascending: false }).limit(500),
+      colQ.order('visited_at', { ascending: false }).limit(500),
+      absQ.order('submitted_at', { ascending: false }).limit(500),
       supabase.from('products').select('id, sku, name, category, unit, gramasi_grams, packs_per_carton'),
       supabase.from('app_settings').select('key, value'),
       supabase.from('employee_targets').select('*').eq('user_id', user.id).order('id', { ascending: false }),
@@ -616,11 +1389,12 @@ export async function handleSupabaseApiRequest<T>(
 
     const rawDaily = dailyRes.data || [];
     const dailyIds = rawDaily.map((d: any) => Number(d.id)).filter(Boolean);
-    const [dailyPhotosRes, attachmentsRes] = await Promise.all([
+    const [dailyPhotosRes, attachmentsRes, nooLookupToday] = await Promise.all([
       dailyIds.length > 0
         ? supabase.from('daily_report_photos').select('*').in('report_id', dailyIds)
         : Promise.resolve({ data: [] as any[], error: null }),
       supabase.from('report_attachments').select('*').order('created_at', { ascending: false }),
+      loadNooOutletsAndMetaSafe(supabase),
     ]);
 
     const photosByDailyId = new Map<number, any[]>();
@@ -808,6 +1582,14 @@ export async function handleSupabaseApiRequest<T>(
         outletPhone: sr.outlet_phone || '',
         outletType: sr.outlet_type || '',
         outletPotential: sr.outlet_potential || '',
+        ...(sr.sub_type === 'noo'
+          ? resolveNooChecklistFromRow(
+              sr,
+              nooLookupToday.bySalesRepId.get(Number(sr.id)) ||
+                nooLookupToday.metaFallbackMap[`sr:${Number(sr.id)}`] ||
+                null
+            )
+          : {}),
         notes: sr.notes || '',
         fieldNotes: sr.field_notes || '',
         photos,
@@ -1923,6 +2705,7 @@ export async function handleSupabaseApiRequest<T>(
       absenceRes,
       attachmentsRes,
       settingsRes,
+      nooLookupAdmin,
     ] = await Promise.all([
       supabase
         .from('users')
@@ -1973,6 +2756,7 @@ export async function handleSupabaseApiRequest<T>(
         .order('submitted_at', { ascending: false }),
       supabase.from('report_attachments').select('*').order('created_at', { ascending: false }),
       supabase.from('app_settings').select('*'),
+      loadNooOutletsAndMetaSafe(supabase),
     ]);
 
     const rawUsers = usersRes.data || [];
@@ -2269,9 +3053,13 @@ export async function handleSupabaseApiRequest<T>(
       };
     });
 
-    // Map sales rep reports
+    // Map sales rep reports (enforce strict recursive hierarchy for NOO entries)
+    const nooHierarchyAdmin = resolveNooHierarchyScope(viewer, rawUsers);
     const filteredSalesRep = rawSalesRep.filter((sr: any) => {
       if (!userMatchesFilters(Number(sr.user_id), sr.area_id, sr.sub_area_id)) return false;
+      if (sr.sub_type === 'noo' && !nooHierarchyAdmin.canViewCreator(Number(sr.user_id))) {
+        return false;
+      }
       if (filterTransactionType && filterTransactionType !== 'all') {
         if ((sr.transaction_type || 'sell_in') !== filterTransactionType) return false;
       }
@@ -2329,6 +3117,14 @@ export async function handleSupabaseApiRequest<T>(
         outletPhone: sr.outlet_phone || '',
         outletType: sr.outlet_type || '',
         outletPotential: sr.outlet_potential || '',
+        ...(sr.sub_type === 'noo'
+          ? resolveNooChecklistFromRow(
+              sr,
+              nooLookupAdmin.bySalesRepId.get(Number(sr.id)) ||
+                nooLookupAdmin.metaFallbackMap[`sr:${Number(sr.id)}`] ||
+                null
+            )
+          : {}),
         notes: sr.notes || '',
         fieldNotes: sr.field_notes || '',
         photos,
@@ -3157,6 +3953,7 @@ export async function handleSupabaseApiRequest<T>(
       photos,
       activityPhotos,
       transactionProofPhoto,
+      spreadingCustomer,
       lat,
       lng,
       accuracy,
@@ -3296,14 +4093,96 @@ export async function handleSupabaseApiRequest<T>(
       }
     }
 
+    let firstUploadedPhotoPath = '';
+    let firstUploadedPhotoUrl = '';
     for (const ph of photoQueue) {
-      const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
+      const { storagePath, publicUrl } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
+      if (!firstUploadedPhotoPath) {
+        firstUploadedPhotoPath = storagePath;
+        firstUploadedPhotoUrl = publicUrl;
+      }
       await supabase.from('daily_report_photos').insert({
         report_id: reportData.id,
         photo_kind: ph.kind,
         photo_filename: storagePath,
         captured_at: ph.capturedAt || reportedIso,
       });
+    }
+
+    // Auto-save Spreading customer (Warung / Lapak / Pembakar) if included
+    let savedSpreadingCustomer: any = null;
+    if (
+      spreadingCustomer &&
+      typeof spreadingCustomer === 'object' &&
+      String(spreadingCustomer.businessName || '').trim().length >= 2
+    ) {
+      try {
+        const spAreaId =
+          spreadingCustomer.areaId !== undefined && spreadingCustomer.areaId !== null && spreadingCustomer.areaId !== ''
+            ? Number(spreadingCustomer.areaId)
+            : user.areaId ?? null;
+        const spAreaName = String(spreadingCustomer.areaName || user.areaName || '').trim();
+        const spSubAreaId =
+          spreadingCustomer.subAreaId !== undefined &&
+          spreadingCustomer.subAreaId !== null &&
+          spreadingCustomer.subAreaId !== ''
+            ? Number(spreadingCustomer.subAreaId)
+            : user.subAreaId ?? null;
+        const spSubAreaName = String(spreadingCustomer.subAreaName || user.subAreaName || '').trim();
+        const itemNamesSummary = enrichedItems
+          .map((it) => `${it.productName} (${it.quantity} ${it.orderUnit})`)
+          .join(', ');
+        const combinedProductsText = [
+          String(spreadingCustomer.productsText || '').trim(),
+          itemNamesSummary,
+        ]
+          .filter(Boolean)
+          .join(' | ');
+
+        const saved = await insertSpreadingCustomerSafe(supabase, {
+          businessName: String(spreadingCustomer.businessName).trim().slice(0, 140),
+          placeType: normalizeSpreadingPlaceType(spreadingCustomer.placeType),
+          ownerName: String(spreadingCustomer.ownerName || '').trim().slice(0, 120),
+          phone: String(spreadingCustomer.phone || '').trim().slice(0, 40),
+          address: String(spreadingCustomer.address || '').trim().slice(0, 300),
+          areaId: Number.isFinite(Number(spAreaId)) && Number(spAreaId) > 0 ? Number(spAreaId) : null,
+          areaName: spAreaName.slice(0, 100),
+          subAreaId: Number.isFinite(Number(spSubAreaId)) && Number(spSubAreaId) > 0 ? Number(spSubAreaId) : null,
+          subAreaName: spSubAreaName.slice(0, 100),
+          lat:
+            spreadingCustomer.lat !== undefined && spreadingCustomer.lat !== null
+              ? Number(spreadingCustomer.lat)
+              : lat !== undefined && lat !== null
+              ? Number(lat)
+              : null,
+          lng:
+            spreadingCustomer.lng !== undefined && spreadingCustomer.lng !== null
+              ? Number(spreadingCustomer.lng)
+              : lng !== undefined && lng !== null
+              ? Number(lng)
+              : null,
+          accuracy:
+            spreadingCustomer.accuracy !== undefined && spreadingCustomer.accuracy !== null
+              ? Number(spreadingCustomer.accuracy)
+              : accuracy !== undefined && accuracy !== null
+              ? Number(accuracy)
+              : null,
+          productsText: combinedProductsText.slice(0, 500),
+          spreadingNotes: String(spreadingCustomer.spreadingNotes || notes || fieldNotes || '')
+            .trim()
+            .slice(0, 600),
+          photoFilename: firstUploadedPhotoPath,
+          photoUrl: firstUploadedPhotoUrl,
+          dailyReportId: Number(reportData.id),
+          createdByUserId: Number(user.id),
+          createdByName: String(user.fullName || '').trim(),
+          dateKey: dKey,
+          createdAt: reportedIso,
+        });
+        savedSpreadingCustomer = saved.customer;
+      } catch {
+        // Keep daily report saved even if optional spreading customer save hits transient issue
+      }
     }
 
     // Insert corresponding sales_reports rows for accurate daily accumulation & monitoring
@@ -3340,7 +4219,7 @@ export async function handleSupabaseApiRequest<T>(
       window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'daily-report' } }));
     }
 
-    return { report: reportData } as T;
+    return { report: reportData, spreadingCustomer: savedSpreadingCustomer } as T;
   }
 
   if (pathname === '/api/sales-rep/reports' && method === 'POST') {
@@ -3364,6 +4243,11 @@ export async function handleSupabaseApiRequest<T>(
       outletPhone,
       outletType,
       outletPotential,
+      formFilled,
+      ktpCompleted,
+      npwpCompleted,
+      siupCompleted,
+      registrationStatus,
       notes,
       fieldNotes,
       photos,
@@ -3456,50 +4340,146 @@ export async function handleSupabaseApiRequest<T>(
       }
     }
 
-    const { data, error } = await supabase
+    const resolvedSubType = subType || 'penawaran';
+    const nooChecklistMeta: NooChecklistMeta = {
+      formFilled: Boolean(formFilled),
+      ktpCompleted: Boolean(ktpCompleted),
+      npwpCompleted: Boolean(npwpCompleted),
+      siupCompleted: Boolean(siupCompleted),
+      registrationStatus:
+        getRoleRank(user.role) >= 2
+          ? normalizeNooRegistrationStatus(registrationStatus)
+          : 'sedang_proses_registrasi',
+    };
+
+    const srInsertBase: Record<string, any> = {
+      user_id: user.id,
+      sub_type: resolvedSubType,
+      transaction_type: transactionType || 'sell_in',
+      date_key: dKey,
+      lat: lat !== undefined && lat !== null ? Number(lat) : null,
+      lng: lng !== undefined && lng !== null ? Number(lng) : null,
+      accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
+      client_name: clientName || resolvedCustomer?.name || '',
+      customer_id: customerId ? Number(customerId) : null,
+      customer_code: customerCode || resolvedCustomer?.code || '',
+      customer_phone: customerPhone || resolvedCustomer?.phone || '',
+      customer_address: customerAddress || resolvedCustomer?.address || '',
+      customer_area_name: resolvedCustomer?.areas?.name || user.areaName || '',
+      customer_sub_area_name: resolvedCustomer?.sub_areas?.name || user.subAreaName || '',
+      offer_notes: offerNotes || '',
+      offer_status: offerStatus || '',
+      follow_up_date: followUpDate || '',
+      po_items_json: JSON.stringify(enrichedPoItems),
+      po_total_qty: poTotalQty,
+      po_total_amount: poTotalAmount,
+      outlet_name: outletName || '',
+      outlet_address: outletAddress || '',
+      outlet_owner: outletOwner || '',
+      outlet_phone: outletPhone || '',
+      outlet_type: outletType || '',
+      outlet_potential: outletPotential || '',
+      notes: notes || '',
+      field_notes: fieldNotes || '',
+      photos_json: JSON.stringify(uploadedPhotos),
+      area_id: user.areaId,
+      area_name: user.areaName || '',
+      sub_area_id: user.subAreaId,
+      sub_area_name: user.subAreaName || '',
+      reported_at: reportedIso,
+    };
+
+    const srInsertWithNoo: Record<string, any> =
+      resolvedSubType === 'noo'
+        ? {
+            ...srInsertBase,
+            form_filled: nooChecklistMeta.formFilled,
+            ktp_completed: nooChecklistMeta.ktpCompleted,
+            npwp_completed: nooChecklistMeta.npwpCompleted,
+            siup_completed: nooChecklistMeta.siupCompleted,
+            registration_status: nooChecklistMeta.registrationStatus,
+          }
+        : srInsertBase;
+
+    let insertRes = await supabase
       .from('sales_rep_reports')
-      .insert({
-        user_id: user.id,
-        sub_type: subType || 'penawaran',
-        transaction_type: transactionType || 'sell_in',
-        date_key: dKey,
-        lat: lat !== undefined && lat !== null ? Number(lat) : null,
-        lng: lng !== undefined && lng !== null ? Number(lng) : null,
-        accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
-        client_name: clientName || resolvedCustomer?.name || '',
-        customer_id: customerId ? Number(customerId) : null,
-        customer_code: customerCode || resolvedCustomer?.code || '',
-        customer_phone: customerPhone || resolvedCustomer?.phone || '',
-        customer_address: customerAddress || resolvedCustomer?.address || '',
-        customer_area_name: resolvedCustomer?.areas?.name || user.areaName || '',
-        customer_sub_area_name: resolvedCustomer?.sub_areas?.name || user.subAreaName || '',
-        offer_notes: offerNotes || '',
-        offer_status: offerStatus || '',
-        follow_up_date: followUpDate || '',
-        po_items_json: JSON.stringify(enrichedPoItems),
-        po_total_qty: poTotalQty,
-        po_total_amount: poTotalAmount,
-        outlet_name: outletName || '',
-        outlet_address: outletAddress || '',
-        outlet_owner: outletOwner || '',
-        outlet_phone: outletPhone || '',
-        outlet_type: outletType || '',
-        outlet_potential: outletPotential || '',
-        notes: notes || '',
-        field_notes: fieldNotes || '',
-        photos_json: JSON.stringify(uploadedPhotos),
-        area_id: user.areaId,
-        area_name: user.areaName || '',
-        sub_area_id: user.subAreaId,
-        sub_area_name: user.subAreaName || '',
-        reported_at: reportedIso,
-      })
+      .insert(srInsertWithNoo)
       .select()
       .single();
 
-    if (error) throw new ApiError(error.message, 400);
+    let usedNooColumnFallback = false;
+    if (
+      insertRes.error &&
+      resolvedSubType === 'noo' &&
+      isMissingColumnOrSchemaCacheError(insertRes.error, [
+        'form_filled',
+        'ktp_completed',
+        'npwp_completed',
+        'siup_completed',
+        'registration_status',
+      ])
+    ) {
+      usedNooColumnFallback = true;
+      insertRes = await supabase
+        .from('sales_rep_reports')
+        .insert(srInsertBase)
+        .select()
+        .single();
+    }
 
-    if ((subType || 'penawaran') === 'po' && enrichedPoItems.length > 0) {
+    if (insertRes.error) throw new ApiError(insertRes.error.message, 400);
+    const data = insertRes.data;
+
+    let savedNooOutlet: ReturnType<typeof mapNooOutletRow> | null = null;
+    if (resolvedSubType === 'noo' && String(outletName || '').trim()) {
+      const firstPhotoFilename = uploadedPhotos[0]?.photoFilename || '';
+      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      try {
+        const upserted = await upsertNooOutletSafe(supabase, {
+          outletName: String(outletName || '').trim(),
+          outletAddress: String(outletAddress || '').trim(),
+          outletOwner: String(outletOwner || '').trim(),
+          outletPhone: String(outletPhone || '').trim(),
+          outletType: String(outletType || '').trim(),
+          outletPotential: String(outletPotential || '').trim(),
+          areaId: user.areaId ?? null,
+          areaName: user.areaName || '',
+          subAreaId: user.subAreaId ?? null,
+          subAreaName: user.subAreaName || '',
+          lat: lat !== undefined && lat !== null ? Number(lat) : null,
+          lng: lng !== undefined && lng !== null ? Number(lng) : null,
+          accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
+          formFilled: nooChecklistMeta.formFilled,
+          ktpCompleted: nooChecklistMeta.ktpCompleted,
+          npwpCompleted: nooChecklistMeta.npwpCompleted,
+          siupCompleted: nooChecklistMeta.siupCompleted,
+          registrationStatus: nooChecklistMeta.registrationStatus,
+          notes: String(notes || '').trim(),
+          fieldNotes: String(fieldNotes || '').trim(),
+          photoFilename: firstPhotoFilename,
+          photoUrl: firstPhotoUrl,
+          salesRepReportId: Number(data.id),
+          createdByUserId: Number(user.id),
+          createdByName: user.fullName || '',
+          updatedByUserId: Number(user.id),
+          updatedByName: user.fullName || '',
+          dateKey: dKey,
+          timestampIso: reportedIso,
+        });
+        savedNooOutlet = upserted.outlet;
+      } catch {
+        // Non-fatal fallback; ensure checklist meta is still preserved
+      }
+      if (usedNooColumnFallback) {
+        await saveNooMetaFallbackEntry(
+          supabase,
+          [`sr:${Number(data.id)}`, savedNooOutlet?.id ? `noo:${savedNooOutlet.id}` : ''],
+          nooChecklistMeta
+        );
+      }
+    }
+
+    if (resolvedSubType === 'po' && enrichedPoItems.length > 0) {
       const salesRows = enrichedPoItems.map((it) => ({
         user_id: user.id,
         product_id: it.productId,
@@ -3531,7 +4511,13 @@ export async function handleSupabaseApiRequest<T>(
       window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'sales-rep' } }));
     }
 
-    return { report: data } as T;
+    return {
+      report: {
+        ...data,
+        ...(resolvedSubType === 'noo' ? nooChecklistMeta : {}),
+      },
+      nooOutlet: savedNooOutlet,
+    } as T;
   }
 
   if (pathname === '/api/collector/reports' && method === 'POST') {
@@ -3849,7 +4835,10 @@ export async function handleSupabaseApiRequest<T>(
       .select()
       .single();
 
-    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+    if (
+      updateRes.error &&
+      isMissingColumnOrSchemaCacheError(updateRes.error, ['is_revised', 'updated_at', 'is_locked'])
+    ) {
       updateRes = await supabase
         .from('daily_reports')
         .update(baseUpdate)
@@ -3989,6 +4978,11 @@ export async function handleSupabaseApiRequest<T>(
       outletPhone,
       outletType,
       outletPotential,
+      formFilled,
+      ktpCompleted,
+      npwpCompleted,
+      siupCompleted,
+      registrationStatus,
       notes,
       fieldNotes,
       photos,
@@ -4118,24 +5112,148 @@ export async function handleSupabaseApiRequest<T>(
       photos_json: Array.isArray(photos) ? JSON.stringify(nextPhotos) : existing.photos_json,
     };
 
+    const existingNooLookup =
+      resolvedSubType === 'noo'
+        ? resolveNooChecklistFromRow(existing, (await loadNooMetaFallbackMap(supabase))[`sr:${reportId}`] || null)
+        : null;
+
+    const nooChecklistMeta: NooChecklistMeta = {
+      formFilled: formFilled !== undefined ? Boolean(formFilled) : Boolean(existingNooLookup?.formFilled),
+      ktpCompleted: ktpCompleted !== undefined ? Boolean(ktpCompleted) : Boolean(existingNooLookup?.ktpCompleted),
+      npwpCompleted: npwpCompleted !== undefined ? Boolean(npwpCompleted) : Boolean(existingNooLookup?.npwpCompleted),
+      siupCompleted: siupCompleted !== undefined ? Boolean(siupCompleted) : Boolean(existingNooLookup?.siupCompleted),
+      registrationStatus:
+        registrationStatus !== undefined
+          ? normalizeNooRegistrationStatus(registrationStatus)
+          : normalizeNooRegistrationStatus(existingNooLookup?.registrationStatus),
+    };
+
+    const nooUpdateCols: Record<string, any> =
+      resolvedSubType === 'noo'
+        ? {
+            form_filled: nooChecklistMeta.formFilled,
+            ktp_completed: nooChecklistMeta.ktpCompleted,
+            npwp_completed: nooChecklistMeta.npwpCompleted,
+            siup_completed: nooChecklistMeta.siupCompleted,
+            registration_status: nooChecklistMeta.registrationStatus,
+          }
+        : {};
+
     let updateRes = await supabase
       .from('sales_rep_reports')
-      .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
+      .update({ ...baseUpdate, ...nooUpdateCols, is_revised: true, updated_at: nowIso })
       .eq('id', reportId)
       .eq('user_id', user.id)
       .select()
       .single();
 
-    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
-      updateRes = await supabase
-        .from('sales_rep_reports')
-        .update(baseUpdate)
-        .eq('id', reportId)
-        .eq('user_id', user.id)
-        .select()
-        .single();
+    let usedNooColumnFallback = false;
+    if (
+      updateRes.error &&
+      isMissingColumnOrSchemaCacheError(updateRes.error, [
+        'is_revised',
+        'updated_at',
+        'is_locked',
+        'form_filled',
+        'ktp_completed',
+        'npwp_completed',
+        'siup_completed',
+        'registration_status',
+      ])
+    ) {
+      usedNooColumnFallback = resolvedSubType === 'noo';
+      // Try keeping NOO columns without revision columns first, then fallback to baseUpdate
+      if (resolvedSubType === 'noo') {
+        const retryWithNoo = await supabase
+          .from('sales_rep_reports')
+          .update({ ...baseUpdate, ...nooUpdateCols })
+          .eq('id', reportId)
+          .eq('user_id', user.id)
+          .select()
+          .single();
+        if (!retryWithNoo.error) {
+          updateRes = retryWithNoo;
+          usedNooColumnFallback = false;
+        } else if (
+          isMissingColumnOrSchemaCacheError(retryWithNoo.error, [
+            'form_filled',
+            'ktp_completed',
+            'npwp_completed',
+            'siup_completed',
+            'registration_status',
+          ])
+        ) {
+          updateRes = await supabase
+            .from('sales_rep_reports')
+            .update(baseUpdate)
+            .eq('id', reportId)
+            .eq('user_id', user.id)
+            .select()
+            .single();
+        } else {
+          updateRes = retryWithNoo;
+        }
+      } else {
+        updateRes = await supabase
+          .from('sales_rep_reports')
+          .update(baseUpdate)
+          .eq('id', reportId)
+          .eq('user_id', user.id)
+          .select()
+          .single();
+      }
     }
     if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    if (resolvedSubType === 'noo' && String(baseUpdate.outlet_name || '').trim()) {
+      const parsedPhotos = safeJsonParse<any[]>(baseUpdate.photos_json, []);
+      const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
+      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      let savedNooId: number | null = null;
+      try {
+        const upserted = await upsertNooOutletSafe(supabase, {
+          outletName: String(baseUpdate.outlet_name || '').trim(),
+          outletAddress: String(baseUpdate.outlet_address || '').trim(),
+          outletOwner: String(baseUpdate.outlet_owner || '').trim(),
+          outletPhone: String(baseUpdate.outlet_phone || '').trim(),
+          outletType: String(baseUpdate.outlet_type || '').trim(),
+          outletPotential: String(baseUpdate.outlet_potential || '').trim(),
+          areaId: existing.area_id ? Number(existing.area_id) : user.areaId ?? null,
+          areaName: existing.area_name || user.areaName || '',
+          subAreaId: existing.sub_area_id ? Number(existing.sub_area_id) : user.subAreaId ?? null,
+          subAreaName: existing.sub_area_name || user.subAreaName || '',
+          lat: baseUpdate.lat !== undefined && baseUpdate.lat !== null ? Number(baseUpdate.lat) : null,
+          lng: baseUpdate.lng !== undefined && baseUpdate.lng !== null ? Number(baseUpdate.lng) : null,
+          accuracy: baseUpdate.accuracy !== undefined && baseUpdate.accuracy !== null ? Number(baseUpdate.accuracy) : null,
+          formFilled: nooChecklistMeta.formFilled,
+          ktpCompleted: nooChecklistMeta.ktpCompleted,
+          npwpCompleted: nooChecklistMeta.npwpCompleted,
+          siupCompleted: nooChecklistMeta.siupCompleted,
+          registrationStatus: nooChecklistMeta.registrationStatus,
+          notes: String(baseUpdate.notes || '').trim(),
+          fieldNotes: String(baseUpdate.field_notes || '').trim(),
+          photoFilename: firstPhotoFilename,
+          photoUrl: firstPhotoUrl,
+          salesRepReportId: reportId,
+          createdByUserId: Number(user.id),
+          createdByName: user.fullName || '',
+          updatedByUserId: Number(user.id),
+          updatedByName: user.fullName || '',
+          dateKey: existing.date_key || todayKey,
+          timestampIso: nowIso,
+        });
+        savedNooId = upserted.outlet.id;
+      } catch {
+        // Non-fatal fallback
+      }
+      if (usedNooColumnFallback) {
+        await saveNooMetaFallbackEntry(
+          supabase,
+          [`sr:${reportId}`, savedNooId ? `noo:${savedNooId}` : ''],
+          nooChecklistMeta
+        );
+      }
+    }
 
     // Sync sales_reports for PO reports using the immutable reported_at timestamp
     if (existing.sub_type === 'po' || resolvedSubType === 'po') {
@@ -4303,7 +5421,10 @@ export async function handleSupabaseApiRequest<T>(
       .select()
       .single();
 
-    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+    if (
+      updateRes.error &&
+      isMissingColumnOrSchemaCacheError(updateRes.error, ['is_revised', 'updated_at', 'is_locked'])
+    ) {
       updateRes = await supabase
         .from('collection_reports')
         .update(baseUpdate)
@@ -4402,7 +5523,10 @@ export async function handleSupabaseApiRequest<T>(
       .select()
       .single();
 
-    if (updateRes.error && /column .* does not exist/i.test(updateRes.error.message || '')) {
+    if (
+      updateRes.error &&
+      isMissingColumnOrSchemaCacheError(updateRes.error, ['is_revised', 'updated_at', 'is_locked'])
+    ) {
       updateRes = await supabase
         .from('absence_reports')
         .update(baseUpdate)
@@ -5151,5 +6275,3057 @@ export async function handleSupabaseApiRequest<T>(
     return { ok: true } as T;
   }
 
+  // 19. REKAP ABSENSI PER KARYAWAN (GET /api/attendance/recap)
+  if (pathname === '/api/attendance/recap' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Rekap absensi tim hanya tersedia untuk Leader/SPV ke atas.', 403);
+    }
+
+    const todayKey = getJakartaDateKey();
+    const defaultStart = `${todayKey.slice(0, 7)}-01`;
+    let startDate = String(searchParams.get('startDate') || defaultStart).trim();
+    let endDate = String(searchParams.get('endDate') || todayKey).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) startDate = defaultStart;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(endDate)) endDate = todayKey;
+    if (endDate < startDate) {
+      const tmp = startDate;
+      startDate = endDate;
+      endDate = tmp;
+    }
+
+    const areaIdParam = String(searchParams.get('areaId') || '').trim();
+    const categoryParam = String(searchParams.get('category') || '').trim();
+    const rawScope = String(searchParams.get('scopeMode') || 'all').trim();
+    const scopeMode: 'all' | 'single' | 'multiple' =
+      rawScope === 'single' || rawScope === 'multiple' ? rawScope : 'all';
+    const userIdsParam = String(searchParams.get('userIds') || '').trim();
+    const requestedUserIds = userIdsParam
+      ? userIdsParam
+          .split(',')
+          .map((x) => Number(x.trim()))
+          .filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+
+    const [usersRes, areasRes, subAreasRes, visitsRes, absRes] = await Promise.all([
+      supabase
+        .from('users')
+        .select('id, full_name, phone, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, areas(name), sub_areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+      supabase.from('sub_areas').select('id, name, area_id'),
+      supabase
+        .from('attendance_visits')
+        .select('id, user_id, record_type, date_key, client_name, visit_status, notes, captured_at')
+        .gte('date_key', startDate)
+        .lte('date_key', endDate)
+        .order('captured_at', { ascending: true }),
+      supabase
+        .from('absence_reports')
+        .select('id, user_id, absence_type, start_date, end_date, date_key, reason, field_notes, submitted_at')
+        .lte('start_date', endDate)
+        .gte('end_date', startDate),
+    ]);
+
+    if (usersRes.error) throw new ApiError(usersRes.error.message, 400);
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const subAreaMap = new Map<number, any>((subAreasRes.data || []).map((sa: any) => [Number(sa.id), sa]));
+    const rawUserMap = new Map<number, any>((usersRes.data || []).map((u: any) => [Number(u.id), u]));
+
+    const { manageableSubordinates, leaderAreaMissing } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+
+    const isLeader = viewer.role === 'Leader/SPV';
+    const areaFilterNum = !isLeader && areaIdParam ? Number(areaIdParam) : null;
+    const areaLabel = isLeader
+      ? viewer.areaName
+        ? `Area ${viewer.areaName}`
+        : 'Khusus Tim Downline'
+      : areaFilterNum && areaMap.has(areaFilterNum)
+      ? String(areaMap.get(areaFilterNum)?.name || 'Semua Area')
+      : 'Semua Area';
+    const categoryLabel = categoryParam || 'Semua Jabatan/Peran';
+
+    const scopeDescription =
+      viewerRank >= 6
+        ? 'Seluruh karyawan aktif & non-Super Admin'
+        : viewerRank === 5
+        ? 'Seluruh karyawan di bawah Nasional Sales Manager'
+        : viewerRank === 4
+        ? 'Seluruh tim di bawah Regional Sales Manager'
+        : viewerRank === 3
+        ? `Tim area & bawahan ${viewer.fullName}`
+        : `Tim downline Leader/SPV ${viewer.fullName}`;
+
+    if (leaderAreaMissing) {
+      return {
+        startDate,
+        endDate,
+        scopeMode,
+        scopeDescription,
+        areaLabel,
+        categoryLabel,
+        leaderAreaMissing: true,
+        availableEmployees: [],
+        summaryRows: [],
+        dailyLogs: [],
+        totals: {
+          totalMasukKerja: 0,
+          totalLibur: 0,
+          totalSakit: 0,
+          totalIzin: 0,
+          totalCuti: 0,
+        },
+      } as T;
+    }
+
+    const filteredPool = manageableSubordinates
+      .filter((u) => {
+        if (areaFilterNum && Number.isInteger(areaFilterNum)) {
+          const matchesArea = u.areaId === areaFilterNum || u.areaIds.includes(areaFilterNum);
+          if (!matchesArea) return false;
+        }
+        if (categoryParam) {
+          const catLower = categoryParam.toLowerCase();
+          const uCat = String(u.employeeCategory || '').toLowerCase();
+          const uRole = String(u.role || '').toLowerCase();
+          if (uCat !== catLower && uRole !== catLower) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+
+    const availableEmployees = filteredPool.map((u) => {
+      const raw = rawUserMap.get(u.id);
+      const subAreaId = raw?.sub_area_id ? Number(raw.sub_area_id) : null;
+      const subAreaName =
+        raw?.sub_areas?.name || (subAreaId ? subAreaMap.get(subAreaId)?.name : '') || '';
+      return {
+        id: u.id,
+        fullName: u.fullName,
+        phone: u.phone,
+        role: u.role as any,
+        employeeCategory: u.employeeCategory as any,
+        areaId: u.areaId,
+        areaName: u.areaName,
+        subAreaId,
+        subAreaName,
+      };
+    });
+
+    const requestedSet = new Set<number>(requestedUserIds);
+    let targetEmployees = availableEmployees;
+    if (scopeMode === 'single') {
+      if (requestedUserIds.length > 0) {
+        targetEmployees = availableEmployees.filter((e) => e.id === requestedUserIds[0]);
+      } else {
+        targetEmployees = availableEmployees.slice(0, 1);
+      }
+    } else if (scopeMode === 'multiple') {
+      targetEmployees =
+        requestedSet.size > 0
+          ? availableEmployees.filter((e) => requestedSet.has(e.id))
+          : [];
+    }
+
+    const targetIdSet = new Set<number>(targetEmployees.map((e) => e.id));
+
+    // Group attendance visits by `${userId}:${dateKey}`
+    const visitsByUserDate = new Map<
+      string,
+      {
+        checkInTime: string | null;
+        checkOutTime: string | null;
+        notesList: string[];
+        hasAnyVisit: boolean;
+      }
+    >();
+
+    for (const v of visitsRes.data || []) {
+      const uid = Number(v.user_id || 0);
+      if (!targetIdSet.has(uid)) continue;
+      const dk = String(v.date_key || '').trim();
+      if (!dk || dk < startDate || dk > endDate) continue;
+      const key = `${uid}:${dk}`;
+      const entry = visitsByUserDate.get(key) || {
+        checkInTime: null,
+        checkOutTime: null,
+        notesList: [],
+        hasAnyVisit: false,
+      };
+      entry.hasAnyVisit = true;
+      const cap = v.captured_at ? String(v.captured_at) : null;
+      if (v.record_type === 'check_in') {
+        if (cap && (!entry.checkInTime || cap < entry.checkInTime)) {
+          entry.checkInTime = cap;
+        }
+      } else if (v.record_type === 'check_out') {
+        if (cap && (!entry.checkOutTime || cap > entry.checkOutTime)) {
+          entry.checkOutTime = cap;
+        }
+      } else if (!entry.checkInTime && cap) {
+        entry.checkInTime = cap;
+      }
+      const notePiece = [v.client_name, v.notes].filter((s) => Boolean(String(s || '').trim())).join(' — ');
+      if (notePiece && entry.notesList.length < 3 && !entry.notesList.includes(notePiece)) {
+        entry.notesList.push(notePiece);
+      }
+      visitsByUserDate.set(key, entry);
+    }
+
+    // Map absence reports by `${userId}:${dateKey}` across start_date..end_date
+    const absenceByUserDate = new Map<
+      string,
+      { absenceType: string; reason: string }
+    >();
+    const allRangeDates = enumerateDateKeys(startDate, endDate, 366);
+    const rangeDateSet = new Set(allRangeDates);
+
+    for (const ab of absRes.data || []) {
+      const uid = Number(ab.user_id || 0);
+      if (!targetIdSet.has(uid)) continue;
+      const abStart = String(ab.start_date || ab.date_key || '').trim();
+      const abEnd = String(ab.end_date || ab.start_date || ab.date_key || '').trim();
+      if (!abStart) continue;
+      const clampedStart = abStart < startDate ? startDate : abStart;
+      const clampedEnd = abEnd > endDate ? endDate : abEnd;
+      const coveredDays = enumerateDateKeys(clampedStart, clampedEnd, 366);
+      const reasonText = [ab.reason, ab.field_notes].filter((s) => Boolean(String(s || '').trim())).join(' · ');
+      for (const dk of coveredDays) {
+        if (!rangeDateSet.has(dk)) continue;
+        const key = `${uid}:${dk}`;
+        if (!absenceByUserDate.has(key)) {
+          absenceByUserDate.set(key, {
+            absenceType: String(ab.absence_type || 'Izin'),
+            reason: reasonText,
+          });
+        }
+      }
+    }
+
+    const summaryRows: any[] = [];
+    const dailyLogs: any[] = [];
+    const totals = {
+      totalMasukKerja: 0,
+      totalLibur: 0,
+      totalSakit: 0,
+      totalIzin: 0,
+      totalCuti: 0,
+    };
+
+    targetEmployees.forEach((emp, idx) => {
+      let masuk = 0;
+      let libur = 0;
+      let sakit = 0;
+      let izin = 0;
+      let cuti = 0;
+
+      for (const dk of allRangeDates) {
+        const key = `${emp.id}:${dk}`;
+        const vInfo = visitsByUserDate.get(key);
+        const abInfo = absenceByUserDate.get(key);
+
+        if (vInfo && vInfo.hasAnyVisit) {
+          masuk += 1;
+          const statusLabel =
+            vInfo.checkInTime && vInfo.checkOutTime
+              ? 'Masuk Kerja (Lengkap)'
+              : vInfo.checkInTime
+              ? 'Masuk Kerja (Belum Check-Out)'
+              : 'Masuk Kerja';
+          dailyLogs.push({
+            no: 0,
+            dateKey: dk,
+            userId: emp.id,
+            fullName: emp.fullName,
+            role: emp.role,
+            employeeCategory: emp.employeeCategory,
+            areaName: emp.areaName,
+            subAreaName: emp.subAreaName || '',
+            checkInTime: vInfo.checkInTime,
+            checkOutTime: vInfo.checkOutTime,
+            statusLabel,
+            notes: vInfo.notesList.join('; '),
+          });
+        } else if (abInfo) {
+          const t = abInfo.absenceType;
+          let statusLabel = t;
+          if (t === 'Libur') {
+            libur += 1;
+            statusLabel = 'Libur/Off';
+          } else if (t === 'Sakit') {
+            sakit += 1;
+            statusLabel = 'Sakit';
+          } else if (t === 'Cuti') {
+            cuti += 1;
+            statusLabel = 'Cuti';
+          } else {
+            izin += 1;
+            statusLabel = 'Izin';
+          }
+          dailyLogs.push({
+            no: 0,
+            dateKey: dk,
+            userId: emp.id,
+            fullName: emp.fullName,
+            role: emp.role,
+            employeeCategory: emp.employeeCategory,
+            areaName: emp.areaName,
+            subAreaName: emp.subAreaName || '',
+            checkInTime: null,
+            checkOutTime: null,
+            statusLabel,
+            notes: abInfo.reason || statusLabel,
+          });
+        }
+      }
+
+      totals.totalMasukKerja += masuk;
+      totals.totalLibur += libur;
+      totals.totalSakit += sakit;
+      totals.totalIzin += izin;
+      totals.totalCuti += cuti;
+
+      summaryRows.push({
+        no: idx + 1,
+        userId: emp.id,
+        fullName: emp.fullName,
+        phone: emp.phone,
+        role: emp.role,
+        employeeCategory: emp.employeeCategory,
+        areaId: emp.areaId,
+        areaName: emp.areaName,
+        subAreaId: emp.subAreaId,
+        subAreaName: emp.subAreaName || '',
+        totalMasukKerja: masuk,
+        totalLibur: libur,
+        totalSakit: sakit,
+        totalIzin: izin,
+        totalCuti: cuti,
+      });
+    });
+
+    dailyLogs.sort(
+      (a, b) => b.dateKey.localeCompare(a.dateKey) || a.fullName.localeCompare(b.fullName)
+    );
+    dailyLogs.forEach((row, i) => {
+      row.no = i + 1;
+    });
+
+    return {
+      startDate,
+      endDate,
+      scopeMode,
+      scopeDescription,
+      areaLabel,
+      categoryLabel,
+      leaderAreaMissing: false,
+      availableEmployees,
+      summaryRows,
+      dailyLogs,
+      totals,
+    } as T;
+  }
+
+  // 20. DATA KUSTOMER SPREADING (WARUNG / LAPAK / PEMBAKAR) — KHUSUS ASM KE ATAS
+  if (pathname === '/api/spreading-customers' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 3) {
+      throw new ApiError(
+        'Akses ditolak. Data Kustomer Warung / Lapak / Pembakar hanya dapat diakses oleh peran ASM ke atas.',
+        403
+      );
+    }
+
+    const placeTypeParam = String(searchParams.get('placeType') || '').trim();
+    const areaIdParam = String(searchParams.get('areaId') || '').trim();
+    const startDateParam = String(searchParams.get('startDate') || '').trim();
+    const endDateParam = String(searchParams.get('endDate') || '').trim();
+    const searchParam = String(searchParams.get('search') || '').trim().toLowerCase();
+
+    const [usersRes, areasRes, spRes] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+      supabase.from('spreading_customers').select('*').order('created_at', { ascending: false }),
+    ]);
+
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+
+    let usingFallbackStorage = false;
+    let rawList: any[] = [];
+    if (spRes.error) {
+      if (isMissingTableOrSchemaCacheError(spRes.error, 'spreading_customers')) {
+        usingFallbackStorage = true;
+        rawList = await loadSpreadingCustomersFallback(supabase);
+      } else {
+        throw new ApiError(spRes.error.message, 400);
+      }
+    } else {
+      rawList = (spRes.data || []).map(mapSpreadingCustomerRow);
+    }
+
+    // Enforce hierarchy / area scope for ASM & RSM (Super Admin & NSM without restricted area see all)
+    const scopedList = rawList.filter((c) => {
+      if (viewerRank >= 6) return true;
+      if (viewerRank === 5 && viewerAreaIds.length === 0) return true;
+      if (c.createdByUserId && (c.createdByUserId === Number(viewer.id) || manageableUserIdSet.has(c.createdByUserId))) {
+        return true;
+      }
+      if (c.areaId && viewerAreaIds.includes(Number(c.areaId))) {
+        return true;
+      }
+      if (viewerAreaIds.length > 0 && c.areaName) {
+        const viewerAreaNames = viewerAreaIds
+          .map((aid) => String(areaMap.get(aid)?.name || '').toLowerCase())
+          .filter(Boolean);
+        if (viewerAreaNames.includes(c.areaName.toLowerCase())) return true;
+      }
+      return false;
+    });
+
+    const filtered = scopedList.filter((c) => {
+      if (placeTypeParam && c.placeType !== placeTypeParam) return false;
+      if (areaIdParam) {
+        const aid = Number(areaIdParam);
+        const areaNameRef = String(areaMap.get(aid)?.name || '').toLowerCase();
+        const matchById = c.areaId === aid;
+        const matchByName = Boolean(areaNameRef && c.areaName.toLowerCase() === areaNameRef);
+        if (!matchById && !matchByName) return false;
+      }
+      if (startDateParam && c.dateKey && c.dateKey < startDateParam) return false;
+      if (endDateParam && c.dateKey && c.dateKey > endDateParam) return false;
+      if (searchParam) {
+        const hay = [
+          c.businessName,
+          c.placeType,
+          c.ownerName,
+          c.phone,
+          c.address,
+          c.areaName,
+          c.subAreaName,
+          c.productsText,
+          c.spreadingNotes,
+          c.createdByName,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(searchParam)) return false;
+      }
+      return true;
+    });
+
+    const counts = {
+      all: filtered.length,
+      warung: filtered.filter((c) => c.placeType === 'Warung').length,
+      lapak: filtered.filter((c) => c.placeType === 'Lapak').length,
+      pembakar: filtered.filter((c) => c.placeType === 'Pembakar').length,
+    };
+
+    const scopeDescription =
+      viewerRank >= 6
+        ? 'Akses Penuh Nasional (Super Admin)'
+        : viewerRank === 5
+        ? 'Cakupan Nasional (NSM)'
+        : `Cakupan Area & Tim ${viewer.role} (${viewer.areaName || viewer.fullName})`;
+
+    return {
+      customers: filtered,
+      counts,
+      scopeDescription,
+      usingFallbackStorage,
+    } as T;
+  }
+
+  if (pathname === '/api/spreading-customers' && method === 'POST') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+
+    const {
+      businessName,
+      placeType,
+      ownerName,
+      phone,
+      address,
+      areaId,
+      areaName,
+      subAreaId,
+      subAreaName,
+      lat,
+      lng,
+      accuracy,
+      productsText,
+      spreadingNotes,
+      photoBase64,
+      dailyReportId,
+      dateKey,
+    } = bodyObj || {};
+
+    const cleanName = String(businessName || '').trim();
+    if (cleanName.length < 2) {
+      throw new ApiError('Nama usaha / kustomer wajib diisi minimal 2 karakter.', 400);
+    }
+
+    let photoFilename = '';
+    let photoUrl = '';
+    if (typeof photoBase64 === 'string' && photoBase64.startsWith('data:')) {
+      const uploaded = await uploadDataUrlWithPublicUrl(photoBase64, 'spreading-photos');
+      photoFilename = uploaded.storagePath;
+      photoUrl = uploaded.publicUrl;
+    }
+
+    let resolvedAreaId =
+      areaId !== undefined && areaId !== null && areaId !== '' ? Number(areaId) : user.areaId ?? null;
+    let resolvedAreaName = String(areaName || '').trim();
+    if (resolvedAreaId && !resolvedAreaName) {
+      const { data: aRow } = await supabase.from('areas').select('name').eq('id', resolvedAreaId).maybeSingle();
+      resolvedAreaName = aRow?.name || user.areaName || '';
+    } else if (!resolvedAreaName) {
+      resolvedAreaName = user.areaName || '';
+    }
+
+    const nowIso = new Date().toISOString();
+    const dKey = dateKey && /^\d{4}-\d{2}-\d{2}$/.test(String(dateKey)) ? String(dateKey) : getJakartaDateKey(nowIso);
+
+    const saved = await insertSpreadingCustomerSafe(supabase, {
+      businessName: cleanName.slice(0, 140),
+      placeType: normalizeSpreadingPlaceType(placeType),
+      ownerName: String(ownerName || '').trim().slice(0, 120),
+      phone: String(phone || '').trim().slice(0, 40),
+      address: String(address || '').trim().slice(0, 300),
+      areaId: Number.isFinite(Number(resolvedAreaId)) && Number(resolvedAreaId) > 0 ? Number(resolvedAreaId) : null,
+      areaName: resolvedAreaName.slice(0, 100),
+      subAreaId:
+        subAreaId !== undefined && subAreaId !== null && subAreaId !== ''
+          ? Number(subAreaId)
+          : user.subAreaId ?? null,
+      subAreaName: String(subAreaName || user.subAreaName || '').trim().slice(0, 100),
+      lat: lat !== undefined && lat !== null && lat !== '' ? Number(lat) : null,
+      lng: lng !== undefined && lng !== null && lng !== '' ? Number(lng) : null,
+      accuracy: accuracy !== undefined && accuracy !== null && accuracy !== '' ? Number(accuracy) : null,
+      productsText: String(productsText || '').trim().slice(0, 500),
+      spreadingNotes: String(spreadingNotes || '').trim().slice(0, 600),
+      photoFilename,
+      photoUrl,
+      dailyReportId: dailyReportId ? Number(dailyReportId) : null,
+      createdByUserId: Number(user.id),
+      createdByName: String(user.fullName || '').trim(),
+      dateKey: dKey,
+      createdAt: nowIso,
+    });
+
+    dispatchMonitoringUpdated('spreading_customers');
+    return {
+      customer: saved.customer,
+      usingFallbackStorage: saved.usingFallbackStorage,
+    } as T;
+  }
+
+  const spreadingUpdateMatch = pathname.match(/^\/api\/spreading-customers\/(\d+)$/);
+  if (spreadingUpdateMatch && method === 'PUT') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 3) {
+      throw new ApiError(
+        'Akses ditolak. Hanya peran ASM ke atas yang dapat merevisi data kustomer Warung / Lapak / Pembakar.',
+        403
+      );
+    }
+
+    const spId = Number(spreadingUpdateMatch[1]);
+    if (!Number.isInteger(spId) || spId <= 0) {
+      throw new ApiError('ID kustomer tidak valid.', 400);
+    }
+
+    const {
+      businessName,
+      placeType,
+      ownerName,
+      phone,
+      address,
+      areaId,
+      areaName,
+      subAreaId,
+      subAreaName,
+      lat,
+      lng,
+      productsText,
+      spreadingNotes,
+    } = bodyObj || {};
+
+    const cleanName = String(businessName || '').trim();
+    if (cleanName.length < 2) {
+      throw new ApiError('Nama usaha / kustomer wajib diisi minimal 2 karakter.', 400);
+    }
+
+    const [usersRes, areasRes] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+
+    const canEditRecord = (rec: ReturnType<typeof mapSpreadingCustomerRow>) => {
+      if (viewerRank >= 6) return true;
+      if (viewerRank === 5 && viewerAreaIds.length === 0) return true;
+      if (rec.createdByUserId && (rec.createdByUserId === Number(viewer.id) || manageableUserIdSet.has(rec.createdByUserId))) {
+        return true;
+      }
+      if (rec.areaId && viewerAreaIds.includes(Number(rec.areaId))) return true;
+      return false;
+    };
+
+    const resolvedAreaId =
+      areaId !== undefined && areaId !== null && areaId !== '' ? Number(areaId) : null;
+    const resolvedAreaName =
+      String(areaName || '').trim() ||
+      (resolvedAreaId && areaMap.has(resolvedAreaId) ? String(areaMap.get(resolvedAreaId)?.name || '') : '');
+    const nowIso = new Date().toISOString();
+
+    const existingRes = await supabase
+      .from('spreading_customers')
+      .select('*')
+      .eq('id', spId)
+      .maybeSingle();
+
+    if (existingRes.error && isMissingTableOrSchemaCacheError(existingRes.error, 'spreading_customers')) {
+      const list = await loadSpreadingCustomersFallback(supabase);
+      const targetIdx = list.findIndex((item) => Number(item.id) === spId);
+      if (targetIdx < 0) throw new ApiError('Data kustomer tidak ditemukan.', 404);
+      if (!canEditRecord(list[targetIdx])) {
+        throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
+      }
+      const updated = mapSpreadingCustomerRow({
+        ...list[targetIdx],
+        businessName: cleanName.slice(0, 140),
+        placeType: normalizeSpreadingPlaceType(placeType),
+        ownerName: String(ownerName ?? list[targetIdx].ownerName ?? '').trim().slice(0, 120),
+        phone: String(phone ?? list[targetIdx].phone ?? '').trim().slice(0, 40),
+        address: String(address ?? list[targetIdx].address ?? '').trim().slice(0, 300),
+        areaId: resolvedAreaId,
+        areaName: resolvedAreaName.slice(0, 100),
+        subAreaId:
+          subAreaId !== undefined && subAreaId !== null && subAreaId !== '' ? Number(subAreaId) : null,
+        subAreaName: String(subAreaName ?? '').trim().slice(0, 100),
+        lat: lat !== undefined && lat !== null && lat !== '' ? Number(lat) : list[targetIdx].lat,
+        lng: lng !== undefined && lng !== null && lng !== '' ? Number(lng) : list[targetIdx].lng,
+        productsText: String(productsText ?? list[targetIdx].productsText ?? '').trim().slice(0, 500),
+        spreadingNotes: String(spreadingNotes ?? list[targetIdx].spreadingNotes ?? '').trim().slice(0, 600),
+        updatedByUserId: Number(viewer.id),
+        updatedByName: String(viewer.fullName || '').trim(),
+        updatedAt: nowIso,
+      });
+      list[targetIdx] = updated;
+      await saveSpreadingCustomersFallback(supabase, list);
+      dispatchMonitoringUpdated('spreading_customers');
+      return { customer: updated, usingFallbackStorage: true } as T;
+    }
+
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data kustomer tidak ditemukan.', 404);
+    const existingMapped = mapSpreadingCustomerRow(existingRes.data);
+    if (!canEditRecord(existingMapped)) {
+      throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
+    }
+
+    const baseUpdate: Record<string, any> = {
+      business_name: cleanName.slice(0, 140),
+      place_type: normalizeSpreadingPlaceType(placeType),
+      owner_name: String(ownerName ?? existingMapped.ownerName ?? '').trim().slice(0, 120),
+      phone: String(phone ?? existingMapped.phone ?? '').trim().slice(0, 40),
+      address: String(address ?? existingMapped.address ?? '').trim().slice(0, 300),
+      area_id: resolvedAreaId,
+      area_name: resolvedAreaName.slice(0, 100),
+      sub_area_id:
+        subAreaId !== undefined && subAreaId !== null && subAreaId !== '' ? Number(subAreaId) : null,
+      sub_area_name: String(subAreaName ?? '').trim().slice(0, 100),
+      lat: lat !== undefined && lat !== null && lat !== '' ? Number(lat) : existingMapped.lat,
+      lng: lng !== undefined && lng !== null && lng !== '' ? Number(lng) : existingMapped.lng,
+      products_text: String(productsText ?? existingMapped.productsText ?? '').trim().slice(0, 500),
+      spreading_notes: String(spreadingNotes ?? existingMapped.spreadingNotes ?? '').trim().slice(0, 600),
+    };
+
+    let updRes = await supabase
+      .from('spreading_customers')
+      .update({
+        ...baseUpdate,
+        updated_by_user_id: Number(viewer.id),
+        updated_by_name: String(viewer.fullName || '').trim(),
+        updated_at: nowIso,
+      })
+      .eq('id', spId)
+      .select()
+      .single();
+
+    if (updRes.error && isMissingColumnOrSchemaCacheError(updRes.error)) {
+      updRes = await supabase
+        .from('spreading_customers')
+        .update(baseUpdate)
+        .eq('id', spId)
+        .select()
+        .single();
+    }
+
+    if (updRes.error || !updRes.data) {
+      throw new ApiError(updRes.error?.message || 'Gagal memperbarui data kustomer.', 400);
+    }
+
+    dispatchMonitoringUpdated('spreading_customers');
+    return { customer: mapSpreadingCustomerRow(updRes.data), usingFallbackStorage: false } as T;
+  }
+
+  if (spreadingUpdateMatch && method === 'DELETE') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 3) {
+      throw new ApiError(
+        'Akses ditolak. Hanya peran ASM ke atas yang dapat menghapus data kustomer Warung / Lapak / Pembakar.',
+        403
+      );
+    }
+    const spId = Number(spreadingUpdateMatch[1]);
+    if (!Number.isInteger(spId) || spId <= 0) {
+      throw new ApiError('ID kustomer tidak valid.', 400);
+    }
+
+    const [usersRes, areasRes] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+
+    const canDeleteRecord = (rec: ReturnType<typeof mapSpreadingCustomerRow>) => {
+      if (viewerRank >= 6) return true;
+      if (viewerRank === 5 && viewerAreaIds.length === 0) return true;
+      if (rec.createdByUserId && (rec.createdByUserId === Number(viewer.id) || manageableUserIdSet.has(rec.createdByUserId))) {
+        return true;
+      }
+      if (rec.areaId && viewerAreaIds.includes(Number(rec.areaId))) return true;
+      return false;
+    };
+
+    const existingRes = await supabase
+      .from('spreading_customers')
+      .select('*')
+      .eq('id', spId)
+      .maybeSingle();
+
+    if (existingRes.error && isMissingTableOrSchemaCacheError(existingRes.error, 'spreading_customers')) {
+      const list = await loadSpreadingCustomersFallback(supabase);
+      const found = list.find((item) => Number(item.id) === spId);
+      if (!found) throw new ApiError('Data kustomer tidak ditemukan.', 404);
+      if (!canDeleteRecord(found)) {
+        throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
+      }
+      await saveSpreadingCustomersFallback(
+        supabase,
+        list.filter((item) => Number(item.id) !== spId)
+      );
+      dispatchMonitoringUpdated('spreading_customers');
+      return { ok: true, usingFallbackStorage: true } as T;
+    }
+
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data kustomer tidak ditemukan.', 404);
+    if (!canDeleteRecord(mapSpreadingCustomerRow(existingRes.data))) {
+      throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
+    }
+
+    const delRes = await supabase.from('spreading_customers').delete().eq('id', spId);
+    if (delRes.error) throw new ApiError(delRes.error.message, 400);
+    dispatchMonitoringUpdated('spreading_customers');
+    return { ok: true, usingFallbackStorage: false } as T;
+  }
+
+  // Update NOO checklist booleans & registration status from Monitoring / Leader / Owner
+  const nooStatusMatch = pathname.match(/^\/api\/sales-rep\/reports\/(\d+)\/noo-status$/);
+  if (nooStatusMatch && method === 'PUT') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(nooStatusMatch[1]);
+    if (!Number.isInteger(reportId) || reportId <= 0) {
+      throw new ApiError('ID laporan NOO tidak valid.', 400);
+    }
+
+    const [{ data: existing, error: fetchErr }, usersRes] = await Promise.all([
+      supabase.from('sales_rep_reports').select('*').eq('id', reportId).maybeSingle(),
+      supabase.from('users').select('id, full_name, role, leader_id, area_id, is_active'),
+    ]);
+    if (fetchErr || !existing) throw new ApiError('Laporan NOO tidak ditemukan.', 404);
+    if (existing.sub_type !== 'noo') {
+      throw new ApiError('Laporan ini bukan merupakan data NOO (New Open Outlet).', 400);
+    }
+
+    const hierarchy = resolveNooHierarchyScope(viewer, usersRes.data || []);
+    const creatorUserId = Number(existing.user_id || 0);
+    if (!hierarchy.canEditCreator(creatorUserId)) {
+      throw new ApiError(
+        'Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.',
+        403
+      );
+    }
+
+    const currentMetaMap = await loadNooMetaFallbackMap(supabase);
+    const currentChecklist = resolveNooChecklistFromRow(existing, currentMetaMap[`sr:${reportId}`] || null);
+    const requestedStatus =
+      bodyObj?.registrationStatus !== undefined
+        ? normalizeNooRegistrationStatus(bodyObj.registrationStatus)
+        : currentChecklist.registrationStatus;
+
+    if (
+      bodyObj?.registrationStatus !== undefined &&
+      requestedStatus !== currentChecklist.registrationStatus &&
+      !hierarchy.canApproveCreator(creatorUserId)
+    ) {
+      throw new ApiError(
+        'Akses ditolak. Hanya atasan dalam rantai hirarki yang berhak mengubah status persetujuan NOO.',
+        403
+      );
+    }
+
+    const nextChecklist: NooChecklistMeta = {
+      formFilled: bodyObj?.formFilled !== undefined ? Boolean(bodyObj.formFilled) : currentChecklist.formFilled,
+      ktpCompleted: bodyObj?.ktpCompleted !== undefined ? Boolean(bodyObj.ktpCompleted) : currentChecklist.ktpCompleted,
+      npwpCompleted: bodyObj?.npwpCompleted !== undefined ? Boolean(bodyObj.npwpCompleted) : currentChecklist.npwpCompleted,
+      siupCompleted: bodyObj?.siupCompleted !== undefined ? Boolean(bodyObj.siupCompleted) : currentChecklist.siupCompleted,
+      registrationStatus: requestedStatus,
+    };
+
+    const nowIso = new Date().toISOString();
+    let usedColumnFallback = false;
+    let updRes = await supabase
+      .from('sales_rep_reports')
+      .update({
+        form_filled: nextChecklist.formFilled,
+        ktp_completed: nextChecklist.ktpCompleted,
+        npwp_completed: nextChecklist.npwpCompleted,
+        siup_completed: nextChecklist.siupCompleted,
+        registration_status: nextChecklist.registrationStatus,
+        updated_at: nowIso,
+      })
+      .eq('id', reportId)
+      .select()
+      .single();
+
+    if (
+      updRes.error &&
+      isMissingColumnOrSchemaCacheError(updRes.error, [
+        'form_filled',
+        'ktp_completed',
+        'npwp_completed',
+        'siup_completed',
+        'registration_status',
+        'updated_at',
+      ])
+    ) {
+      const retryNoUpdatedAt = await supabase
+        .from('sales_rep_reports')
+        .update({
+          form_filled: nextChecklist.formFilled,
+          ktp_completed: nextChecklist.ktpCompleted,
+          npwp_completed: nextChecklist.npwpCompleted,
+          siup_completed: nextChecklist.siupCompleted,
+          registration_status: nextChecklist.registrationStatus,
+        })
+        .eq('id', reportId)
+        .select()
+        .single();
+      if (!retryNoUpdatedAt.error) {
+        updRes = retryNoUpdatedAt;
+      } else if (
+        isMissingColumnOrSchemaCacheError(retryNoUpdatedAt.error, [
+          'form_filled',
+          'ktp_completed',
+          'npwp_completed',
+          'siup_completed',
+          'registration_status',
+        ])
+      ) {
+        usedColumnFallback = true;
+      } else {
+        throw new ApiError(retryNoUpdatedAt.error.message, 400);
+      }
+    } else if (updRes.error) {
+      throw new ApiError(updRes.error.message, 400);
+    }
+
+    const creatorUser = hierarchy.userById.get(creatorUserId);
+    const parsedPhotos = safeJsonParse<any[]>(existing.photos_json, []);
+    const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
+    const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+    let savedOutlet: ReturnType<typeof mapNooOutletRow> | null = null;
+    try {
+      const upserted = await upsertNooOutletSafe(supabase, {
+        outletName: String(existing.outlet_name || '').trim() || `Outlet #${reportId}`,
+        outletAddress: String(existing.outlet_address || '').trim(),
+        outletOwner: String(existing.outlet_owner || '').trim(),
+        outletPhone: String(existing.outlet_phone || '').trim(),
+        outletType: String(existing.outlet_type || '').trim(),
+        outletPotential: String(existing.outlet_potential || '').trim(),
+        areaId: existing.area_id ? Number(existing.area_id) : null,
+        areaName: existing.area_name || '',
+        subAreaId: existing.sub_area_id ? Number(existing.sub_area_id) : null,
+        subAreaName: existing.sub_area_name || '',
+        lat: existing.lat !== null && existing.lat !== undefined ? Number(existing.lat) : null,
+        lng: existing.lng !== null && existing.lng !== undefined ? Number(existing.lng) : null,
+        accuracy: existing.accuracy !== null && existing.accuracy !== undefined ? Number(existing.accuracy) : null,
+        formFilled: nextChecklist.formFilled,
+        ktpCompleted: nextChecklist.ktpCompleted,
+        npwpCompleted: nextChecklist.npwpCompleted,
+        siupCompleted: nextChecklist.siupCompleted,
+        registrationStatus: nextChecklist.registrationStatus,
+        notes: String(existing.notes || '').trim(),
+        fieldNotes: String(existing.field_notes || '').trim(),
+        photoFilename: firstPhotoFilename,
+        photoUrl: firstPhotoUrl,
+        salesRepReportId: reportId,
+        createdByUserId: creatorUserId || null,
+        createdByName: creatorUser?.full_name || '',
+        updatedByUserId: Number(viewer.id),
+        updatedByName: viewer.fullName || '',
+        dateKey: existing.date_key || getJakartaDateKey(),
+        timestampIso: nowIso,
+      });
+      savedOutlet = upserted.outlet;
+    } catch {
+      // Non-fatal
+    }
+
+    if (usedColumnFallback) {
+      await saveNooMetaFallbackEntry(
+        supabase,
+        [`sr:${reportId}`, savedOutlet?.id ? `noo:${savedOutlet.id}` : ''],
+        nextChecklist
+      );
+    }
+
+    dispatchMonitoringUpdated('noo-status');
+    return {
+      ok: true,
+      reportId,
+      ...nextChecklist,
+      nooOutlet: savedOutlet,
+      usingFallbackStorage: usedColumnFallback,
+    } as T;
+  }
+
+  // Dedicated CRUD for public.noo_outlets with STRICT recursive creator-and-upline hierarchy visibility
+  if (pathname === '/api/noo-outlets' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const statusFilter = (searchParams.get('registrationStatus') || 'all').trim();
+    const checklistFilter = (searchParams.get('checklistFilter') || 'all').trim();
+    const areaFilter = searchParams.get('areaId') ? Number(searchParams.get('areaId')) : null;
+    const startDate = (searchParams.get('startDate') || '').trim();
+    const endDate = (searchParams.get('endDate') || '').trim();
+    const searchQ = (searchParams.get('search') || '').trim().toLowerCase();
+
+    const [nooLookup, srNooRes, usersRes, areasRes] = await Promise.all([
+      loadNooOutletsAndMetaSafe(supabase),
+      supabase
+        .from('sales_rep_reports')
+        .select('*')
+        .eq('sub_type', 'noo')
+        .order('reported_at', { ascending: false }),
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+
+    const rawUsers = usersRes.data || [];
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const hierarchy = resolveNooHierarchyScope(viewer, rawUsers);
+
+    // Bridge any legacy sales_rep_reports (sub_type = 'noo') not yet present in public.noo_outlets
+    const mergedRawOutlets: ReturnType<typeof mapNooOutletRow>[] = [...nooLookup.outlets];
+    const linkedSrIds = new Set<number>(
+      nooLookup.outlets
+        .map((o) => Number(o.salesRepReportId || 0))
+        .filter((id) => id > 0)
+    );
+
+    for (const sr of srNooRes.data || []) {
+      const srId = Number(sr.id || 0);
+      if (!srId || linkedSrIds.has(srId)) continue;
+      const parsedPhotos = safeJsonParse<any[]>(sr.photos_json, []);
+      const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
+      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      const creatorU = hierarchy.userById.get(Number(sr.user_id || 0));
+      const checklist = resolveNooChecklistFromRow(sr, nooLookup.metaFallbackMap[`sr:${srId}`] || null);
+      mergedRawOutlets.push(
+        mapNooOutletRow({
+          id: -srId,
+          outlet_name: sr.outlet_name || sr.client_name || `Outlet #${srId}`,
+          outlet_address: sr.outlet_address || '',
+          outlet_owner: sr.outlet_owner || '',
+          outlet_phone: sr.outlet_phone || '',
+          outlet_type: sr.outlet_type || 'Toko Sembako',
+          outlet_potential: sr.outlet_potential || '',
+          area_id: sr.area_id ?? creatorU?.area_id ?? null,
+          area_name: sr.area_name || creatorU?.areas?.name || (sr.area_id ? areaMap.get(Number(sr.area_id))?.name || '' : ''),
+          sub_area_id: sr.sub_area_id ?? null,
+          sub_area_name: sr.sub_area_name || '',
+          lat: sr.lat,
+          lng: sr.lng,
+          accuracy: sr.accuracy,
+          form_filled: checklist.formFilled,
+          ktp_completed: checklist.ktpCompleted,
+          npwp_completed: checklist.npwpCompleted,
+          siup_completed: checklist.siupCompleted,
+          registration_status: checklist.registrationStatus,
+          notes: sr.notes || '',
+          field_notes: sr.field_notes || '',
+          photo_filename: firstPhotoFilename,
+          photo_url: firstPhotoUrl,
+          sales_rep_report_id: srId,
+          created_by_user_id: Number(sr.user_id || 0) || null,
+          created_by_name: creatorU?.full_name || '',
+          updated_by_user_id: Number(sr.user_id || 0) || null,
+          updated_by_name: creatorU?.full_name || '',
+          date_key: sr.date_key || getJakartaDateKey(sr.reported_at),
+          created_at: sr.reported_at || '',
+          updated_at: sr.updated_at || sr.reported_at || '',
+        })
+      );
+    }
+
+    // Strict recursive hierarchy filter (creator OR recursive upline ONLY)
+    const scopedOutlets = mergedRawOutlets
+      .filter((o) => hierarchy.canViewCreator(o.createdByUserId))
+      .map((o) => {
+        const creator = o.createdByUserId ? hierarchy.userById.get(Number(o.createdByUserId)) : null;
+        const leader =
+          creator?.leader_id && hierarchy.userById.has(Number(creator.leader_id))
+            ? hierarchy.userById.get(Number(creator.leader_id))
+            : null;
+        return {
+          ...o,
+          createdByName: o.createdByName || creator?.full_name || (o.createdByUserId ? `User #${o.createdByUserId}` : '-'),
+          createdByRole: creator?.role || '',
+          createdByLeaderName: leader?.full_name || '',
+          areaName: o.areaName || (o.areaId ? areaMap.get(Number(o.areaId))?.name || '' : ''),
+          canApprove: hierarchy.canApproveCreator(o.createdByUserId),
+          canEdit: hierarchy.canEditCreator(o.createdByUserId),
+          canDelete: hierarchy.canDeleteCreator(o.createdByUserId),
+        };
+      })
+      .sort((a, b) => {
+        const dtB = `${b.dateKey || ''} ${b.createdAt || ''}`;
+        const dtA = `${a.dateKey || ''} ${a.createdAt || ''}`;
+        return dtB.localeCompare(dtA);
+      });
+
+    const counts = {
+      all: scopedOutlets.length,
+      sedangProses: scopedOutlets.filter((o) => o.registrationStatus === 'sedang_proses_registrasi').length,
+      telahDisetujui: scopedOutlets.filter((o) => o.registrationStatus === 'telah_disetujui').length,
+      berkasLengkapWajib: scopedOutlets.filter((o) => o.formFilled && o.ktpCompleted && o.npwpCompleted).length,
+    };
+
+    const filtered = scopedOutlets.filter((o) => {
+      if (statusFilter !== 'all' && o.registrationStatus !== statusFilter) return false;
+      if (checklistFilter === 'wajib_lengkap' && !(o.formFilled && o.ktpCompleted && o.npwpCompleted)) return false;
+      if (checklistFilter === 'wajib_belum' && o.formFilled && o.ktpCompleted && o.npwpCompleted) return false;
+      if (checklistFilter === 'form_filled' && !o.formFilled) return false;
+      if (checklistFilter === 'ktp_completed' && !o.ktpCompleted) return false;
+      if (checklistFilter === 'npwp_completed' && !o.npwpCompleted) return false;
+      if (checklistFilter === 'siup_completed' && !o.siupCompleted) return false;
+      if (areaFilter && Number(o.areaId) !== areaFilter) return false;
+      if (startDate && o.dateKey && o.dateKey < startDate) return false;
+      if (endDate && o.dateKey && o.dateKey > endDate) return false;
+      if (searchQ) {
+        const hay = `${o.outletName} ${o.outletOwner} ${o.outletPhone} ${o.outletAddress} ${o.outletType} ${o.areaName} ${o.subAreaName} ${o.createdByName} ${o.createdByLeaderName || ''}`.toLowerCase();
+        if (!hay.includes(searchQ)) return false;
+      }
+      return true;
+    });
+
+    return {
+      outlets: filtered,
+      counts,
+      scopeDescription: hierarchy.scopeDescription,
+      subordinateCount: hierarchy.subordinateUserIds.size,
+      usingFallbackStorage: nooLookup.usingFallbackStorage,
+    } as T;
+  }
+
+  if (pathname === '/api/noo-outlets' && method === 'POST') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+
+    const outletName = String(bodyObj?.outletName || '').trim();
+    if (outletName.length < 2) {
+      throw new ApiError('Nama outlet NOO wajib diisi minimal 2 karakter.', 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    const dKey = String(bodyObj?.dateKey || '').trim() || getJakartaDateKey(nowIso);
+    const resolvedAreaId = bodyObj?.areaId ? Number(bodyObj.areaId) : user.areaId ?? null;
+    let resolvedAreaName = String(bodyObj?.areaName || '').trim();
+    if (!resolvedAreaName && resolvedAreaId) {
+      const { data: aRow } = await supabase.from('areas').select('name').eq('id', resolvedAreaId).maybeSingle();
+      resolvedAreaName = aRow?.name || user.areaName || '';
+    } else if (!resolvedAreaName) {
+      resolvedAreaName = user.areaName || '';
+    }
+
+    // Sales (rank < 2) cannot self-approve on creation; always starts as 'sedang_proses_registrasi'
+    const initialRegStatus: NooRegistrationStatusValue =
+      getRoleRank(user.role) >= 2
+        ? normalizeNooRegistrationStatus(bodyObj?.registrationStatus)
+        : 'sedang_proses_registrasi';
+
+    const upserted = await upsertNooOutletSafe(supabase, {
+      outletName,
+      outletAddress: String(bodyObj?.outletAddress || '').trim(),
+      outletOwner: String(bodyObj?.outletOwner || '').trim(),
+      outletPhone: String(bodyObj?.outletPhone || '').trim(),
+      outletType: String(bodyObj?.outletType || 'Toko Sembako').trim(),
+      outletPotential: String(bodyObj?.outletPotential || '').trim(),
+      areaId: resolvedAreaId,
+      areaName: resolvedAreaName,
+      subAreaId: bodyObj?.subAreaId ? Number(bodyObj.subAreaId) : user.subAreaId ?? null,
+      subAreaName: String(bodyObj?.subAreaName || user.subAreaName || '').trim(),
+      lat: bodyObj?.lat !== undefined && bodyObj?.lat !== null && bodyObj?.lat !== '' ? Number(bodyObj.lat) : null,
+      lng: bodyObj?.lng !== undefined && bodyObj?.lng !== null && bodyObj?.lng !== '' ? Number(bodyObj.lng) : null,
+      accuracy: bodyObj?.accuracy !== undefined && bodyObj?.accuracy !== null ? Number(bodyObj.accuracy) : null,
+      formFilled: Boolean(bodyObj?.formFilled),
+      ktpCompleted: Boolean(bodyObj?.ktpCompleted),
+      npwpCompleted: Boolean(bodyObj?.npwpCompleted),
+      siupCompleted: Boolean(bodyObj?.siupCompleted),
+      registrationStatus: initialRegStatus,
+      notes: String(bodyObj?.notes || '').trim(),
+      fieldNotes: String(bodyObj?.fieldNotes || '').trim(),
+      photoFilename: String(bodyObj?.photoFilename || '').trim(),
+      photoUrl: String(bodyObj?.photoUrl || '').trim(),
+      salesRepReportId: bodyObj?.salesRepReportId ? Number(bodyObj.salesRepReportId) : null,
+      createdByUserId: Number(user.id),
+      createdByName: user.fullName || '',
+      updatedByUserId: Number(user.id),
+      updatedByName: user.fullName || '',
+      dateKey: dKey,
+      timestampIso: nowIso,
+    });
+
+    dispatchMonitoringUpdated('noo_outlets');
+    return { outlet: upserted.outlet, usingFallbackStorage: upserted.usingFallbackStorage } as T;
+  }
+
+  const nooOutletIdMatch = pathname.match(/^\/api\/noo-outlets\/(-?\d+)$/);
+  if (nooOutletIdMatch && method === 'PUT') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const nooId = Number(nooOutletIdMatch[1]);
+    if (!Number.isInteger(nooId) || nooId === 0) {
+      throw new ApiError('ID NOO outlet tidak valid.', 400);
+    }
+
+    const usersRes = await supabase
+      .from('users')
+      .select('id, full_name, phone, role, employee_category, leader_id, area_id, is_active');
+    const hierarchy = resolveNooHierarchyScope(viewer, usersRes.data || []);
+    const nowIso = new Date().toISOString();
+
+    // Handle bridged legacy sales_rep_reports NOO records (negative ID = -salesRepReportId)
+    if (nooId < 0) {
+      const linkedSrId = Math.abs(nooId);
+      const { data: srRow, error: srErr } = await supabase
+        .from('sales_rep_reports')
+        .select('*')
+        .eq('id', linkedSrId)
+        .eq('sub_type', 'noo')
+        .maybeSingle();
+      if (srErr || !srRow) throw new ApiError('Data NOO tidak ditemukan.', 404);
+      const creatorId = Number(srRow.user_id || 0);
+      if (!hierarchy.canEditCreator(creatorId)) {
+        throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+      }
+
+      const currentMeta = resolveNooChecklistFromRow(
+        srRow,
+        (await loadNooMetaFallbackMap(supabase))[`sr:${linkedSrId}`] || null
+      );
+      const requestedStatus =
+        bodyObj?.registrationStatus !== undefined
+          ? normalizeNooRegistrationStatus(bodyObj.registrationStatus)
+          : currentMeta.registrationStatus;
+
+      if (
+        bodyObj?.registrationStatus !== undefined &&
+        requestedStatus !== currentMeta.registrationStatus &&
+        !hierarchy.canApproveCreator(creatorId)
+      ) {
+        throw new ApiError(
+          'Akses ditolak. Hanya atasan dalam rantai hirarki yang berhak menyetujui status pendaftaran NOO.',
+          403
+        );
+      }
+
+      const nextChecklist: NooChecklistMeta = {
+        formFilled: bodyObj?.formFilled !== undefined ? Boolean(bodyObj.formFilled) : currentMeta.formFilled,
+        ktpCompleted: bodyObj?.ktpCompleted !== undefined ? Boolean(bodyObj.ktpCompleted) : currentMeta.ktpCompleted,
+        npwpCompleted: bodyObj?.npwpCompleted !== undefined ? Boolean(bodyObj.npwpCompleted) : currentMeta.npwpCompleted,
+        siupCompleted: bodyObj?.siupCompleted !== undefined ? Boolean(bodyObj.siupCompleted) : currentMeta.siupCompleted,
+        registrationStatus: requestedStatus,
+      };
+
+      const creatorUser = hierarchy.userById.get(creatorId);
+      const parsedPhotos = safeJsonParse<any[]>(srRow.photos_json, []);
+      const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
+      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+
+      const upserted = await upsertNooOutletSafe(supabase, {
+        outletName: bodyObj?.outletName !== undefined ? String(bodyObj.outletName).trim() : String(srRow.outlet_name || '').trim(),
+        outletAddress: bodyObj?.outletAddress !== undefined ? String(bodyObj.outletAddress).trim() : String(srRow.outlet_address || '').trim(),
+        outletOwner: bodyObj?.outletOwner !== undefined ? String(bodyObj.outletOwner).trim() : String(srRow.outlet_owner || '').trim(),
+        outletPhone: bodyObj?.outletPhone !== undefined ? String(bodyObj.outletPhone).trim() : String(srRow.outlet_phone || '').trim(),
+        outletType: bodyObj?.outletType !== undefined ? String(bodyObj.outletType).trim() : String(srRow.outlet_type || 'Toko Sembako').trim(),
+        outletPotential: bodyObj?.outletPotential !== undefined ? String(bodyObj.outletPotential).trim() : String(srRow.outlet_potential || '').trim(),
+        areaId: bodyObj?.areaId !== undefined ? (bodyObj.areaId ? Number(bodyObj.areaId) : null) : srRow.area_id ? Number(srRow.area_id) : null,
+        areaName: bodyObj?.areaName !== undefined ? String(bodyObj.areaName).trim() : String(srRow.area_name || '').trim(),
+        subAreaId: srRow.sub_area_id ? Number(srRow.sub_area_id) : null,
+        subAreaName: bodyObj?.subAreaName !== undefined ? String(bodyObj.subAreaName).trim() : String(srRow.sub_area_name || '').trim(),
+        lat: bodyObj?.lat !== undefined && bodyObj?.lat !== '' ? Number(bodyObj.lat) : srRow.lat !== null && srRow.lat !== undefined ? Number(srRow.lat) : null,
+        lng: bodyObj?.lng !== undefined && bodyObj?.lng !== '' ? Number(bodyObj.lng) : srRow.lng !== null && srRow.lng !== undefined ? Number(srRow.lng) : null,
+        accuracy: srRow.accuracy !== null && srRow.accuracy !== undefined ? Number(srRow.accuracy) : null,
+        formFilled: nextChecklist.formFilled,
+        ktpCompleted: nextChecklist.ktpCompleted,
+        npwpCompleted: nextChecklist.npwpCompleted,
+        siupCompleted: nextChecklist.siupCompleted,
+        registrationStatus: nextChecklist.registrationStatus,
+        notes: bodyObj?.notes !== undefined ? String(bodyObj.notes).trim() : String(srRow.notes || '').trim(),
+        fieldNotes: bodyObj?.fieldNotes !== undefined ? String(bodyObj.fieldNotes).trim() : String(srRow.field_notes || '').trim(),
+        photoFilename: firstPhotoFilename,
+        photoUrl: firstPhotoUrl,
+        salesRepReportId: linkedSrId,
+        createdByUserId: creatorId || null,
+        createdByName: creatorUser?.full_name || '',
+        updatedByUserId: Number(viewer.id),
+        updatedByName: viewer.fullName || '',
+        dateKey: srRow.date_key || getJakartaDateKey(),
+        timestampIso: nowIso,
+      });
+
+      const srSync = await supabase
+        .from('sales_rep_reports')
+        .update({
+          outlet_name: upserted.outlet.outletName,
+          outlet_address: upserted.outlet.outletAddress,
+          outlet_owner: upserted.outlet.outletOwner,
+          outlet_phone: upserted.outlet.outletPhone,
+          outlet_type: upserted.outlet.outletType,
+          outlet_potential: upserted.outlet.outletPotential,
+          field_notes: upserted.outlet.fieldNotes,
+          form_filled: nextChecklist.formFilled,
+          ktp_completed: nextChecklist.ktpCompleted,
+          npwp_completed: nextChecklist.npwpCompleted,
+          siup_completed: nextChecklist.siupCompleted,
+          registration_status: nextChecklist.registrationStatus,
+        })
+        .eq('id', linkedSrId);
+      if (srSync.error && isMissingColumnOrSchemaCacheError(srSync.error)) {
+        await saveNooMetaFallbackEntry(supabase, [`sr:${linkedSrId}`], nextChecklist);
+      }
+
+      dispatchMonitoringUpdated('noo_outlets');
+      return { outlet: upserted.outlet, usingFallbackStorage: upserted.usingFallbackStorage } as T;
+    }
+
+    const existingRes = await supabase.from('noo_outlets').select('*').eq('id', nooId).maybeSingle();
+
+    if (existingRes.error && isMissingTableOrSchemaCacheError(existingRes.error, 'noo_outlets')) {
+      const list = await loadNooOutletsFallback(supabase);
+      const idx = list.findIndex((o) => Number(o.id) === nooId);
+      if (idx < 0) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+      const existing = list[idx];
+      if (!hierarchy.canEditCreator(existing.createdByUserId)) {
+        throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+      }
+      const requestedStatus =
+        bodyObj?.registrationStatus !== undefined
+          ? normalizeNooRegistrationStatus(bodyObj.registrationStatus)
+          : existing.registrationStatus;
+      if (
+        bodyObj?.registrationStatus !== undefined &&
+        requestedStatus !== existing.registrationStatus &&
+        !hierarchy.canApproveCreator(existing.createdByUserId)
+      ) {
+        throw new ApiError(
+          'Akses ditolak. Hanya atasan dalam rantai hirarki yang berhak menyetujui status pendaftaran NOO.',
+          403
+        );
+      }
+      const nextChecklist: NooChecklistMeta = {
+        formFilled: bodyObj?.formFilled !== undefined ? Boolean(bodyObj.formFilled) : existing.formFilled,
+        ktpCompleted: bodyObj?.ktpCompleted !== undefined ? Boolean(bodyObj.ktpCompleted) : existing.ktpCompleted,
+        npwpCompleted: bodyObj?.npwpCompleted !== undefined ? Boolean(bodyObj.npwpCompleted) : existing.npwpCompleted,
+        siupCompleted: bodyObj?.siupCompleted !== undefined ? Boolean(bodyObj.siupCompleted) : existing.siupCompleted,
+        registrationStatus: requestedStatus,
+      };
+      const updated = mapNooOutletRow({
+        ...existing,
+        outlet_name: bodyObj?.outletName !== undefined ? String(bodyObj.outletName).trim() : existing.outletName,
+        outlet_address: bodyObj?.outletAddress !== undefined ? String(bodyObj.outletAddress).trim() : existing.outletAddress,
+        outlet_owner: bodyObj?.outletOwner !== undefined ? String(bodyObj.outletOwner).trim() : existing.outletOwner,
+        outlet_phone: bodyObj?.outletPhone !== undefined ? String(bodyObj.outletPhone).trim() : existing.outletPhone,
+        outlet_type: bodyObj?.outletType !== undefined ? String(bodyObj.outletType).trim() : existing.outletType,
+        outlet_potential: bodyObj?.outletPotential !== undefined ? String(bodyObj.outletPotential).trim() : existing.outletPotential,
+        area_id: bodyObj?.areaId !== undefined ? (bodyObj.areaId ? Number(bodyObj.areaId) : null) : existing.areaId,
+        area_name: bodyObj?.areaName !== undefined ? String(bodyObj.areaName).trim() : existing.areaName,
+        sub_area_name: bodyObj?.subAreaName !== undefined ? String(bodyObj.subAreaName).trim() : existing.subAreaName,
+        lat: bodyObj?.lat !== undefined && bodyObj?.lat !== '' ? Number(bodyObj.lat) : existing.lat,
+        lng: bodyObj?.lng !== undefined && bodyObj?.lng !== '' ? Number(bodyObj.lng) : existing.lng,
+        notes: bodyObj?.notes !== undefined ? String(bodyObj.notes).trim() : existing.notes,
+        field_notes: bodyObj?.fieldNotes !== undefined ? String(bodyObj.fieldNotes).trim() : existing.fieldNotes,
+        form_filled: nextChecklist.formFilled,
+        ktp_completed: nextChecklist.ktpCompleted,
+        npwp_completed: nextChecklist.npwpCompleted,
+        siup_completed: nextChecklist.siupCompleted,
+        registration_status: nextChecklist.registrationStatus,
+        updated_by_user_id: Number(viewer.id),
+        updated_by_name: viewer.fullName || '',
+        updated_at: nowIso,
+      });
+      list[idx] = updated;
+      await saveNooOutletsFallback(supabase, list);
+      await saveNooMetaFallbackEntry(
+        supabase,
+        [`noo:${nooId}`, updated.salesRepReportId ? `sr:${updated.salesRepReportId}` : ''],
+        nextChecklist
+      );
+      dispatchMonitoringUpdated('noo_outlets');
+      return { outlet: updated, usingFallbackStorage: true } as T;
+    }
+
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+    const metaMap = await loadNooMetaFallbackMap(supabase);
+    const existingMapped = mapNooOutletRow(existingRes.data, metaMap);
+    if (!hierarchy.canEditCreator(existingMapped.createdByUserId)) {
+      throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+    }
+
+    const requestedStatus =
+      bodyObj?.registrationStatus !== undefined
+        ? normalizeNooRegistrationStatus(bodyObj.registrationStatus)
+        : existingMapped.registrationStatus;
+    if (
+      bodyObj?.registrationStatus !== undefined &&
+      requestedStatus !== existingMapped.registrationStatus &&
+      !hierarchy.canApproveCreator(existingMapped.createdByUserId)
+    ) {
+      throw new ApiError(
+        'Akses ditolak. Hanya atasan dalam rantai hirarki yang berhak menyetujui status pendaftaran NOO.',
+        403
+      );
+    }
+
+    const nextChecklist: NooChecklistMeta = {
+      formFilled: bodyObj?.formFilled !== undefined ? Boolean(bodyObj.formFilled) : existingMapped.formFilled,
+      ktpCompleted: bodyObj?.ktpCompleted !== undefined ? Boolean(bodyObj.ktpCompleted) : existingMapped.ktpCompleted,
+      npwpCompleted: bodyObj?.npwpCompleted !== undefined ? Boolean(bodyObj.npwpCompleted) : existingMapped.npwpCompleted,
+      siupCompleted: bodyObj?.siupCompleted !== undefined ? Boolean(bodyObj.siupCompleted) : existingMapped.siupCompleted,
+      registrationStatus: requestedStatus,
+    };
+
+    const fullPatch: Record<string, any> = {
+      outlet_name: bodyObj?.outletName !== undefined ? String(bodyObj.outletName).trim() : existingMapped.outletName,
+      outlet_address: bodyObj?.outletAddress !== undefined ? String(bodyObj.outletAddress).trim() : existingMapped.outletAddress,
+      outlet_owner: bodyObj?.outletOwner !== undefined ? String(bodyObj.outletOwner).trim() : existingMapped.outletOwner,
+      outlet_phone: bodyObj?.outletPhone !== undefined ? String(bodyObj.outletPhone).trim() : existingMapped.outletPhone,
+      outlet_type: bodyObj?.outletType !== undefined ? String(bodyObj.outletType).trim() : existingMapped.outletType,
+      outlet_potential: bodyObj?.outletPotential !== undefined ? String(bodyObj.outletPotential).trim() : existingMapped.outletPotential,
+      area_id: bodyObj?.areaId !== undefined ? (bodyObj.areaId ? Number(bodyObj.areaId) : null) : existingMapped.areaId,
+      area_name: bodyObj?.areaName !== undefined ? String(bodyObj.areaName).trim() : existingMapped.areaName,
+      sub_area_name: bodyObj?.subAreaName !== undefined ? String(bodyObj.subAreaName).trim() : existingMapped.subAreaName,
+      lat: bodyObj?.lat !== undefined && bodyObj?.lat !== '' ? Number(bodyObj.lat) : existingMapped.lat,
+      lng: bodyObj?.lng !== undefined && bodyObj?.lng !== '' ? Number(bodyObj.lng) : existingMapped.lng,
+      notes: bodyObj?.notes !== undefined ? String(bodyObj.notes).trim() : existingMapped.notes,
+      field_notes: bodyObj?.fieldNotes !== undefined ? String(bodyObj.fieldNotes).trim() : existingMapped.fieldNotes,
+      form_filled: nextChecklist.formFilled,
+      ktp_completed: nextChecklist.ktpCompleted,
+      npwp_completed: nextChecklist.npwpCompleted,
+      siup_completed: nextChecklist.siupCompleted,
+      registration_status: nextChecklist.registrationStatus,
+      updated_by_user_id: Number(viewer.id),
+      updated_by_name: viewer.fullName || '',
+      updated_at: nowIso,
+    };
+
+    let usedColumnFallback = false;
+    let updRes = await supabase.from('noo_outlets').update(fullPatch).eq('id', nooId).select().single();
+    if (updRes.error && isMissingColumnOrSchemaCacheError(updRes.error)) {
+      usedColumnFallback = true;
+      const minimalPatch = {
+        outlet_name: fullPatch.outlet_name,
+        outlet_address: fullPatch.outlet_address,
+        outlet_owner: fullPatch.outlet_owner,
+        outlet_phone: fullPatch.outlet_phone,
+        outlet_type: fullPatch.outlet_type,
+        outlet_potential: fullPatch.outlet_potential,
+        notes: fullPatch.notes,
+      };
+      updRes = await supabase.from('noo_outlets').update(minimalPatch).eq('id', nooId).select().single();
+    }
+    if (updRes.error) throw new ApiError(updRes.error.message, 400);
+
+    if (usedColumnFallback) {
+      await saveNooMetaFallbackEntry(
+        supabase,
+        [`noo:${nooId}`, existingMapped.salesRepReportId ? `sr:${existingMapped.salesRepReportId}` : ''],
+        nextChecklist
+      );
+    }
+
+    if (existingMapped.salesRepReportId) {
+      const srSync = await supabase
+        .from('sales_rep_reports')
+        .update({
+          form_filled: nextChecklist.formFilled,
+          ktp_completed: nextChecklist.ktpCompleted,
+          npwp_completed: nextChecklist.npwpCompleted,
+          siup_completed: nextChecklist.siupCompleted,
+          registration_status: nextChecklist.registrationStatus,
+        })
+        .eq('id', existingMapped.salesRepReportId);
+      if (srSync.error && isMissingColumnOrSchemaCacheError(srSync.error)) {
+        await saveNooMetaFallbackEntry(supabase, [`sr:${existingMapped.salesRepReportId}`], nextChecklist);
+      }
+    }
+
+    dispatchMonitoringUpdated('noo_outlets');
+    return {
+      outlet: mapNooOutletRow(
+        { ...updRes.data, ...nextChecklist },
+        usedColumnFallback ? { [`noo:${nooId}`]: nextChecklist } : undefined
+      ),
+      usingFallbackStorage: usedColumnFallback,
+    } as T;
+  }
+
+  if (nooOutletIdMatch && method === 'DELETE') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const nooId = Number(nooOutletIdMatch[1]);
+    if (!Number.isInteger(nooId) || nooId <= 0) {
+      throw new ApiError('ID NOO outlet tidak valid.', 400);
+    }
+
+    const usersRes = await supabase
+      .from('users')
+      .select('id, full_name, role, leader_id, area_id, is_active');
+    const hierarchy = resolveNooHierarchyScope(viewer, usersRes.data || []);
+
+    if (hierarchy.viewerRank < 3) {
+      throw new ApiError('Akses ditolak. Hanya ASM ke atas dalam rantai hirarki yang dapat menghapus data NOO.', 403);
+    }
+
+    const existingRes = await supabase.from('noo_outlets').select('*').eq('id', nooId).maybeSingle();
+    if (existingRes.error && isMissingTableOrSchemaCacheError(existingRes.error, 'noo_outlets')) {
+      const list = await loadNooOutletsFallback(supabase);
+      const found = list.find((item) => Number(item.id) === nooId);
+      if (!found) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+      if (!hierarchy.canDeleteCreator(found.createdByUserId)) {
+        throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+      }
+      await saveNooOutletsFallback(
+        supabase,
+        list.filter((item) => Number(item.id) !== nooId)
+      );
+      dispatchMonitoringUpdated('noo_outlets');
+      return { ok: true, usingFallbackStorage: true } as T;
+    }
+
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+    const mapped = mapNooOutletRow(existingRes.data);
+    if (!hierarchy.canDeleteCreator(mapped.createdByUserId)) {
+      throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+    }
+
+    const delRes = await supabase.from('noo_outlets').delete().eq('id', nooId);
+    if (delRes.error) throw new ApiError(delRes.error.message, 400);
+    dispatchMonitoringUpdated('noo_outlets');
+    return { ok: true, usingFallbackStorage: false } as T;
+  }
+
+  // 22. DRILLDOWN DETAIL TOKO (PROFILE + TRANSAKSI + NOO HIERARCHY-SAFE)
+  if (pathname === '/api/drilldown/store' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const rawStoreName = String(searchParams.get('storeName') || '').trim();
+    const rawCustomerId = searchParams.get('customerId') ? Number(searchParams.get('customerId')) : null;
+    const rawNooId = searchParams.get('nooId') ? Number(searchParams.get('nooId')) : null;
+    const rawSpreadingId = searchParams.get('spreadingId') ? Number(searchParams.get('spreadingId')) : null;
+    const rawStart = String(searchParams.get('startDate') || '').trim();
+    const rawEnd = String(searchParams.get('endDate') || '').trim();
+    const allTime = searchParams.get('allTime') === '1' || searchParams.get('allTime') === 'true' || (!rawStart && !rawEnd);
+    const sortOrder: 'desc' | 'asc' = searchParams.get('sortOrder') === 'asc' ? 'asc' : 'desc';
+
+    const startDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : '';
+    const endDate = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) ? rawEnd : startDate;
+
+    if (!rawStoreName && !rawCustomerId && !rawNooId && !rawSpreadingId) {
+      throw new ApiError('Parameter toko tidak valid.', 400);
+    }
+
+    const [usersRes, areasRes, productsRes, customersRes, nooLookup, spreadingRes] = await Promise.all([
+      supabase
+        .from('users')
+        .select('id, full_name, phone, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, areas(name), sub_areas(name)'),
+      supabase.from('areas').select('id, name, code'),
+      supabase.from('products').select('id, sku, name, unit, unit_price, packs_per_carton, gramasi_grams'),
+      supabase.from('customers').select('*, areas(name), sub_areas(name)'),
+      loadNooOutletsAndMetaSafe(supabase),
+      getRoleRank(viewer.role) >= 3
+        ? supabase.from('spreading_customers').select('*').order('created_at', { ascending: false })
+        : Promise.resolve({ data: [] as any[], error: null }),
+    ]);
+
+    const rawUsers = usersRes.data || [];
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const prodMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
+    const userById = new Map<number, any>();
+    for (const u of rawUsers) userById.set(Number(u.id), u);
+
+    // Strict NOO hierarchy scope (creator + recursive upline ONLY)
+    const nooHierarchy = resolveNooHierarchyScope(viewer, rawUsers);
+
+    // General activity visibility scope matching Monitoring / FieldWorkspace
+    const viewerId = Number(viewer.id);
+    const viewerRank = getRoleRank(viewer.role);
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+    const allowedGeneralUserIds = new Set<number>();
+    let scopeDescription = 'Data pribadi Anda';
+
+    if (viewerRank >= 5) {
+      for (const u of rawUsers) {
+        if (viewer.role !== 'Super Admin' && u.role === 'Super Admin') continue;
+        allowedGeneralUserIds.add(Number(u.id));
+      }
+      scopeDescription = 'Cakupan Seluruh Wilayah (Super Admin / Nasional)';
+    } else if (viewerRank >= 3) {
+      for (const uid of nooHierarchy.allowedCreatorUserIds) allowedGeneralUserIds.add(uid);
+      for (const u of rawUsers) {
+        if (u.role === 'Super Admin') continue;
+        const uAreas = parseUserAreaIds(u.area_ids_json, u.area_id);
+        if (viewerAreaIds.length > 0 && uAreas.some((aid) => viewerAreaIds.includes(aid))) {
+          allowedGeneralUserIds.add(Number(u.id));
+        }
+      }
+      scopeDescription =
+        viewerAreaIds.length > 0
+          ? `Cakupan Wilayah: ${viewerAreaIds.map((id) => areaMap.get(id)?.name).filter(Boolean).join(', ')}`
+          : `Cakupan Tim ${viewer.fullName}`;
+    } else if (viewerRank === 2) {
+      for (const uid of nooHierarchy.allowedCreatorUserIds) allowedGeneralUserIds.add(uid);
+      scopeDescription = `Cakupan Tim Leader (${nooHierarchy.subordinateUserIds.size} bawahan)`;
+    } else {
+      allowedGeneralUserIds.add(viewerId);
+      scopeDescription = `Aktivitas pribadi ${viewer.fullName}`;
+    }
+
+    const norm = (s: unknown) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    // Resolve matched Customer Master, NOO Outlet (hierarchy-gated), and Spreading Customer
+    const rawCustomers = customersRes.data || [];
+    let matchedCustomer: any = null;
+    if (rawCustomerId && Number.isInteger(rawCustomerId) && rawCustomerId > 0) {
+      matchedCustomer = rawCustomers.find((c: any) => Number(c.id) === rawCustomerId) || null;
+    }
+
+    // Permitted NOO outlets only
+    const permittedNooOutlets = (nooLookup.outlets || []).filter((o: any) =>
+      nooHierarchy.canViewCreator(o.createdByUserId)
+    );
+    let matchedNoo: any = null;
+    if (rawNooId && Number.isInteger(rawNooId) && rawNooId > 0) {
+      matchedNoo = permittedNooOutlets.find((o: any) => Number(o.id) === rawNooId) || null;
+    }
+
+    let rawSpreadingList: any[] = [];
+    if (viewerRank >= 3) {
+      if (spreadingRes.error && isMissingTableOrSchemaCacheError(spreadingRes.error, 'spreading_customers')) {
+        rawSpreadingList = await loadSpreadingCustomersFallback(supabase);
+      } else if (!spreadingRes.error) {
+        rawSpreadingList = (spreadingRes.data || []).map(mapSpreadingCustomerRow);
+      }
+      // Scope spreading list for ASM/RSM
+      if (viewerRank < 5) {
+        rawSpreadingList = rawSpreadingList.filter((sc: any) => {
+          const cid = Number(sc.createdByUserId || 0);
+          if (cid && allowedGeneralUserIds.has(cid)) return true;
+          if (sc.areaId && viewerAreaIds.includes(Number(sc.areaId))) return true;
+          return false;
+        });
+      }
+    }
+    let matchedSpreading: any = null;
+    if (rawSpreadingId && Number.isInteger(rawSpreadingId) && rawSpreadingId > 0) {
+      matchedSpreading = rawSpreadingList.find((sc: any) => Number(sc.id) === rawSpreadingId) || null;
+    }
+
+    const resolvedName =
+      rawStoreName ||
+      matchedCustomer?.name ||
+      matchedNoo?.outletName ||
+      matchedSpreading?.businessName ||
+      '';
+    const targetNorm = norm(resolvedName);
+
+    if (!matchedCustomer && targetNorm) {
+      matchedCustomer = rawCustomers.find((c: any) => norm(c.name) === targetNorm) || null;
+    }
+    if (!matchedNoo && targetNorm) {
+      matchedNoo = permittedNooOutlets.find((o: any) => norm(o.outletName) === targetNorm) || null;
+    }
+    if (!matchedSpreading && targetNorm) {
+      matchedSpreading = rawSpreadingList.find((sc: any) => norm(sc.businessName) === targetNorm) || null;
+    }
+
+    const targetCustomerId = matchedCustomer ? Number(matchedCustomer.id) : rawCustomerId;
+    const matchStore = (nameCandidate: unknown, custIdCandidate?: number | null): boolean => {
+      if (targetCustomerId && custIdCandidate && Number(custIdCandidate) === targetCustomerId) {
+        return true;
+      }
+      const n = norm(nameCandidate);
+      if (!n || !targetNorm) return false;
+      return n === targetNorm;
+    };
+
+    // Fetch scoped activities within date window
+    let attQ = supabase.from('attendance_visits').select('*');
+    let dailyQ = supabase.from('daily_reports').select('*, daily_report_photos(*)');
+    let srQ = supabase.from('sales_rep_reports').select('*');
+    let colQ = supabase.from('collection_reports').select('*');
+    let salesQ = supabase.from('sales_reports').select('*');
+
+    if (!allTime && startDate) {
+      const endBound = endDate || startDate;
+      attQ = attQ.gte('date_key', startDate).lte('date_key', endBound);
+      dailyQ = dailyQ.gte('date_key', startDate).lte('date_key', endBound);
+      srQ = srQ.gte('date_key', startDate).lte('date_key', endBound);
+      colQ = colQ.gte('date_key', startDate).lte('date_key', endBound);
+      salesQ = salesQ.gte('date_key', startDate).lte('date_key', endBound);
+    }
+
+    const [attRes, dailyRes, srRes, colRes, salesRes] = await Promise.all([
+      attQ.order('captured_at', { ascending: false }).limit(1500),
+      dailyQ.order('reported_at', { ascending: false }).limit(1500),
+      srQ.order('reported_at', { ascending: false }).limit(1500),
+      colQ.order('visited_at', { ascending: false }).limit(1500),
+      salesQ.order('reported_at', { ascending: false }).limit(2000),
+    ]);
+
+    const parseProductItems = (rawJson: unknown, fallbackTx: 'sell_in' | 'sell_out') => {
+      const parsed = safeJsonParse<any[]>(rawJson, []);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((it: any) => {
+        const prod = prodMap.get(Number(it.productId || it.product_id || 0));
+        const txType: 'sell_in' | 'sell_out' =
+          it.transactionType === 'sell_out' || it.transaction_type === 'sell_out'
+            ? 'sell_out'
+            : it.transactionType === 'sell_in' || it.transaction_type === 'sell_in'
+            ? 'sell_in'
+            : fallbackTx;
+        const orderUnit = String(it.orderUnit || it.order_unit || 'pack').toLowerCase();
+        const rawQty = Number(it.quantity ?? it.qty ?? 0);
+        const ppc = Number(it.packsPerCarton ?? it.packs_per_carton ?? prod?.packs_per_carton ?? 0);
+        const packQty =
+          Number(it.equivalentPacks ?? it.equivalent_packs ?? 0) ||
+          ((orderUnit === 'ctn' || orderUnit === 'dus') && ppc > 0 ? rawQty * ppc : rawQty);
+        const unitPrice = Number(it.unitPrice ?? it.unit_price ?? prod?.unit_price ?? 0);
+        const subtotal = Number(it.totalAmount ?? it.total_amount ?? 0) || Math.round(packQty * unitPrice);
+        const gramasi = Number(it.gramasiGrams ?? it.gramasi_grams ?? prod?.gramasi_grams ?? 0);
+        const weightGrams = packQty * (gramasi > 0 ? gramasi : 0);
+        const orderQtyText =
+          orderUnit === 'ctn' || orderUnit === 'dus'
+            ? `${rawQty} ctn (${packQty} pack)`
+            : `${packQty} ${it.productUnit || prod?.unit || 'pack'}`;
+        return {
+          productId: Number(it.productId || it.product_id || 0),
+          sku: String(it.productSku || it.sku || prod?.sku || ''),
+          productName: String(it.productName || it.name || prod?.name || 'Produk'),
+          orderQtyText,
+          packQty,
+          unitPrice,
+          subtotal,
+          weightGrams,
+          weightKg: gramsToKg(weightGrams),
+          transactionType: txType,
+        };
+      });
+    };
+
+    const activities: any[] = [];
+    const photos: Array<{ url: string; label?: string; capturedAt?: string }> = [];
+    const seenPhotoUrls = new Set<string>();
+    const addPhoto = (url: string, label?: string, capturedAt?: string) => {
+      const clean = String(url || '').trim();
+      if (!clean || seenPhotoUrls.has(clean)) return;
+      seenPhotoUrls.add(clean);
+      photos.push({ url: clean, label, capturedAt });
+    };
+
+    let fallbackLat: number | null = matchedNoo?.lat ?? matchedSpreading?.lat ?? null;
+    let fallbackLng: number | null = matchedNoo?.lng ?? matchedSpreading?.lng ?? null;
+    let fallbackAreaId: number | null = matchedCustomer?.area_id ?? matchedNoo?.areaId ?? matchedSpreading?.areaId ?? null;
+    let fallbackAreaName =
+      matchedCustomer?.areas?.name ||
+      matchedNoo?.areaName ||
+      matchedSpreading?.areaName ||
+      (fallbackAreaId ? areaMap.get(Number(fallbackAreaId))?.name || '' : '');
+    let fallbackSubAreaName =
+      matchedCustomer?.sub_areas?.name || matchedNoo?.subAreaName || matchedSpreading?.subAreaName || '';
+    let fallbackNooFromSr: any = null;
+
+    if (matchedNoo?.photoUrl) addPhoto(matchedNoo.photoUrl, 'Foto Outlet NOO', matchedNoo.createdAt);
+    if (matchedSpreading?.photoUrl) addPhoto(matchedSpreading.photoUrl, `Foto ${matchedSpreading.placeType}`, matchedSpreading.createdAt);
+
+    const handledMap = new Map<number, { userId: number; fullName: string; employeeCategory: string }>();
+    const trackHandler = (uid: number) => {
+      const u = userById.get(uid);
+      if (!u) return;
+      if (!handledMap.has(uid)) {
+        handledMap.set(uid, {
+          userId: uid,
+          fullName: u.full_name || 'Karyawan',
+          employeeCategory: u.employee_category || u.role || 'Karyawan',
+        });
+      }
+    };
+
+    let totalVisits = 0;
+    let totalAmount = 0;
+    let totalQty = 0;
+    let totalWeightGrams = 0;
+    let sellInAmount = 0;
+    let sellInQty = 0;
+    let sellInGrams = 0;
+    let sellOutAmount = 0;
+    let sellOutQty = 0;
+    let sellOutGrams = 0;
+    let poCount = 0;
+    let poAmount = 0;
+    let offerCount = 0;
+    let dailyReportCount = 0;
+    let collectionCount = 0;
+    let totalCollectedAmount = 0;
+    let totalRemainingAmount = 0;
+
+    // 1. Attendance / Visits
+    for (const v of attRes.data || []) {
+      const uid = Number(v.user_id);
+      if (!allowedGeneralUserIds.has(uid)) continue;
+      if (!matchStore(v.client_name, null)) continue;
+      const u = userById.get(uid);
+      trackHandler(uid);
+      totalVisits += 1;
+      const pUrl = v.photo_url || (v.photo_filename ? resolveStorageUrl(v.photo_filename) : '');
+      if (pUrl) addPhoto(pUrl, `Kunjungan · ${u?.full_name || ''}`, v.captured_at);
+      if (fallbackLat === null && v.lat) {
+        fallbackLat = Number(v.lat);
+        fallbackLng = Number(v.lng);
+      }
+      if (!fallbackAreaName && v.area_name) fallbackAreaName = v.area_name;
+      activities.push({
+        id: `att-${v.id}`,
+        sourceKind: 'attendance',
+        sourceLabel:
+          v.record_type === 'check_in'
+            ? 'Check-In GPS'
+            : v.record_type === 'check_out'
+            ? 'Check-Out GPS'
+            : 'Kunjungan GPS',
+        dateKey: v.date_key || '',
+        timestamp: v.captured_at || '',
+        userId: uid,
+        userName: u?.full_name || '-',
+        userRole: u?.role,
+        employeeCategory: u?.employee_category,
+        statusLabel: v.visit_status || v.record_type || 'Kunjungan',
+        totalAmount: 0,
+        totalQty: 0,
+        totalWeightKg: 0,
+        totalWeightTons: 0,
+        notes: v.notes || '',
+        lat: v.lat !== null && v.lat !== undefined ? Number(v.lat) : null,
+        lng: v.lng !== null && v.lng !== undefined ? Number(v.lng) : null,
+        photos: pUrl ? [{ url: pUrl, label: v.visit_status || 'Foto GPS' }] : [],
+        items: [],
+      });
+    }
+
+    // 2. Sales Rep Reports (PO, Penawaran, NOO)
+    for (const sr of srRes.data || []) {
+      const uid = Number(sr.user_id);
+      if (sr.sub_type === 'noo') {
+        // STRICT NOO HIERARCHY VISIBILITY!
+        if (!nooHierarchy.canViewCreator(uid)) continue;
+      } else {
+        if (!allowedGeneralUserIds.has(uid)) continue;
+      }
+      const srStoreName = sr.sub_type === 'noo' ? sr.outlet_name || sr.client_name : sr.client_name || sr.outlet_name;
+      if (!matchStore(srStoreName, sr.customer_id)) continue;
+
+      const u = userById.get(uid);
+      trackHandler(uid);
+      totalVisits += 1;
+
+      const srPhotosRaw = safeJsonParse<any[]>(sr.photos_json, []);
+      const actPhotos: Array<{ url: string; label?: string }> = [];
+      for (const p of Array.isArray(srPhotosRaw) ? srPhotosRaw : []) {
+        const url = p.photoUrl || p.photo_url || (p.photoFilename ? resolveStorageUrl(p.photoFilename) : '');
+        if (url) {
+          actPhotos.push({ url, label: `Foto ${String(sr.sub_type || '').toUpperCase()}` });
+          addPhoto(url, `Foto ${String(sr.sub_type || '').toUpperCase()}`, p.capturedAt || sr.reported_at);
+        }
+      }
+      if (fallbackLat === null && sr.lat) {
+        fallbackLat = Number(sr.lat);
+        fallbackLng = Number(sr.lng);
+      }
+
+      if (sr.sub_type === 'noo' && !matchedNoo && !fallbackNooFromSr) {
+        const fbMeta = nooLookup.metaFallbackMap?.[`sr:${sr.id}`];
+        const leaderU = u?.leader_id ? userById.get(Number(u.leader_id)) : null;
+        fallbackNooFromSr = {
+          id: -Number(sr.id),
+          outletType: sr.outlet_type || 'Toko Sembako',
+          outletPotential: sr.outlet_potential || '',
+          registrationStatus:
+            (fbMeta?.registrationStatus || sr.registration_status) === 'telah_disetujui'
+              ? 'telah_disetujui'
+              : 'sedang_proses_registrasi',
+          formFilled: Boolean(fbMeta?.formFilled ?? sr.form_filled ?? false),
+          ktpCompleted: Boolean(fbMeta?.ktpCompleted ?? sr.ktp_completed ?? false),
+          npwpCompleted: Boolean(fbMeta?.npwpCompleted ?? sr.npwp_completed ?? false),
+          siupCompleted: Boolean(fbMeta?.siupCompleted ?? sr.siup_completed ?? false),
+          createdByUserId: uid,
+          createdByName: u?.full_name || '-',
+          createdByLeaderName: leaderU?.full_name || '',
+          dateKey: sr.date_key || '',
+          outletOwner: sr.outlet_owner || '',
+          outletPhone: sr.outlet_phone || '',
+          outletAddress: sr.outlet_address || '',
+        };
+      }
+
+      const txType: 'sell_in' | 'sell_out' = sr.transaction_type === 'sell_out' ? 'sell_out' : 'sell_in';
+      const items = sr.sub_type === 'po' ? parseProductItems(sr.po_items_json, txType) : [];
+      const rowAmount =
+        sr.sub_type === 'po'
+          ? items.reduce((sum, it) => sum + it.subtotal, 0) || Number(sr.po_total_amount || 0)
+          : 0;
+      const rowQty =
+        sr.sub_type === 'po'
+          ? items.reduce((sum, it) => sum + it.packQty, 0) || Number(sr.po_total_qty || 0)
+          : 0;
+      const rowGrams = items.reduce((sum, it) => sum + it.weightGrams, 0);
+
+      if (sr.sub_type === 'po') {
+        poCount += 1;
+        poAmount += rowAmount;
+        totalAmount += rowAmount;
+        totalQty += rowQty;
+        totalWeightGrams += rowGrams;
+        if (txType === 'sell_out') {
+          sellOutAmount += rowAmount;
+          sellOutQty += rowQty;
+          sellOutGrams += rowGrams;
+        } else {
+          sellInAmount += rowAmount;
+          sellInQty += rowQty;
+          sellInGrams += rowGrams;
+        }
+      } else if (sr.sub_type === 'penawaran') {
+        offerCount += 1;
+      }
+
+      activities.push({
+        id: `sr-${sr.id}`,
+        sourceKind:
+          sr.sub_type === 'po'
+            ? 'sales_rep_po'
+            : sr.sub_type === 'noo'
+            ? 'sales_rep_noo'
+            : 'sales_rep_offer',
+        sourceLabel:
+          sr.sub_type === 'po'
+            ? 'Purchase Order (PO)'
+            : sr.sub_type === 'noo'
+            ? 'Pengajuan NOO'
+            : 'Penawaran Sales',
+        dateKey: sr.date_key || '',
+        timestamp: sr.reported_at || '',
+        userId: uid,
+        userName: u?.full_name || '-',
+        userRole: u?.role,
+        employeeCategory: u?.employee_category,
+        statusLabel:
+          sr.sub_type === 'po'
+            ? 'PO Masuk'
+            : sr.sub_type === 'noo'
+            ? sr.registration_status === 'telah_disetujui'
+              ? 'Telah Disetujui'
+              : 'Sedang Proses Registrasi'
+            : sr.offer_status || 'Penawaran',
+        transactionType: sr.sub_type === 'po' ? txType : '',
+        totalAmount: rowAmount,
+        totalQty: rowQty,
+        totalWeightKg: gramsToKg(rowGrams),
+        totalWeightTons: gramsToTons(rowGrams),
+        notes: [sr.offer_notes, sr.field_notes, sr.notes].filter(Boolean).join(' · '),
+        lat: sr.lat !== null && sr.lat !== undefined ? Number(sr.lat) : null,
+        lng: sr.lng !== null && sr.lng !== undefined ? Number(sr.lng) : null,
+        photos: actPhotos,
+        items,
+      });
+    }
+
+    // 3. Daily Reports (SPG/SPB, SMD, Event)
+    for (const dr of dailyRes.data || []) {
+      const uid = Number(dr.user_id);
+      if (!allowedGeneralUserIds.has(uid)) continue;
+      const drStoreName = dr.report_type === 'event' ? dr.event_name || dr.client_name : dr.client_name;
+      if (!matchStore(drStoreName, null)) continue;
+
+      const u = userById.get(uid);
+      trackHandler(uid);
+      totalVisits += 1;
+      dailyReportCount += 1;
+
+      const drPhotos = Array.isArray(dr.daily_report_photos) ? dr.daily_report_photos : [];
+      const actPhotos: Array<{ url: string; label?: string }> = [];
+      for (const p of drPhotos) {
+        const url = p.photo_filename ? resolveStorageUrl(p.photo_filename) : '';
+        if (url) {
+          actPhotos.push({ url, label: p.photo_kind === 'transaction_proof' ? 'Bukti Transaksi' : 'Foto Aktivitas' });
+          addPhoto(url, 'Foto Laporan Harian', p.captured_at || dr.reported_at);
+        }
+      }
+      if (fallbackLat === null && dr.lat) {
+        fallbackLat = Number(dr.lat);
+        fallbackLng = Number(dr.lng);
+      }
+
+      const defaultDrTx: 'sell_in' | 'sell_out' = dr.transaction_type === 'sell_in' ? 'sell_in' : 'sell_out';
+      const items = parseProductItems(dr.sales_items_json, defaultDrTx);
+      const rowAmount = items.reduce((sum, it) => sum + it.subtotal, 0) || Number(dr.total_sales_amount || 0);
+      const rowQty = items.reduce((sum, it) => sum + it.packQty, 0) || Number(dr.total_qty || 0);
+      const rowGrams = items.reduce((sum, it) => sum + it.weightGrams, 0);
+
+      totalAmount += rowAmount;
+      totalQty += rowQty;
+      totalWeightGrams += rowGrams;
+      for (const it of items) {
+        if (it.transactionType === 'sell_out') {
+          sellOutAmount += it.subtotal;
+          sellOutQty += it.packQty;
+          sellOutGrams += it.weightGrams;
+        } else {
+          sellInAmount += it.subtotal;
+          sellInQty += it.packQty;
+          sellInGrams += it.weightGrams;
+        }
+      }
+      if (items.length === 0 && rowAmount > 0) {
+        if (defaultDrTx === 'sell_out') {
+          sellOutAmount += rowAmount;
+          sellOutQty += rowQty;
+        } else {
+          sellInAmount += rowAmount;
+          sellInQty += rowQty;
+        }
+      }
+
+      const drLabel =
+        dr.report_type === 'spg_stay'
+          ? 'Laporan SPG/SPB'
+          : dr.report_type === 'spg_mobile'
+          ? 'Laporan SMD'
+          : 'Laporan Event';
+
+      activities.push({
+        id: `dr-${dr.id}`,
+        sourceKind: 'daily_report',
+        sourceLabel: drLabel,
+        dateKey: dr.date_key || '',
+        timestamp: dr.reported_at || '',
+        userId: uid,
+        userName: u?.full_name || '-',
+        userRole: u?.role,
+        employeeCategory: u?.employee_category,
+        statusLabel: dr.visit_status || 'Selesai',
+        transactionType: dr.transaction_type || defaultDrTx,
+        totalAmount: rowAmount,
+        totalQty: rowQty,
+        totalWeightKg: gramsToKg(rowGrams),
+        totalWeightTons: gramsToTons(rowGrams),
+        notes: [dr.offer_notes, dr.field_notes, dr.notes].filter(Boolean).join(' · '),
+        lat: dr.lat !== null && dr.lat !== undefined ? Number(dr.lat) : null,
+        lng: dr.lng !== null && dr.lng !== undefined ? Number(dr.lng) : null,
+        photos: actPhotos,
+        items,
+      });
+    }
+
+    // 4. Collection Reports
+    for (const cr of colRes.data || []) {
+      const uid = Number(cr.user_id);
+      if (!allowedGeneralUserIds.has(uid)) continue;
+      if (!matchStore(cr.customer_name, cr.customer_id)) continue;
+
+      const u = userById.get(uid);
+      trackHandler(uid);
+      totalVisits += 1;
+      collectionCount += 1;
+      totalCollectedAmount += Number(cr.collected_amount || 0);
+      totalRemainingAmount += Number(cr.remaining_amount || 0);
+
+      const pUrl = cr.photo_filename ? resolveStorageUrl(cr.photo_filename) : '';
+      if (pUrl) addPhoto(pUrl, `Bukti Penagihan ${cr.invoice_number || ''}`, cr.visited_at);
+      if (fallbackLat === null && cr.lat) {
+        fallbackLat = Number(cr.lat);
+        fallbackLng = Number(cr.lng);
+      }
+
+      activities.push({
+        id: `col-${cr.id}`,
+        sourceKind: 'collection',
+        sourceLabel: 'Penagihan Kolektor',
+        dateKey: cr.date_key || '',
+        timestamp: cr.visited_at || '',
+        userId: uid,
+        userName: u?.full_name || '-',
+        userRole: u?.role,
+        employeeCategory: u?.employee_category,
+        statusLabel: cr.visit_status || 'Penagihan',
+        totalAmount: Number(cr.collected_amount || 0),
+        totalQty: 0,
+        totalWeightKg: 0,
+        totalWeightTons: 0,
+        collectedAmount: Number(cr.collected_amount || 0),
+        remainingAmount: Number(cr.remaining_amount || 0),
+        invoiceNumber: cr.invoice_number || '',
+        paymentMethod: cr.payment_method || '',
+        notes: [cr.reason, cr.field_notes, cr.notes].filter(Boolean).join(' · '),
+        lat: cr.lat !== null && cr.lat !== undefined ? Number(cr.lat) : null,
+        lng: cr.lng !== null && cr.lng !== undefined ? Number(cr.lng) : null,
+        photos: pUrl ? [{ url: pUrl, label: `Faktur ${cr.invoice_number || ''}` }] : [],
+        items: [],
+      });
+    }
+
+    // 5. Standalone Direct Sales Reports (not linked to daily_report or sales_rep_po to avoid duplicates)
+    for (const s of salesRes.data || []) {
+      const uid = Number(s.user_id);
+      if (!allowedGeneralUserIds.has(uid)) continue;
+      if (s.daily_report_id || s.source_type === 'sales_rep_po') continue;
+      if (!matchStore(s.client_name, null)) continue;
+
+      const u = userById.get(uid);
+      const prod = prodMap.get(Number(s.product_id));
+      trackHandler(uid);
+      const txType: 'sell_in' | 'sell_out' = s.transaction_type === 'sell_out' ? 'sell_out' : 'sell_in';
+      const packQty = Number(s.quantity || 0);
+      const unitPrice = Number(s.applied_unit_price ?? s.unit_price ?? prod?.unit_price ?? 0);
+      const subtotal = Number(s.total_amount || 0) || Math.round(packQty * unitPrice);
+      const gramasi = Number(prod?.gramasi_grams ?? 0);
+      const weightGrams = packQty * (gramasi > 0 ? gramasi : 0);
+
+      totalAmount += subtotal;
+      totalQty += packQty;
+      totalWeightGrams += weightGrams;
+      if (txType === 'sell_out') {
+        sellOutAmount += subtotal;
+        sellOutQty += packQty;
+        sellOutGrams += weightGrams;
+      } else {
+        sellInAmount += subtotal;
+        sellInQty += packQty;
+        sellInGrams += weightGrams;
+      }
+
+      activities.push({
+        id: `sale-${s.id}`,
+        sourceKind: 'sales_item',
+        sourceLabel: 'Penjualan Langsung',
+        dateKey: s.date_key || '',
+        timestamp: s.reported_at || '',
+        userId: uid,
+        userName: u?.full_name || '-',
+        userRole: u?.role,
+        employeeCategory: u?.employee_category,
+        statusLabel: txType === 'sell_out' ? 'Sell Out' : 'Sell In',
+        transactionType: txType,
+        totalAmount: subtotal,
+        totalQty: packQty,
+        totalWeightKg: gramsToKg(weightGrams),
+        totalWeightTons: gramsToTons(weightGrams),
+        notes: s.notes || '',
+        lat: null,
+        lng: null,
+        photos: [],
+        items: [
+          {
+            productId: Number(s.product_id || 0),
+            sku: String(s.product_sku || prod?.sku || ''),
+            productName: String(s.product_name || prod?.name || 'Produk'),
+            orderQtyText: `${packQty} ${s.product_unit || prod?.unit || 'pack'}`,
+            packQty,
+            unitPrice,
+            subtotal,
+            weightGrams,
+            weightKg: gramsToKg(weightGrams),
+            transactionType: txType,
+          },
+        ],
+      });
+    }
+
+    // Sort activities consistently by timestamp (desc or asc)
+    activities.sort((a, b) => {
+      const ta = Date.parse(a.timestamp || '') || 0;
+      const tb = Date.parse(b.timestamp || '') || 0;
+      if (ta !== tb) return sortOrder === 'asc' ? ta - tb : tb - ta;
+      return sortOrder === 'asc'
+        ? String(a.dateKey).localeCompare(String(b.dateKey))
+        : String(b.dateKey).localeCompare(String(a.dateKey));
+    });
+
+    const resolvedNoo = matchedNoo || fallbackNooFromSr;
+    const categoryLabel = resolvedNoo
+      ? `Outlet NOO (${resolvedNoo.outletType || 'Toko Sembako'})`
+      : matchedSpreading
+      ? `Kustomer Spreading (${matchedSpreading.placeType})`
+      : matchedCustomer
+      ? 'Customer Master'
+      : 'Outlet / Customer Lapangan';
+
+    return {
+      startDate: allTime ? '' : startDate,
+      endDate: allTime ? '' : endDate || startDate,
+      allTime,
+      sortOrder,
+      scopeDescription,
+      profile: {
+        storeName: resolvedName || 'Toko / Outlet',
+        customerId: targetCustomerId || null,
+        customerCode: matchedCustomer?.code || '',
+        categoryLabel,
+        ownerName: matchedNoo?.outletOwner || fallbackNooFromSr?.outletOwner || matchedSpreading?.ownerName || '',
+        phone:
+          matchedCustomer?.phone ||
+          matchedNoo?.outletPhone ||
+          fallbackNooFromSr?.outletPhone ||
+          matchedSpreading?.phone ||
+          '',
+        address:
+          matchedCustomer?.address ||
+          matchedNoo?.outletAddress ||
+          fallbackNooFromSr?.outletAddress ||
+          matchedSpreading?.address ||
+          '',
+        areaId: fallbackAreaId ? Number(fallbackAreaId) : null,
+        areaName: fallbackAreaName || '-',
+        subAreaName: fallbackSubAreaName || '',
+        lat: fallbackLat !== null && Number.isFinite(Number(fallbackLat)) ? Number(fallbackLat) : null,
+        lng: fallbackLng !== null && Number.isFinite(Number(fallbackLng)) ? Number(fallbackLng) : null,
+        photos,
+        nooInfo: resolvedNoo
+          ? {
+              id: Number(resolvedNoo.id),
+              outletType: resolvedNoo.outletType || 'Toko Sembako',
+              outletPotential: resolvedNoo.outletPotential || '',
+              registrationStatus:
+                resolvedNoo.registrationStatus === 'telah_disetujui'
+                  ? 'telah_disetujui'
+                  : 'sedang_proses_registrasi',
+              formFilled: Boolean(resolvedNoo.formFilled),
+              ktpCompleted: Boolean(resolvedNoo.ktpCompleted),
+              npwpCompleted: Boolean(resolvedNoo.npwpCompleted),
+              siupCompleted: Boolean(resolvedNoo.siupCompleted),
+              createdByUserId: resolvedNoo.createdByUserId ?? null,
+              createdByName: resolvedNoo.createdByName || '-',
+              createdByLeaderName: resolvedNoo.createdByLeaderName || '',
+              dateKey: resolvedNoo.dateKey || '',
+            }
+          : null,
+        spreadingInfo: matchedSpreading
+          ? {
+              id: Number(matchedSpreading.id),
+              placeType: matchedSpreading.placeType,
+              productsText: matchedSpreading.productsText || '',
+              spreadingNotes: matchedSpreading.spreadingNotes || '',
+            }
+          : null,
+      },
+      summary: {
+        totalTransactions: activities.filter((a) => a.totalAmount > 0 || a.items.length > 0).length,
+        totalVisits,
+        totalAmount,
+        totalQty,
+        totalWeightKg: gramsToKg(totalWeightGrams),
+        totalWeightTons: gramsToTons(totalWeightGrams),
+        sellInAmount,
+        sellInQty,
+        sellInWeightKg: gramsToKg(sellInGrams),
+        sellOutAmount,
+        sellOutQty,
+        sellOutWeightKg: gramsToKg(sellOutGrams),
+        poCount,
+        poAmount,
+        offerCount,
+        dailyReportCount,
+        collectionCount,
+        totalCollectedAmount,
+        totalRemainingAmount,
+        handledByUsers: Array.from(handledMap.values()),
+      },
+      activities,
+    } as T;
+  }
+
+  // 23. DRILLDOWN REKAPAN KEGIATAN KARYAWAN (HIERARCHY-SAFE)
+  if (pathname === '/api/drilldown/employee' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const targetUserId = Number(searchParams.get('userId') || 0);
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      throw new ApiError('ID karyawan tidak valid.', 400);
+    }
+
+    const rawStart = String(searchParams.get('startDate') || '').trim();
+    const rawEnd = String(searchParams.get('endDate') || '').trim();
+    const allTime = searchParams.get('allTime') === '1' || searchParams.get('allTime') === 'true' || (!rawStart && !rawEnd);
+    const sortOrder: 'desc' | 'asc' = searchParams.get('sortOrder') === 'asc' ? 'asc' : 'desc';
+    const startDate = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : '';
+    const endDate = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) ? rawEnd : startDate;
+
+    const [usersRes, areasRes, productsRes] = await Promise.all([
+      supabase
+        .from('users')
+        .select('id, full_name, phone, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, areas(name), sub_areas(name)'),
+      supabase.from('areas').select('id, name, code'),
+      supabase.from('products').select('id, sku, name, unit, unit_price, packs_per_carton, gramasi_grams'),
+    ]);
+
+    const rawUsers = usersRes.data || [];
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const prodMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
+    const userById = new Map<number, any>();
+    for (const u of rawUsers) userById.set(Number(u.id), u);
+
+    const targetUser = userById.get(targetUserId);
+    if (!targetUser) {
+      throw new ApiError('Data karyawan tidak ditemukan.', 404);
+    }
+
+    // Enforce visibility scope strictly
+    const nooHierarchy = resolveNooHierarchyScope(viewer, rawUsers);
+    const viewerId = Number(viewer.id);
+    const viewerRank = getRoleRank(viewer.role);
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+
+    let canAccessEmployee = false;
+    let scopeDescription = 'Data pribadi Anda';
+    if (viewerRank >= 5) {
+      canAccessEmployee = viewer.role === 'Super Admin' || targetUser.role !== 'Super Admin';
+      scopeDescription = 'Cakupan Seluruh Wilayah (Super Admin / Nasional)';
+    } else if (viewerRank >= 3) {
+      const targetAreas = parseUserAreaIds(targetUser.area_ids_json, targetUser.area_id);
+      canAccessEmployee =
+        targetUser.role !== 'Super Admin' &&
+        (nooHierarchy.allowedCreatorUserIds.has(targetUserId) ||
+          (viewerAreaIds.length > 0 && targetAreas.some((aid) => viewerAreaIds.includes(aid))));
+      scopeDescription =
+        viewerAreaIds.length > 0
+          ? `Cakupan Wilayah: ${viewerAreaIds.map((id) => areaMap.get(id)?.name).filter(Boolean).join(', ')}`
+          : `Cakupan Tim ${viewer.fullName}`;
+    } else if (viewerRank === 2) {
+      canAccessEmployee = nooHierarchy.allowedCreatorUserIds.has(targetUserId);
+      scopeDescription = `Cakupan Tim Leader (${nooHierarchy.subordinateUserIds.size} bawahan)`;
+    } else {
+      canAccessEmployee = targetUserId === viewerId;
+      scopeDescription = `Aktivitas pribadi ${viewer.fullName}`;
+    }
+
+    if (!canAccessEmployee) {
+      throw new ApiError(
+        'Akses ditolak. Karyawan ini berada di luar cakupan hirarki atau wilayah kerja Anda.',
+        403
+      );
+    }
+
+    const canViewTargetNoo = nooHierarchy.canViewCreator(targetUserId);
+
+    let attQ = supabase.from('attendance_visits').select('*').eq('user_id', targetUserId);
+    let dailyQ = supabase.from('daily_reports').select('*, daily_report_photos(*)').eq('user_id', targetUserId);
+    let srQ = supabase.from('sales_rep_reports').select('*').eq('user_id', targetUserId);
+    let colQ = supabase.from('collection_reports').select('*').eq('user_id', targetUserId);
+    let absQ = supabase.from('absence_reports').select('*').eq('user_id', targetUserId);
+    let salesQ = supabase.from('sales_reports').select('*').eq('user_id', targetUserId);
+
+    if (!allTime && startDate) {
+      const endBound = endDate || startDate;
+      attQ = attQ.gte('date_key', startDate).lte('date_key', endBound);
+      dailyQ = dailyQ.gte('date_key', startDate).lte('date_key', endBound);
+      srQ = srQ.gte('date_key', startDate).lte('date_key', endBound);
+      colQ = colQ.gte('date_key', startDate).lte('date_key', endBound);
+      absQ = absQ.or(
+        `and(date_key.gte.${startDate},date_key.lte.${endBound}),and(start_date.lte.${endBound},end_date.gte.${startDate})`
+      );
+      salesQ = salesQ.gte('date_key', startDate).lte('date_key', endBound);
+    }
+
+    const [attRes, dailyRes, srRes, colRes, absRes, salesRes] = await Promise.all([
+      attQ.order('captured_at', { ascending: false }).limit(1000),
+      dailyQ.order('reported_at', { ascending: false }).limit(1000),
+      srQ.order('reported_at', { ascending: false }).limit(1000),
+      colQ.order('visited_at', { ascending: false }).limit(1000),
+      absQ.order('submitted_at', { ascending: false }).limit(500),
+      salesQ.order('reported_at', { ascending: false }).limit(1500),
+    ]);
+
+    const parseItems = (rawJson: unknown, fallbackTx: 'sell_in' | 'sell_out') => {
+      const parsed = safeJsonParse<any[]>(rawJson, []);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((it: any) => {
+        const prod = prodMap.get(Number(it.productId || it.product_id || 0));
+        const txType: 'sell_in' | 'sell_out' =
+          it.transactionType === 'sell_out' || it.transaction_type === 'sell_out'
+            ? 'sell_out'
+            : it.transactionType === 'sell_in' || it.transaction_type === 'sell_in'
+            ? 'sell_in'
+            : fallbackTx;
+        const orderUnit = String(it.orderUnit || it.order_unit || 'pack').toLowerCase();
+        const rawQty = Number(it.quantity ?? it.qty ?? 0);
+        const ppc = Number(it.packsPerCarton ?? it.packs_per_carton ?? prod?.packs_per_carton ?? 0);
+        const packQty =
+          Number(it.equivalentPacks ?? it.equivalent_packs ?? 0) ||
+          ((orderUnit === 'ctn' || orderUnit === 'dus') && ppc > 0 ? rawQty * ppc : rawQty);
+        const unitPrice = Number(it.unitPrice ?? it.unit_price ?? prod?.unit_price ?? 0);
+        const subtotal = Number(it.totalAmount ?? it.total_amount ?? 0) || Math.round(packQty * unitPrice);
+        const gramasi = Number(it.gramasiGrams ?? it.gramasi_grams ?? prod?.gramasi_grams ?? 0);
+        const weightGrams = packQty * (gramasi > 0 ? gramasi : 0);
+        const orderQtyText =
+          orderUnit === 'ctn' || orderUnit === 'dus'
+            ? `${rawQty} ctn (${packQty} pack)`
+            : `${packQty} ${it.productUnit || prod?.unit || 'pack'}`;
+        return {
+          productId: Number(it.productId || it.product_id || 0),
+          sku: String(it.productSku || it.sku || prod?.sku || ''),
+          productName: String(it.productName || it.name || prod?.name || 'Produk'),
+          orderQtyText,
+          packQty,
+          unitPrice,
+          subtotal,
+          weightGrams,
+          weightKg: gramsToKg(weightGrams),
+          transactionType: txType,
+        };
+      });
+    };
+
+    const activities: any[] = [];
+    const hadirDates = new Set<string>();
+    let totalAmount = 0;
+    let totalQty = 0;
+    let totalWeightGrams = 0;
+    let sellInAmount = 0;
+    let sellInQty = 0;
+    let sellInGrams = 0;
+    let sellOutAmount = 0;
+    let sellOutQty = 0;
+    let sellOutGrams = 0;
+    let poCount = 0;
+    let poAmount = 0;
+    let offerCount = 0;
+    let nooCount = 0;
+    let dailyReportCount = 0;
+    let collectionCount = 0;
+    let totalCollectedAmount = 0;
+    let attendanceVisitsCount = 0;
+    let daysLibur = 0;
+    let daysSakit = 0;
+    let daysIzin = 0;
+    let daysCuti = 0;
+
+    for (const v of attRes.data || []) {
+      attendanceVisitsCount += 1;
+      if (v.date_key) hadirDates.add(v.date_key);
+      const pUrl = v.photo_url || (v.photo_filename ? resolveStorageUrl(v.photo_filename) : '');
+      activities.push({
+        id: `att-${v.id}`,
+        sourceKind: 'attendance',
+        sourceLabel:
+          v.record_type === 'check_in'
+            ? 'Check-In GPS'
+            : v.record_type === 'check_out'
+            ? 'Check-Out GPS'
+            : 'Kunjungan GPS',
+        dateKey: v.date_key || '',
+        timestamp: v.captured_at || '',
+        storeName: v.client_name || '',
+        customerId: null,
+        statusLabel: v.visit_status || v.record_type || 'Kunjungan',
+        totalAmount: 0,
+        totalQty: 0,
+        totalWeightKg: 0,
+        totalWeightTons: 0,
+        notes: v.notes || '',
+        lat: v.lat !== null && v.lat !== undefined ? Number(v.lat) : null,
+        lng: v.lng !== null && v.lng !== undefined ? Number(v.lng) : null,
+        photos: pUrl ? [{ url: pUrl, label: v.visit_status || 'Foto GPS' }] : [],
+        items: [],
+      });
+    }
+
+    for (const sr of srRes.data || []) {
+      if (sr.sub_type === 'noo' && !canViewTargetNoo) continue;
+      if (sr.date_key) hadirDates.add(sr.date_key);
+      const srPhotosRaw = safeJsonParse<any[]>(sr.photos_json, []);
+      const actPhotos = (Array.isArray(srPhotosRaw) ? srPhotosRaw : [])
+        .map((p: any) => ({
+          url: p.photoUrl || p.photo_url || (p.photoFilename ? resolveStorageUrl(p.photoFilename) : ''),
+          label: `Foto ${String(sr.sub_type || '').toUpperCase()}`,
+        }))
+        .filter((p: any) => p.url);
+
+      const txType: 'sell_in' | 'sell_out' = sr.transaction_type === 'sell_out' ? 'sell_out' : 'sell_in';
+      const items = sr.sub_type === 'po' ? parseItems(sr.po_items_json, txType) : [];
+      const rowAmount =
+        sr.sub_type === 'po'
+          ? items.reduce((sum, it) => sum + it.subtotal, 0) || Number(sr.po_total_amount || 0)
+          : 0;
+      const rowQty =
+        sr.sub_type === 'po'
+          ? items.reduce((sum, it) => sum + it.packQty, 0) || Number(sr.po_total_qty || 0)
+          : 0;
+      const rowGrams = items.reduce((sum, it) => sum + it.weightGrams, 0);
+
+      if (sr.sub_type === 'po') {
+        poCount += 1;
+        poAmount += rowAmount;
+        totalAmount += rowAmount;
+        totalQty += rowQty;
+        totalWeightGrams += rowGrams;
+        if (txType === 'sell_out') {
+          sellOutAmount += rowAmount;
+          sellOutQty += rowQty;
+          sellOutGrams += rowGrams;
+        } else {
+          sellInAmount += rowAmount;
+          sellInQty += rowQty;
+          sellInGrams += rowGrams;
+        }
+      } else if (sr.sub_type === 'penawaran') {
+        offerCount += 1;
+      } else if (sr.sub_type === 'noo') {
+        nooCount += 1;
+      }
+
+      activities.push({
+        id: `sr-${sr.id}`,
+        sourceKind:
+          sr.sub_type === 'po'
+            ? 'sales_rep_po'
+            : sr.sub_type === 'noo'
+            ? 'sales_rep_noo'
+            : 'sales_rep_offer',
+        sourceLabel:
+          sr.sub_type === 'po'
+            ? 'Purchase Order (PO)'
+            : sr.sub_type === 'noo'
+            ? 'Pengajuan NOO'
+            : 'Penawaran Sales',
+        dateKey: sr.date_key || '',
+        timestamp: sr.reported_at || '',
+        storeName: sr.sub_type === 'noo' ? sr.outlet_name || sr.client_name || '' : sr.client_name || sr.outlet_name || '',
+        customerId: sr.customer_id ? Number(sr.customer_id) : null,
+        statusLabel:
+          sr.sub_type === 'po'
+            ? 'PO Masuk'
+            : sr.sub_type === 'noo'
+            ? sr.registration_status === 'telah_disetujui'
+              ? 'Telah Disetujui'
+              : 'Sedang Proses Registrasi'
+            : sr.offer_status || 'Penawaran',
+        transactionType: sr.sub_type === 'po' ? txType : '',
+        totalAmount: rowAmount,
+        totalQty: rowQty,
+        totalWeightKg: gramsToKg(rowGrams),
+        totalWeightTons: gramsToTons(rowGrams),
+        notes: [sr.offer_notes, sr.field_notes, sr.notes].filter(Boolean).join(' · '),
+        lat: sr.lat !== null && sr.lat !== undefined ? Number(sr.lat) : null,
+        lng: sr.lng !== null && sr.lng !== undefined ? Number(sr.lng) : null,
+        photos: actPhotos,
+        items,
+      });
+    }
+
+    for (const dr of dailyRes.data || []) {
+      dailyReportCount += 1;
+      if (dr.date_key) hadirDates.add(dr.date_key);
+      const drPhotos = Array.isArray(dr.daily_report_photos) ? dr.daily_report_photos : [];
+      const actPhotos = drPhotos
+        .map((p: any) => ({
+          url: p.photo_filename ? resolveStorageUrl(p.photo_filename) : '',
+          label: p.photo_kind === 'transaction_proof' ? 'Bukti Transaksi' : 'Foto Aktivitas',
+        }))
+        .filter((p: any) => p.url);
+
+      const defaultDrTx: 'sell_in' | 'sell_out' = dr.transaction_type === 'sell_in' ? 'sell_in' : 'sell_out';
+      const items = parseItems(dr.sales_items_json, defaultDrTx);
+      const rowAmount = items.reduce((sum, it) => sum + it.subtotal, 0) || Number(dr.total_sales_amount || 0);
+      const rowQty = items.reduce((sum, it) => sum + it.packQty, 0) || Number(dr.total_qty || 0);
+      const rowGrams = items.reduce((sum, it) => sum + it.weightGrams, 0);
+
+      totalAmount += rowAmount;
+      totalQty += rowQty;
+      totalWeightGrams += rowGrams;
+      for (const it of items) {
+        if (it.transactionType === 'sell_out') {
+          sellOutAmount += it.subtotal;
+          sellOutQty += it.packQty;
+          sellOutGrams += it.weightGrams;
+        } else {
+          sellInAmount += it.subtotal;
+          sellInQty += it.packQty;
+          sellInGrams += it.weightGrams;
+        }
+      }
+      if (items.length === 0 && rowAmount > 0) {
+        if (defaultDrTx === 'sell_out') {
+          sellOutAmount += rowAmount;
+          sellOutQty += rowQty;
+        } else {
+          sellInAmount += rowAmount;
+          sellInQty += rowQty;
+        }
+      }
+
+      activities.push({
+        id: `dr-${dr.id}`,
+        sourceKind: 'daily_report',
+        sourceLabel:
+          dr.report_type === 'spg_stay'
+            ? 'Laporan SPG/SPB'
+            : dr.report_type === 'spg_mobile'
+            ? 'Laporan SMD'
+            : 'Laporan Event',
+        dateKey: dr.date_key || '',
+        timestamp: dr.reported_at || '',
+        storeName: dr.report_type === 'event' ? dr.event_name || dr.client_name || '' : dr.client_name || '',
+        customerId: null,
+        statusLabel: dr.visit_status || 'Selesai',
+        transactionType: dr.transaction_type || defaultDrTx,
+        totalAmount: rowAmount,
+        totalQty: rowQty,
+        totalWeightKg: gramsToKg(rowGrams),
+        totalWeightTons: gramsToTons(rowGrams),
+        notes: [dr.offer_notes, dr.field_notes, dr.notes].filter(Boolean).join(' · '),
+        lat: dr.lat !== null && dr.lat !== undefined ? Number(dr.lat) : null,
+        lng: dr.lng !== null && dr.lng !== undefined ? Number(dr.lng) : null,
+        photos: actPhotos,
+        items,
+      });
+    }
+
+    for (const cr of colRes.data || []) {
+      collectionCount += 1;
+      totalCollectedAmount += Number(cr.collected_amount || 0);
+      if (cr.date_key) hadirDates.add(cr.date_key);
+      const pUrl = cr.photo_filename ? resolveStorageUrl(cr.photo_filename) : '';
+      activities.push({
+        id: `col-${cr.id}`,
+        sourceKind: 'collection',
+        sourceLabel: 'Penagihan Kolektor',
+        dateKey: cr.date_key || '',
+        timestamp: cr.visited_at || '',
+        storeName: cr.customer_name || '',
+        customerId: cr.customer_id ? Number(cr.customer_id) : null,
+        statusLabel: cr.visit_status || 'Penagihan',
+        totalAmount: Number(cr.collected_amount || 0),
+        totalQty: 0,
+        totalWeightKg: 0,
+        totalWeightTons: 0,
+        collectedAmount: Number(cr.collected_amount || 0),
+        notes: [cr.invoice_number ? `Faktur ${cr.invoice_number}` : '', cr.payment_method, cr.reason, cr.field_notes, cr.notes]
+          .filter(Boolean)
+          .join(' · '),
+        lat: cr.lat !== null && cr.lat !== undefined ? Number(cr.lat) : null,
+        lng: cr.lng !== null && cr.lng !== undefined ? Number(cr.lng) : null,
+        photos: pUrl ? [{ url: pUrl, label: `Faktur ${cr.invoice_number || ''}` }] : [],
+        items: [],
+      });
+    }
+
+    for (const ab of absRes.data || []) {
+      const aType = String(ab.absence_type || '').trim();
+      const sDate = ab.start_date || ab.date_key;
+      const eDate = ab.end_date || sDate;
+      let spanDays = 1;
+      if (sDate && eDate) {
+        const clampedStart = !allTime && startDate && sDate < startDate ? startDate : sDate;
+        const clampedEnd = !allTime && endDate && eDate > endDate ? endDate : eDate;
+        const ms = Date.parse(clampedEnd) - Date.parse(clampedStart);
+        spanDays = Number.isFinite(ms) && ms >= 0 ? Math.floor(ms / 86400000) + 1 : 1;
+      }
+      if (aType === 'Libur') daysLibur += spanDays;
+      else if (aType === 'Sakit') daysSakit += spanDays;
+      else if (aType === 'Izin') daysIzin += spanDays;
+      else if (aType === 'Cuti') daysCuti += spanDays;
+
+      const pUrl = ab.photo_filename ? resolveStorageUrl(ab.photo_filename) : '';
+      activities.push({
+        id: `abs-${ab.id}`,
+        sourceKind: 'absence',
+        sourceLabel: `Tidak Masuk (${aType || 'Izin'})`,
+        dateKey: ab.start_date || ab.date_key || '',
+        timestamp: ab.submitted_at || '',
+        storeName: '',
+        customerId: null,
+        statusLabel: `${aType} (${spanDays} hari)`,
+        totalAmount: 0,
+        totalQty: 0,
+        totalWeightKg: 0,
+        totalWeightTons: 0,
+        notes: [
+          ab.start_date && ab.end_date && ab.end_date !== ab.start_date
+            ? `Periode: ${ab.start_date} s.d. ${ab.end_date}`
+            : '',
+          ab.reason,
+          ab.field_notes,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        lat: ab.lat !== null && ab.lat !== undefined ? Number(ab.lat) : null,
+        lng: ab.lng !== null && ab.lng !== undefined ? Number(ab.lng) : null,
+        photos: pUrl ? [{ url: pUrl, label: `Lampiran ${aType}` }] : [],
+        items: [],
+      });
+    }
+
+    for (const s of salesRes.data || []) {
+      if (s.daily_report_id || s.source_type === 'sales_rep_po') continue;
+      if (s.date_key) hadirDates.add(s.date_key);
+      const prod = prodMap.get(Number(s.product_id));
+      const txType: 'sell_in' | 'sell_out' = s.transaction_type === 'sell_out' ? 'sell_out' : 'sell_in';
+      const packQty = Number(s.quantity || 0);
+      const unitPrice = Number(s.applied_unit_price ?? s.unit_price ?? prod?.unit_price ?? 0);
+      const subtotal = Number(s.total_amount || 0) || Math.round(packQty * unitPrice);
+      const gramasi = Number(prod?.gramasi_grams ?? 0);
+      const weightGrams = packQty * (gramasi > 0 ? gramasi : 0);
+
+      totalAmount += subtotal;
+      totalQty += packQty;
+      totalWeightGrams += weightGrams;
+      if (txType === 'sell_out') {
+        sellOutAmount += subtotal;
+        sellOutQty += packQty;
+        sellOutGrams += weightGrams;
+      } else {
+        sellInAmount += subtotal;
+        sellInQty += packQty;
+        sellInGrams += weightGrams;
+      }
+
+      activities.push({
+        id: `sale-${s.id}`,
+        sourceKind: 'sales_item',
+        sourceLabel: 'Penjualan Langsung',
+        dateKey: s.date_key || '',
+        timestamp: s.reported_at || '',
+        storeName: s.client_name || '',
+        customerId: null,
+        statusLabel: txType === 'sell_out' ? 'Sell Out' : 'Sell In',
+        transactionType: txType,
+        totalAmount: subtotal,
+        totalQty: packQty,
+        totalWeightKg: gramsToKg(weightGrams),
+        totalWeightTons: gramsToTons(weightGrams),
+        notes: s.notes || '',
+        lat: null,
+        lng: null,
+        photos: [],
+        items: [
+          {
+            productId: Number(s.product_id || 0),
+            sku: String(s.product_sku || prod?.sku || ''),
+            productName: String(s.product_name || prod?.name || 'Produk'),
+            orderQtyText: `${packQty} ${s.product_unit || prod?.unit || 'pack'}`,
+            packQty,
+            unitPrice,
+            subtotal,
+            weightGrams,
+            weightKg: gramsToKg(weightGrams),
+            transactionType: txType,
+          },
+        ],
+      });
+    }
+
+    activities.sort((a, b) => {
+      const ta = Date.parse(a.timestamp || '') || 0;
+      const tb = Date.parse(b.timestamp || '') || 0;
+      if (ta !== tb) return sortOrder === 'asc' ? ta - tb : tb - ta;
+      return sortOrder === 'asc'
+        ? String(a.dateKey).localeCompare(String(b.dateKey))
+        : String(b.dateKey).localeCompare(String(a.dateKey));
+    });
+
+    const leaderRow = targetUser.leader_id ? userById.get(Number(targetUser.leader_id)) : null;
+    const uAreaIds = parseUserAreaIds(targetUser.area_ids_json, targetUser.area_id);
+    const resolvedAreaName =
+      targetUser.areas?.name || (uAreaIds[0] ? areaMap.get(uAreaIds[0])?.name || '-' : '-');
+
+    return {
+      startDate: allTime ? '' : startDate,
+      endDate: allTime ? '' : endDate || startDate,
+      allTime,
+      sortOrder,
+      scopeDescription,
+      employee: {
+        userId: targetUserId,
+        fullName: targetUser.full_name || '-',
+        phone: targetUser.phone || '',
+        role: targetUser.role,
+        employeeCategory: targetUser.employee_category || 'Sales Representatif',
+        areaId: targetUser.area_id ? Number(targetUser.area_id) : uAreaIds[0] || null,
+        areaName: resolvedAreaName,
+        subAreaName: targetUser.sub_areas?.name || '',
+        leaderName: leaderRow?.full_name || null,
+        isActive: Boolean(targetUser.is_active),
+      },
+      summary: {
+        totalActivities: activities.length,
+        totalAmount,
+        totalQty,
+        totalWeightKg: gramsToKg(totalWeightGrams),
+        totalWeightTons: gramsToTons(totalWeightGrams),
+        sellInAmount,
+        sellInQty,
+        sellInWeightKg: gramsToKg(sellInGrams),
+        sellOutAmount,
+        sellOutQty,
+        sellOutWeightKg: gramsToKg(sellOutGrams),
+        poCount,
+        poAmount,
+        offerCount,
+        nooCount,
+        dailyReportCount,
+        collectionCount,
+        totalCollectedAmount,
+        attendanceVisitsCount,
+        daysHadir: hadirDates.size,
+        daysLibur,
+        daysSakit,
+        daysIzin,
+        daysCuti,
+      },
+      activities,
+    } as T;
+  }
+
+  // ==================== 24. CATATAN & PENGINGAT (EMPLOYEE TASKS) ====================
+  if (pathname === '/api/employee-tasks' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const [usersRes, tasksResRaw] = await Promise.all([
+      supabase.from('users').select('id, full_name, role, employee_category, leader_id, area_id, is_active, areas(name)'),
+      supabase.from('employee_tasks').select('*').order('due_date_key', { ascending: true }).order('due_time', { ascending: true }),
+    ]);
+
+    let tasksRes = tasksResRaw;
+    if (tasksRes.error && isMissingTableOrSchemaCacheError(tasksRes.error, 'employee_tasks')) {
+      tasksRes = await supabase.from('employee_notes_reminders').select('*').order('due_date_key', { ascending: true });
+    }
+
+    const rawUsers = usersRes.data || [];
+    const userById = new Map<number, any>();
+    for (const u of rawUsers) userById.set(Number(u.id), u);
+
+    const viewerId = Number(viewer.id);
+    const viewerRank = getRoleRank(viewer.role);
+    const isSuperAdmin = viewer.role === 'Super Admin';
+
+    // Build recursive downline subordinates for upline managers
+    const childrenByLeader = new Map<number, number[]>();
+    for (const u of rawUsers) {
+      const uid = Number(u.id);
+      const lid = u.leader_id ? Number(u.leader_id) : null;
+      if (lid && lid !== uid) {
+        const list = childrenByLeader.get(lid) || [];
+        list.push(uid);
+        childrenByLeader.set(lid, list);
+      }
+    }
+    const subordinateUserIds = new Set<number>();
+    const queue = [viewerId];
+    const visited = new Set<number>([viewerId]);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const ch of childrenByLeader.get(curr) || []) {
+        if (!visited.has(ch)) {
+          visited.add(ch);
+          subordinateUserIds.add(ch);
+          queue.push(ch);
+        }
+      }
+    }
+    const allowedUserIds = new Set<number>([viewerId, ...subordinateUserIds]);
+
+    const mapTaskRow = (row: any) => {
+      const assignedUser = userById.get(Number(row.assigned_user_id || row.assignedUserId));
+      const creatorUser = userById.get(Number(row.creator_user_id || row.creatorUserId));
+      const creatorIdNum = Number(row.creator_user_id || row.creatorUserId || 0);
+      const assignedIdNum = Number(row.assigned_user_id || row.assignedUserId || 0);
+      const isCreator = creatorIdNum === viewerId || isSuperAdmin;
+      const isAssigned = assignedIdNum === viewerId;
+      return {
+        id: Number(row.id),
+        assignedUserId: assignedIdNum,
+        assignedUserName: assignedUser?.full_name || row.assignedUserName || '-',
+        assignedUserRole: assignedUser?.role || 'Karyawan',
+        assignedUserCategory: assignedUser?.employee_category || 'Sales Representatif',
+        assignedUserAreaName: assignedUser?.areas?.name || '-',
+        creatorUserId: creatorIdNum,
+        creatorUserName: creatorUser?.full_name || row.creatorUserName || '-',
+        creatorRole: creatorUser?.role || 'Karyawan',
+        title: String(row.title || ''),
+        description: String(row.description || ''),
+        dueDateKey: String(row.due_date_key || row.dueDateKey || ''),
+        dueTime: String(row.due_time || row.dueTime || '09:00'),
+        priority: row.priority || 'normal',
+        recurrence: row.recurrence || 'sekali',
+        status: row.status || 'aktif',
+        linkedStoreName: String(row.linked_store_name || row.linkedStoreName || ''),
+        linkedCustomerId: row.linked_customer_id ? Number(row.linked_customer_id) : null,
+        linkedNooId: row.linked_noo_id ? Number(row.linked_noo_id) : null,
+        linkedEmployeeId: row.linked_employee_id ? Number(row.linked_employee_id) : null,
+        completedAt: row.completed_at || row.completedAt || null,
+        completedByName: row.completed_by_user_id ? userById.get(Number(row.completed_by_user_id))?.full_name || '' : '',
+        createdAt: row.created_at || row.createdAt || '',
+        updatedAt: row.updated_at || row.updatedAt || '',
+        canEdit: isCreator || isAssigned,
+        canDelete: isCreator || isAssigned,
+      };
+    };
+
+    let allTasks = (tasksRes.data || []).map(mapTaskRow);
+
+    const todayKey = getJakartaDateKey();
+    const counts = {
+      all: allTasks.length,
+      aktif: allTasks.filter((t) => t.status === 'aktif').length,
+      selesai: allTasks.filter((t) => t.status === 'selesai').length,
+      jatuhTempoHariIni: allTasks.filter((t) => t.status === 'aktif' && t.dueDateKey === todayKey).length,
+    };
+
+    const scopeDescription = isSuperAdmin
+      ? 'Seluruh catatan & pengingat organisasi'
+      : subordinateUserIds.size > 0
+      ? `Catatan pribadi + ${subordinateUserIds.size} bawahan`
+      : 'Catatan & pengingat pribadi Anda';
+
+    return {
+      tasks: allTasks,
+      scopeDescription,
+      subordinateCount: subordinateUserIds.size,
+      counts,
+    } as T;
+  }
+
+  if (pathname === '/api/employee-tasks' && method === 'POST') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const title = String(bodyObj?.title || '').trim();
+    if (title.length < 2) throw new ApiError('Judul catatan / pengingat wajib diisi.', 400);
+
+    const assignedUserId = bodyObj?.assignedUserId ? Number(bodyObj.assignedUserId) : Number(viewer.id);
+    const dueDateKey = String(bodyObj?.dueDateKey || '').trim() || getJakartaDateKey();
+    const dueTime = String(bodyObj?.dueTime || '09:00').trim();
+    const priority = bodyObj?.priority || 'normal';
+    const recurrence = bodyObj?.recurrence || 'sekali';
+    const description = String(bodyObj?.description || '').trim();
+    const linkedStoreName = String(bodyObj?.linkedStoreName || '').trim();
+    const linkedCustomerId = bodyObj?.linkedCustomerId ? Number(bodyObj.linkedCustomerId) : null;
+    const linkedNooId = bodyObj?.linkedNooId ? Number(bodyObj.linkedNooId) : null;
+    const linkedEmployeeId = bodyObj?.linkedEmployeeId ? Number(bodyObj.linkedEmployeeId) : null;
+
+    // Verify hierarchy permission if assigning to another user
+    if (assignedUserId !== Number(viewer.id) && viewer.role !== 'Super Admin') {
+      const usersRes = await supabase.from('users').select('id, leader_id');
+      const rawUsers = usersRes.data || [];
+      const childrenByLeader = new Map<number, number[]>();
+      for (const u of rawUsers) {
+        const uid = Number(u.id);
+        const lid = u.leader_id ? Number(u.leader_id) : null;
+        if (lid && lid !== uid) {
+          const list = childrenByLeader.get(lid) || [];
+          list.push(uid);
+          childrenByLeader.set(lid, list);
+        }
+      }
+      const subIds = new Set<number>();
+      const q = [Number(viewer.id)];
+      const vis = new Set<number>([Number(viewer.id)]);
+      while (q.length > 0) {
+        const curr = q.shift()!;
+        for (const ch of childrenByLeader.get(curr) || []) {
+          if (!vis.has(ch)) {
+            vis.add(ch);
+            subIds.add(ch);
+            q.push(ch);
+          }
+        }
+      }
+      if (!subIds.has(assignedUserId)) {
+        throw new ApiError('Akses ditolak. Karyawan ini berada di luar rantai hirarki bawahan Anda.', 403);
+      }
+    }
+
+    const insertRow = {
+      assigned_user_id: assignedUserId,
+      creator_user_id: Number(viewer.id),
+      title,
+      description,
+      due_date_key: dueDateKey,
+      due_time: dueTime,
+      priority,
+      recurrence,
+      status: 'aktif',
+      linked_store_name: linkedStoreName,
+      linked_customer_id: linkedCustomerId,
+      linked_noo_id: linkedNooId,
+      linked_employee_id: linkedEmployeeId,
+    };
+
+    let insRes = await supabase.from('employee_tasks').insert(insertRow).select().single();
+    if (insRes.error && isMissingTableOrSchemaCacheError(insRes.error, 'employee_tasks')) {
+      insRes = await supabase.from('employee_notes_reminders').insert(insertRow).select().single();
+    }
+    if (insRes.error) throw new ApiError(insRes.error.message, 400);
+
+    return { ok: true, task: insRes.data } as T;
+  }
+
+  const taskMatch = pathname.match(/^\/api\/employee-tasks\/(\d+)$/);
+  if (taskMatch && method === 'PUT') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const taskId = Number(taskMatch[1]);
+    if (!Number.isInteger(taskId) || taskId <= 0) throw new ApiError('ID catatan tidak valid.', 400);
+
+    let activeTable = 'employee_tasks';
+    let { data: existing, error: fetchErr } = await supabase.from('employee_tasks').select('*').eq('id', taskId).maybeSingle();
+    if (fetchErr && isMissingTableOrSchemaCacheError(fetchErr, 'employee_tasks')) {
+      activeTable = 'employee_notes_reminders';
+      const fallback = await supabase.from('employee_notes_reminders').select('*').eq('id', taskId).maybeSingle();
+      existing = fallback.data;
+      fetchErr = fallback.error;
+    }
+    if (fetchErr || !existing) throw new ApiError('Catatan atau pengingat tidak ditemukan.', 404);
+
+    const viewerId = Number(viewer.id);
+    const isSuperAdmin = viewer.role === 'Super Admin';
+    const isCreator = Number(existing.creator_user_id) === viewerId;
+    const isAssigned = Number(existing.assigned_user_id) === viewerId;
+
+    if (!isCreator && !isAssigned && !isSuperAdmin) {
+      throw new ApiError('Akses ditolak. Anda tidak memiliki izin mengubah catatan ini.', 403);
+    }
+
+    const nextStatus = bodyObj?.status !== undefined ? (bodyObj.status === 'selesai' ? 'selesai' : 'aktif') : existing.status;
+    const completedAt = nextStatus === 'selesai' && existing.status !== 'selesai' ? new Date().toISOString() : nextStatus === 'aktif' ? null : existing.completed_at;
+    const completedBy = nextStatus === 'selesai' && existing.status !== 'selesai' ? viewerId : nextStatus === 'aktif' ? null : existing.completed_by_user_id;
+
+    const updatePatch = {
+      title: bodyObj?.title !== undefined ? String(bodyObj.title).trim() : existing.title,
+      description: bodyObj?.description !== undefined ? String(bodyObj.description).trim() : existing.description,
+      due_date_key: bodyObj?.dueDateKey !== undefined ? String(bodyObj.dueDateKey).trim() : existing.due_date_key,
+      due_time: bodyObj?.dueTime !== undefined ? String(bodyObj.dueTime).trim() : existing.due_time,
+      priority: bodyObj?.priority !== undefined ? bodyObj.priority : existing.priority,
+      recurrence: bodyObj?.recurrence !== undefined ? bodyObj.recurrence : existing.recurrence,
+      status: nextStatus,
+      completed_at: completedAt,
+      completed_by_user_id: completedBy,
+      updated_at: new Date().toISOString(),
+    };
+
+    let updRes = await supabase.from(activeTable).update(updatePatch).eq('id', taskId).select().single();
+    if (updRes.error && isMissingTableOrSchemaCacheError(updRes.error, activeTable)) {
+      updRes = await supabase.from('employee_notes_reminders').update(updatePatch).eq('id', taskId).select().single();
+    }
+    if (updRes.error) throw new ApiError(updRes.error.message, 400);
+
+    return { ok: true, task: updRes.data } as T;
+  }
+
+  if (taskMatch && method === 'DELETE') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const taskId = Number(taskMatch[1]);
+    if (!Number.isInteger(taskId) || taskId <= 0) throw new ApiError('ID catatan tidak valid.', 400);
+
+    let activeTable = 'employee_tasks';
+    let { data: existing, error: fetchErr } = await supabase.from('employee_tasks').select('*').eq('id', taskId).maybeSingle();
+    if (fetchErr && isMissingTableOrSchemaCacheError(fetchErr, 'employee_tasks')) {
+      activeTable = 'employee_notes_reminders';
+      const fallback = await supabase.from('employee_notes_reminders').select('*').eq('id', taskId).maybeSingle();
+      existing = fallback.data;
+      fetchErr = fallback.error;
+    }
+    if (fetchErr || !existing) throw new ApiError('Catatan atau pengingat tidak ditemukan.', 404);
+
+    const viewerId = Number(viewer.id);
+    const isSuperAdmin = viewer.role === 'Super Admin';
+    const isCreator = Number(existing.creator_user_id) === viewerId;
+
+    if (!isCreator && !isSuperAdmin) {
+      throw new ApiError('Akses ditolak. Hanya pembuat catatan atau Super Admin yang dapat menghapus catatan ini.', 403);
+    }
+
+    let delRes = await supabase.from(activeTable).delete().eq('id', taskId);
+    if (delRes.error && isMissingTableOrSchemaCacheError(delRes.error, activeTable)) {
+      delRes = await supabase.from('employee_notes_reminders').delete().eq('id', taskId);
+    }
+    if (delRes.error) throw new ApiError(delRes.error.message, 400);
+
+    return { ok: true } as T;
+  }
+
   throw new ApiError(`Endpoint tidak ditemukan: ${method} ${pathname}`, 404);
 }
+

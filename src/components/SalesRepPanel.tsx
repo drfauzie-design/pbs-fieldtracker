@@ -20,8 +20,12 @@ import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
 import {
   Customer,
+  getRoleRank,
   LightboxPhoto,
   MyTodayResponse,
+  NOO_REGISTRATION_STATUS_LABELS,
+  NOO_REGISTRATION_STATUS_OPTIONS,
+  NooRegistrationStatus,
   Product,
   SalesRepReport,
   SalesRepSubType,
@@ -51,6 +55,7 @@ interface SalesLineItem {
   orderUnit: 'pack' | 'ctn';
   quantity: string;
   unitPrice: string;
+  searchQuery?: string;
 }
 
 interface SalesRepPanelProps {
@@ -132,9 +137,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [poCustomerSearch, setPoCustomerSearch] = useState('');
   const [selectedPoCustomerId, setSelectedPoCustomerId] = useState('');
   const [poClient, setPoClient] = useState('');
-  const [poSearch, setPoSearch] = useState('');
   const [poItems, setPoItems] = useState<SalesLineItem[]>([
-    { key: 'po_1', productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' },
+    { key: 'po_1', productId: '', orderUnit: 'ctn', quantity: '1', unitPrice: '', searchQuery: '' },
   ]);
   const [poNotes, setPoNotes] = useState('');
   const [poFieldNotes, setPoFieldNotes] = useState('');
@@ -147,6 +151,12 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [nooPhone, setNooPhone] = useState('');
   const [nooType, setNooType] = useState('Toko Sembako');
   const [nooPotential, setNooPotential] = useState('');
+  const [nooFormFilled, setNooFormFilled] = useState(false);
+  const [nooKtpCompleted, setNooKtpCompleted] = useState(false);
+  const [nooNpwpCompleted, setNooNpwpCompleted] = useState(false);
+  const [nooSiupCompleted, setNooSiupCompleted] = useState(false);
+  const [nooRegistrationStatus, setNooRegistrationStatus] =
+    useState<NooRegistrationStatus>('sedang_proses_registrasi');
   const [nooFieldNotes, setNooFieldNotes] = useState('');
   const [nooPhotos, setNooPhotos] = useState<StagedPhoto[]>([]);
 
@@ -224,8 +234,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     [products]
   );
 
-  const filteredProducts = useMemo(() => {
-    const q = poSearch.trim().toLowerCase();
+  const filterProductsByQuery = (query?: string) => {
+    const q = (query || '').trim().toLowerCase();
     if (!q) return products;
     return products.filter(
       (p) =>
@@ -233,7 +243,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         p.sku.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q)
     );
-  }, [products, poSearch]);
+  };
 
   const poResolved = useMemo(() => {
     const lines: Array<{
@@ -292,7 +302,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         if (patch.productId !== undefined) {
           const p = productMap.get(patch.productId);
           next.unitPrice = p ? String(p.unitPrice) : '';
-          if (!p?.packsPerCarton || p.packsPerCarton <= 0) {
+          if (!p) {
+            next.orderUnit = 'ctn';
+          } else if (p.packsPerCarton && p.packsPerCarton > 0) {
+            next.orderUnit = 'ctn';
+          } else {
             next.orderUnit = 'pack';
           }
         }
@@ -304,18 +318,14 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const buildWhatsAppPoText = (
     client: string,
     lines: Array<{
-      sku: string;
       name: string;
       unit: string;
       orderUnit?: string;
       qty: number;
       packsPerCarton?: number | null;
       equivalentPacks?: number;
-      unitPrice: number;
-      subtotal: number;
     }>,
     totalQty: number,
-    totalAmount: number,
     notes: string,
     fieldNotes: string,
     dateStr?: string,
@@ -335,15 +345,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         packsPerCarton: it.packsPerCarton,
         equivalentPacks: it.equivalentPacks,
       });
-      const rawUnit = (it.orderUnit || '').toLowerCase();
-      const isCarton = rawUnit === 'ctn' || rawUnit === 'dus';
-      const unitDisplayPrice =
-        isCarton && it.packsPerCarton && it.packsPerCarton > 0
-          ? it.unitPrice * it.packsPerCarton
-          : it.unitPrice;
-      return `${idx + 1}. ${it.name} [${it.sku}]\n   ${qtySummary} × ${formatRupiah(
-        unitDisplayPrice
-      )} = ${formatRupiah(it.subtotal)}`;
+      return `${idx + 1}. ${it.name} — ${qtySummary}`;
     });
     const totalQtySummary = formatOrderItemsQtySummary(
       lines.map((l) => ({
@@ -364,12 +366,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       customerMeta?.areaName ? `Wilayah Customer: ${customerMeta.areaName}` : '',
       customerMeta?.phone ? `No. HP Toko: ${customerMeta.phone}` : '',
       customerMeta?.address ? `Alamat Toko: ${customerMeta.address}` : '',
-      ``,
       `*Rincian Item PO:*`,
       ...itemLines,
-      ``,
       `Total Qty: ${totalQtySummary}`,
-      `*TOTAL PO: ${formatRupiah(totalAmount)}*`,
       notes ? `Catatan PO: ${notes}` : '',
       fieldNotes ? `Catatan Lapangan: ${fieldNotes}` : '',
     ]
@@ -390,7 +389,6 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       poClient.trim(),
       poResolved.lines,
       poResolved.totalQty,
-      poResolved.totalAmount,
       poNotes.trim(),
       poFieldNotes.trim(),
       undefined,
@@ -420,22 +418,18 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   };
 
   const handleCopySavedPoWa = async (sr: SalesRepReport) => {
-    const lines = sr.poItems.map((it) => ({
-      sku: it.productSku,
+    const lines = (Array.isArray(sr.poItems) ? sr.poItems : []).map((it) => ({
       name: it.productName,
       unit: it.productUnit,
       orderUnit: it.orderUnit,
       qty: it.quantity,
       packsPerCarton: it.packsPerCarton,
       equivalentPacks: it.equivalentPacks,
-      unitPrice: it.unitPrice,
-      subtotal: it.totalAmount,
     }));
     const text = buildWhatsAppPoText(
       sr.clientName,
       lines,
       sr.poTotalQty,
-      sr.poTotalAmount,
       sr.notes,
       sr.fieldNotes,
       sr.dateKey,
@@ -477,7 +471,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     setSelectedPoCustomerId('');
     setPoCustomerSearch('');
     setPoClient('');
-    setPoItems([{ key: `po_${Date.now()}`, productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' }]);
+    setPoItems([{ key: `po_${Date.now()}`, productId: '', orderUnit: 'ctn', quantity: '1', unitPrice: '' }]);
     setPoNotes('');
     setPoFieldNotes('');
     setPoPhotos([]);
@@ -487,6 +481,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     setNooPhone('');
     setNooType('Toko Sembako');
     setNooPotential('');
+    setNooFormFilled(false);
+    setNooKtpCompleted(false);
+    setNooNpwpCompleted(false);
+    setNooSiupCompleted(false);
+    setNooRegistrationStatus('sedang_proses_registrasi');
     setNooFieldNotes('');
     setNooPhotos([]);
     onFeedback(null);
@@ -515,14 +514,22 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       const safePoItems = Array.isArray(sr.poItems) ? sr.poItems : [];
       setPoItems(
         safePoItems.length > 0
-          ? safePoItems.map((it, idx) => ({
-              key: `po_edit_${sr.id}_${idx}_${Date.now()}`,
-              productId: it?.productId ? String(it.productId) : '',
-              orderUnit: it?.orderUnit === 'ctn' ? 'ctn' : 'pack',
-              quantity: String(it?.quantity ?? 1),
-              unitPrice: it?.unitPrice !== undefined && it?.unitPrice !== null ? String(it.unitPrice) : '',
-            }))
-          : [{ key: `po_edit_${Date.now()}`, productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' }]
+          ? safePoItems.map((it, idx) => {
+              const pid = it?.productId ? String(it.productId) : '';
+              const savedProd = pid ? productMap.get(pid) : undefined;
+              const canUseSavedCtn = Boolean(
+                savedProd?.packsPerCarton && savedProd.packsPerCarton > 0
+              );
+              return {
+                key: `po_edit_${sr.id}_${idx}_${Date.now()}`,
+                productId: pid,
+                orderUnit: it?.orderUnit === 'ctn' && canUseSavedCtn ? 'ctn' : 'pack',
+                quantity: String(it?.quantity ?? 1),
+                unitPrice:
+                  it?.unitPrice !== undefined && it?.unitPrice !== null ? String(it.unitPrice) : '',
+              };
+            })
+          : [{ key: `po_edit_${Date.now()}`, productId: '', orderUnit: 'ctn', quantity: '1', unitPrice: '' }]
       );
       setPoNotes(sr.notes || '');
       setPoFieldNotes(sr.fieldNotes || '');
@@ -541,6 +548,15 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       setNooPhone(sr.outletPhone || '');
       setNooType(sr.outletType || 'Toko Sembako');
       setNooPotential(sr.outletPotential || '');
+      setNooFormFilled(Boolean(sr.formFilled));
+      setNooKtpCompleted(Boolean(sr.ktpCompleted));
+      setNooNpwpCompleted(Boolean(sr.npwpCompleted));
+      setNooSiupCompleted(Boolean(sr.siupCompleted));
+      setNooRegistrationStatus(
+        sr.registrationStatus === 'telah_disetujui'
+          ? 'telah_disetujui'
+          : 'sedang_proses_registrasi'
+      );
       setNooFieldNotes(sr.fieldNotes || '');
       setNooPhotos(safePhotos);
     }
@@ -649,17 +665,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       return;
     }
 
-    for (const it of poItems) {
-      if (!it.productId) continue;
-      const prod = productMap.get(it.productId);
-      if (it.orderUnit === 'ctn' && (!prod?.packsPerCarton || prod.packsPerCarton <= 0)) {
-        onFeedback({
-          type: 'err',
-          text: `Produk "${prod?.name || ''}" belum memiliki Isi per Ctn sehingga hanya bisa dipesan dalam satuan pack.`,
-        });
-        return;
-      }
-    }
+    // Safe fallback to 'pack' when a product has no packsPerCarton configured is handled below.
 
     const validItems = poItems
       .filter((it) => it.productId && Math.round(Number(it.quantity)) > 0)
@@ -703,7 +709,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         setPoCustomerSearch('');
         setPoClient('');
         setPoItems([
-          { key: `po_${Date.now()}`, productId: '', orderUnit: 'pack', quantity: '1', unitPrice: '' },
+          { key: `po_${Date.now()}`, productId: '', orderUnit: 'ctn', quantity: '1', unitPrice: '' },
         ]);
         setPoNotes('');
         setPoFieldNotes('');
@@ -728,6 +734,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         outletPhone: nooPhone.trim(),
         outletType: nooType,
         outletPotential: nooPotential.trim(),
+        formFilled: nooFormFilled,
+        ktpCompleted: nooKtpCompleted,
+        npwpCompleted: nooNpwpCompleted,
+        siupCompleted: nooSiupCompleted,
+        registrationStatus: nooRegistrationStatus,
         fieldNotes: nooFieldNotes.trim(),
         photos: nooPhotos,
         lat: pos?.lat ?? null,
@@ -743,6 +754,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         setNooPhone('');
         setNooType('Toko Sembako');
         setNooPotential('');
+        setNooFormFilled(false);
+        setNooKtpCompleted(false);
+        setNooNpwpCompleted(false);
+        setNooSiupCompleted(false);
+        setNooRegistrationStatus('sedang_proses_registrasi');
         setNooFieldNotes('');
         setNooPhotos([]);
       }
@@ -783,7 +799,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               Laporan Kerja — Sales Representatif
             </h2>
             <p className="text-xs text-slate-600">
-              Kelola Penawaran Produk, Purchase Order (PO + Salin ke WA), dan Pendaftaran Outlet Baru (NOO).
+              Kelola Purchase Order (PO + Salin ke WA) dan Penawaran Produk.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -796,7 +812,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={() => setSubMode('po')}
@@ -839,26 +855,6 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 }`}
               >
                 Catat promo, harga &amp; tindak lanjut klien
-              </div>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSubMode('noo')}
-            className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition ${
-              subMode === 'noo'
-                ? 'border-orange-600 bg-orange-600 text-white shadow-sm'
-                : 'border-slate-200 bg-slate-50 text-slate-900 hover:border-orange-400'
-            }`}
-          >
-            <Store
-              className={`h-5 w-5 shrink-0 ${subMode === 'noo' ? 'text-amber-300' : 'text-orange-600'}`}
-            />
-            <div>
-              <div className="text-sm font-extrabold">3. NOO (New Open Outlet)</div>
-              <div className={`text-[11px] ${subMode === 'noo' ? 'text-orange-100' : 'text-slate-600'}`}>
-                Pendaftaran toko baru + GPS &amp; foto
               </div>
             </div>
           </button>
@@ -1047,22 +1043,22 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <input
-                      type="text"
-                      value={poSearch}
-                      onChange={(e) => setPoSearch(e.target.value)}
-                      placeholder="Cari produk (SKU, nama, kategori)..."
-                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-950 focus:border-orange-600 focus:bg-white focus:outline-none"
-                    />
                     {poItems.map((item, idx) => {
                       const prod = productMap.get(item.productId);
+                      const rowSearch = item.searchQuery || '';
+                      const rowFilteredProducts = filterProductsByQuery(rowSearch);
                       const qty = Math.max(0, Math.round(Number(item.quantity || 0)));
                       const hasPacksConfig = Boolean(prod?.packsPerCarton && prod.packsPerCarton > 0);
-                      const effectiveUnit: 'pack' | 'ctn' =
-                        item.orderUnit === 'ctn' && hasPacksConfig ? 'ctn' : 'pack';
+                      const effectiveUnit: 'pack' | 'ctn' = prod
+                        ? item.orderUnit === 'ctn' && hasPacksConfig
+                          ? 'ctn'
+                          : 'pack'
+                        : item.orderUnit;
                       const packsPerCarton = prod?.packsPerCarton ?? null;
                       const equivalentPacks =
-                        effectiveUnit === 'ctn' && packsPerCarton ? qty * packsPerCarton : qty;
+                        prod && effectiveUnit === 'ctn' && packsPerCarton
+                          ? qty * packsPerCarton
+                          : qty;
                       const price =
                         prod && allowPriceAdjustment && item.unitPrice !== ''
                           ? Math.max(0, Math.round(Number(item.unitPrice || 0)))
@@ -1090,18 +1086,43 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                               </button>
                             )}
                           </div>
+                          <div className="relative">
+                            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                            <input
+                              type="text"
+                              value={rowSearch}
+                              onChange={(e) =>
+                                updatePoRow(item.key, { searchQuery: e.target.value })
+                              }
+                              placeholder={`Cari produk Item #${idx + 1} (SKU, nama, kategori)...`}
+                              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white pl-8 pr-8 text-xs sm:text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+                            />
+                            {rowSearch && (
+                              <button
+                                type="button"
+                                onClick={() => updatePoRow(item.key, { searchQuery: '' })}
+                                aria-label="Hapus pencarian produk"
+                                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
                           <select
                             value={item.productId}
                             onChange={(e) => updatePoRow(item.key, { productId: e.target.value })}
                             className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
                           >
                             <option value="">
-                              -- Pilih Produk ({filteredProducts.length} tersedia) --
+                              -- Pilih Produk ({rowFilteredProducts.length} tersedia) --
                             </option>
-                            {filteredProducts.map((p) => (
+                            {prod &&
+                              !rowFilteredProducts.some((p) => String(p.id) === String(prod.id)) && (
+                                <option value={String(prod.id)}>{prod.name}</option>
+                              )}
+                            {rowFilteredProducts.map((p) => (
                               <option key={p.id} value={String(p.id)}>
-                                [{p.sku}] {p.name} — {formatRupiah(p.unitPrice)} / pack
-                                {p.packsPerCarton ? ` (Isi: ${p.packsPerCarton}/ctn)` : ''}
+                                {p.name}
                               </option>
                             ))}
                           </select>
@@ -1140,10 +1161,14 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                                 }
                                 className="mt-1 w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 text-sm font-bold text-slate-950 disabled:bg-slate-100"
                               >
-                                <option value="pack">pack</option>
-                                <option value="ctn" disabled={!hasPacksConfig}>
-                                  ctn {hasPacksConfig ? `(${packsPerCarton} pack)` : '(belum diatur)'}
+                                <option value="ctn" disabled={Boolean(prod) && !hasPacksConfig}>
+                                  {!prod
+                                    ? 'ctn'
+                                    : hasPacksConfig
+                                    ? `ctn (${packsPerCarton} pack)`
+                                    : 'ctn (belum diatur)'}
                                 </option>
+                                <option value="pack">pack</option>
                               </select>
                             </div>
                             <div>
@@ -1198,7 +1223,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                           {
                             key: `po_${Date.now()}_${Math.random()}`,
                             productId: '',
-                            orderUnit: 'pack',
+                            orderUnit: 'ctn',
                             quantity: '1',
                             unitPrice: '',
                           },
@@ -1581,6 +1606,124 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </div>
               </div>
 
+              {/* Checklist Status Berkas NOO (Boolean Only — Tanpa Wajib Upload File) */}
+              <div className="w-full max-w-full min-w-0 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 sm:p-4 space-y-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold text-slate-900">
+                    Checklist Status Berkas NOO
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600">
+                    Centang berkas yang sudah dilengkapi outlet (tidak perlu upload file/foto KTP, NPWP, atau SIUP).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label
+                    className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-xs font-bold cursor-pointer transition min-w-0 ${
+                      nooFormFilled
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
+                        : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={nooFormFilled}
+                      onChange={(e) => setNooFormFilled(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                    />
+                    <span className="truncate">Mengisi Form</span>
+                  </label>
+
+                  <label
+                    className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-xs font-bold cursor-pointer transition min-w-0 ${
+                      nooKtpCompleted
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
+                        : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={nooKtpCompleted}
+                      onChange={(e) => setNooKtpCompleted(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                    />
+                    <span className="truncate">KTP</span>
+                  </label>
+
+                  <label
+                    className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-xs font-bold cursor-pointer transition min-w-0 ${
+                      nooNpwpCompleted
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
+                        : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={nooNpwpCompleted}
+                      onChange={(e) => setNooNpwpCompleted(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                    />
+                    <span className="truncate">NPWP</span>
+                  </label>
+
+                  <label
+                    className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-xs font-bold cursor-pointer transition min-w-0 ${
+                      nooSiupCompleted
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
+                        : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={nooSiupCompleted}
+                      onChange={(e) => setNooSiupCompleted(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                    />
+                    <span className="truncate">SIUP (Opsional)</span>
+                  </label>
+                </div>
+
+                <div className="pt-1 border-t border-slate-200/80">
+                  <label className="block text-xs font-extrabold text-slate-900 mb-1.5">
+                    Status Pendaftaran NOO
+                  </label>
+                  {getRoleRank(user.role) >= 2 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {NOO_REGISTRATION_STATUS_OPTIONS.map((opt) => {
+                        const active = nooRegistrationStatus === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setNooRegistrationStatus(opt.value)}
+                            className={`min-h-[42px] rounded-xl border px-3 py-2 text-xs font-extrabold text-left transition flex items-center justify-between gap-2 min-w-0 ${
+                              active
+                                ? opt.value === 'telah_disetujui'
+                                  ? 'border-emerald-600 bg-emerald-600 text-white'
+                                  : 'border-amber-500 bg-amber-500 text-slate-950'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span className="truncate">{opt.label}</span>
+                            {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50/70 px-3 py-2 text-xs">
+                      <span className="font-extrabold text-amber-800">
+                        {NOO_REGISTRATION_STATUS_LABELS[nooRegistrationStatus]}
+                      </span>
+                      <span className="text-slate-600">
+                        {' '}
+                        · Perubahan ke &ldquo;Telah Disetujui&rdquo; dilakukan oleh atasan sesuai jenjang hirarki.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="rounded-xl border border-amber-300 bg-amber-50/40 p-4">
                 <label className="block text-sm font-extrabold text-slate-900">
                   Catatan Lapangan (Akses Jalan / Produk Minat / Jadwal Kunjungan)
@@ -1595,8 +1738,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               </div>
 
               <MultiPhotoPicker
-                label="Foto Outlet Baru (Tampak Depan & Display)"
-                helperText="Stempel waktu & koordinat GPS otomatis"
+                label="Foto Tampak Depan Outlet (Opsional)"
+                helperText="Opsional — foto lokasi toko berstempel GPS (berkas KTP/NPWP/SIUP cukup lewat checklist di atas)"
                 photos={nooPhotos}
                 onChange={setNooPhotos}
                 userName={user.fullName}
@@ -1786,8 +1929,32 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                       </div>
                     )}
                     {sr.subType === 'noo' && (
-                      <div className="text-slate-700">
-                        {sr.outletType} {sr.outletOwner ? `· ${sr.outletOwner}` : ''}
+                      <div className="space-y-1 text-slate-700">
+                        <div>
+                          {sr.outletType} {sr.outletOwner ? `· ${sr.outletOwner}` : ''}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                          <span
+                            className={`font-extrabold ${
+                              sr.registrationStatus === 'telah_disetujui'
+                                ? 'text-emerald-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {
+                              NOO_REGISTRATION_STATUS_LABELS[
+                                sr.registrationStatus === 'telah_disetujui'
+                                  ? 'telah_disetujui'
+                                  : 'sedang_proses_registrasi'
+                              ]
+                            }
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300">·</span>
+                          <span className="font-mono text-[10px] text-slate-600">
+                            Form {sr.formFilled ? '✓' : '—'} · KTP {sr.ktpCompleted ? '✓' : '—'} · NPWP{' '}
+                            {sr.npwpCompleted ? '✓' : '—'} · SIUP {sr.siupCompleted ? '✓' : '—'}
+                          </span>
+                        </div>
                       </div>
                     )}
                     {sr.fieldNotes && (

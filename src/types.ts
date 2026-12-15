@@ -380,6 +380,11 @@ export interface SalesRepReport {
   outletPhone: string;
   outletType: string;
   outletPotential: string;
+  formFilled?: boolean;
+  ktpCompleted?: boolean;
+  npwpCompleted?: boolean;
+  siupCompleted?: boolean;
+  registrationStatus?: NooRegistrationStatus;
   notes: string;
   fieldNotes: string;
   photos: SalesRepPhoto[];
@@ -434,6 +439,121 @@ export interface Customer {
   unpaidCount?: number;
   totalRemaining?: number;
   createdAt?: string;
+}
+
+export type SpreadingPlaceType = 'Warung' | 'Lapak' | 'Pembakar';
+
+export const SPREADING_PLACE_TYPES: ReadonlyArray<SpreadingPlaceType> = [
+  'Warung',
+  'Lapak',
+  'Pembakar',
+];
+
+export interface SpreadingCustomer {
+  id: number;
+  businessName: string;
+  placeType: SpreadingPlaceType;
+  ownerName: string;
+  phone: string;
+  address: string;
+  areaId: number | null;
+  areaName: string;
+  subAreaId: number | null;
+  subAreaName: string;
+  lat: number | null;
+  lng: number | null;
+  accuracy: number | null;
+  productsText: string;
+  spreadingNotes: string;
+  photoFilename: string;
+  photoUrl: string;
+  dailyReportId: number | null;
+  createdByUserId: number | null;
+  createdByName: string;
+  updatedByUserId: number | null;
+  updatedByName: string;
+  dateKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SpreadingCustomersResponse {
+  customers: SpreadingCustomer[];
+  counts: {
+    all: number;
+    warung: number;
+    lapak: number;
+    pembakar: number;
+  };
+  scopeDescription: string;
+  usingFallbackStorage?: boolean;
+}
+
+export type NooRegistrationStatus = 'sedang_proses_registrasi' | 'telah_disetujui';
+
+export const NOO_REGISTRATION_STATUS_LABELS: Record<NooRegistrationStatus, string> = {
+  sedang_proses_registrasi: 'Sedang Proses Registrasi',
+  telah_disetujui: 'Telah Disetujui',
+};
+
+export const NOO_REGISTRATION_STATUS_OPTIONS: ReadonlyArray<{
+  value: NooRegistrationStatus;
+  label: string;
+}> = [
+  { value: 'sedang_proses_registrasi', label: 'Sedang Proses Registrasi' },
+  { value: 'telah_disetujui', label: 'Telah Disetujui' },
+];
+
+export interface NooOutlet {
+  id: number;
+  outletName: string;
+  outletAddress: string;
+  outletOwner: string;
+  outletPhone: string;
+  outletType: string;
+  outletPotential: string;
+  areaId: number | null;
+  areaName: string;
+  subAreaId: number | null;
+  subAreaName: string;
+  lat: number | null;
+  lng: number | null;
+  accuracy: number | null;
+  formFilled: boolean;
+  ktpCompleted: boolean;
+  npwpCompleted: boolean;
+  siupCompleted: boolean;
+  registrationStatus: NooRegistrationStatus;
+  notes: string;
+  fieldNotes: string;
+  photoFilename: string;
+  photoUrl: string;
+  salesRepReportId: number | null;
+  createdByUserId: number | null;
+  createdByName: string;
+  createdByRole?: string;
+  createdByLeaderName?: string;
+  updatedByUserId: number | null;
+  updatedByName: string;
+  dateKey: string;
+  createdAt: string;
+  updatedAt: string;
+  canApprove?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
+}
+
+export interface NooOutletsResponse {
+  outlets: NooOutlet[];
+  counts: {
+    all: number;
+    sedangProses: number;
+    telahDisetujui: number;
+    berkasLengkapWajib?: number;
+  };
+  scopeDescription: string;
+  subordinateCount?: number;
+  usingFallbackStorage?: boolean;
 }
 
 export interface Invoice {
@@ -801,6 +921,7 @@ export interface MonitoringRecord {
 
 export type MonitoringSortBy =
   | 'latest'
+  | 'oldest'
   | 'name_asc'
   | 'name_desc'
   | 'sales_desc'
@@ -812,7 +933,8 @@ export const MONITORING_SORT_OPTIONS: ReadonlyArray<{
   value: MonitoringSortBy;
   label: string;
 }> = [
-  { value: 'latest', label: 'Waktu Terbaru (Default)' },
+  { value: 'latest', label: 'Terbaru ke Terlama (Default)' },
+  { value: 'oldest', label: 'Terlama ke Terbaru' },
   { value: 'name_asc', label: 'Nama Karyawan (A – Z)' },
   { value: 'name_desc', label: 'Nama Karyawan (Z – A)' },
   { value: 'sales_desc', label: 'Omzet Penjualan Tertinggi ke Terendah' },
@@ -1361,5 +1483,249 @@ export interface DummySimulationResult {
     yearly: DummySimulationPeriodPreview;
   };
 }
+
+export type TimeSortOrder = 'desc' | 'asc';
+export type DateRangePreset = 'today' | '7d' | '30d' | 'all' | 'custom';
+
+export interface StoreDetailProductLine {
+  productId: number;
+  sku: string;
+  productName: string;
+  orderQtyText: string;
+  packQty: number;
+  unitPrice: number;
+  subtotal: number;
+  weightGrams: number;
+  weightKg: number;
+  transactionType: TransactionType;
+}
+
+export interface StoreDetailActivityItem {
+  id: string;
+  sourceKind:
+    | 'attendance'
+    | 'sales_rep_po'
+    | 'sales_rep_offer'
+    | 'sales_rep_noo'
+    | 'daily_report'
+    | 'collection'
+    | 'sales_item';
+  sourceLabel: string;
+  dateKey: string;
+  timestamp: string;
+  userId: number;
+  userName: string;
+  userRole?: string;
+  employeeCategory?: string;
+  statusLabel: string;
+  transactionType?: ReportTransactionType;
+  totalAmount: number;
+  totalQty: number;
+  totalWeightKg: number;
+  totalWeightTons: number;
+  collectedAmount?: number;
+  remainingAmount?: number;
+  invoiceNumber?: string;
+  paymentMethod?: string;
+  notes: string;
+  lat: number | null;
+  lng: number | null;
+  photos: Array<{ url: string; label?: string }>;
+  items: StoreDetailProductLine[];
+}
+
+export interface StoreDetailResponse {
+  startDate: string;
+  endDate: string;
+  allTime: boolean;
+  sortOrder: TimeSortOrder;
+  scopeDescription: string;
+  profile: {
+    storeName: string;
+    customerId: number | null;
+    customerCode: string;
+    categoryLabel: string;
+    ownerName: string;
+    phone: string;
+    address: string;
+    areaId: number | null;
+    areaName: string;
+    subAreaName: string;
+    lat: number | null;
+    lng: number | null;
+    photos: Array<{ url: string; label?: string; capturedAt?: string }>;
+    nooInfo: {
+      id: number;
+      outletType: string;
+      outletPotential: string;
+      registrationStatus: NooRegistrationStatus;
+      formFilled: boolean;
+      ktpCompleted: boolean;
+      npwpCompleted: boolean;
+      siupCompleted: boolean;
+      createdByUserId: number | null;
+      createdByName: string;
+      createdByLeaderName: string;
+      dateKey: string;
+    } | null;
+    spreadingInfo: {
+      id: number;
+      placeType: SpreadingPlaceType;
+      productsText: string;
+      spreadingNotes: string;
+    } | null;
+  };
+  summary: {
+    totalTransactions: number;
+    totalVisits: number;
+    totalAmount: number;
+    totalQty: number;
+    totalWeightKg: number;
+    totalWeightTons: number;
+    sellInAmount: number;
+    sellInQty: number;
+    sellInWeightKg: number;
+    sellOutAmount: number;
+    sellOutQty: number;
+    sellOutWeightKg: number;
+    poCount: number;
+    poAmount: number;
+    offerCount: number;
+    dailyReportCount: number;
+    collectionCount: number;
+    totalCollectedAmount: number;
+    totalRemainingAmount: number;
+    handledByUsers: Array<{
+      userId: number;
+      fullName: string;
+      employeeCategory: string;
+    }>;
+  };
+  activities: StoreDetailActivityItem[];
+}
+
+export interface EmployeeRecapActivityItem {
+  id: string;
+  sourceKind:
+    | 'attendance'
+    | 'sales_rep_po'
+    | 'sales_rep_offer'
+    | 'sales_rep_noo'
+    | 'daily_report'
+    | 'collection'
+    | 'absence'
+    | 'sales_item';
+  sourceLabel: string;
+  dateKey: string;
+  timestamp: string;
+  storeName: string;
+  customerId?: number | null;
+  statusLabel: string;
+  transactionType?: ReportTransactionType;
+  totalAmount: number;
+  totalQty: number;
+  totalWeightKg: number;
+  totalWeightTons: number;
+  collectedAmount?: number;
+  notes: string;
+  lat: number | null;
+  lng: number | null;
+  photos: Array<{ url: string; label?: string }>;
+  items: StoreDetailProductLine[];
+}
+
+export interface EmployeeRecapResponse {
+  startDate: string;
+  endDate: string;
+  allTime: boolean;
+  sortOrder: TimeSortOrder;
+  scopeDescription: string;
+  employee: {
+    userId: number;
+    fullName: string;
+    phone: string;
+    role: UserRole;
+    employeeCategory: EmployeeCategory;
+    areaId: number | null;
+    areaName: string;
+    subAreaName: string;
+    leaderName: string | null;
+    isActive: boolean;
+  };
+  summary: {
+    totalActivities: number;
+    totalAmount: number;
+    totalQty: number;
+    totalWeightKg: number;
+    totalWeightTons: number;
+    sellInAmount: number;
+    sellInQty: number;
+    sellInWeightKg: number;
+    sellOutAmount: number;
+    sellOutQty: number;
+    sellOutWeightKg: number;
+    poCount: number;
+    poAmount: number;
+    offerCount: number;
+    nooCount: number;
+    dailyReportCount: number;
+    collectionCount: number;
+    totalCollectedAmount: number;
+    attendanceVisitsCount: number;
+    daysHadir: number;
+    daysLibur: number;
+    daysSakit: number;
+    daysIzin: number;
+    daysCuti: number;
+  };
+  activities: EmployeeRecapActivityItem[];
+}
+
+export type EmployeeTaskPriority = 'normal' | 'penting' | 'mendesak';
+export type EmployeeTaskRecurrence = 'sekali' | 'harian' | 'mingguan' | 'bulanan';
+export type EmployeeTaskStatus = 'aktif' | 'selesai';
+
+export interface EmployeeTask {
+  id: number;
+  assignedUserId: number;
+  assignedUserName?: string;
+  assignedUserRole?: string;
+  assignedUserCategory?: string;
+  assignedUserAreaName?: string;
+  creatorUserId: number;
+  creatorUserName: string;
+  creatorRole: string;
+  title: string;
+  description: string;
+  dueDateKey: string;
+  dueTime: string;
+  priority: EmployeeTaskPriority;
+  recurrence: EmployeeTaskRecurrence;
+  status: EmployeeTaskStatus;
+  linkedStoreName?: string;
+  linkedCustomerId?: number | null;
+  linkedNooId?: number | null;
+  linkedEmployeeId?: number | null;
+  linkedEmployeeName?: string;
+  completedAt?: string | null;
+  completedByName?: string;
+  createdAt: string;
+  updatedAt: string;
+  canEdit?: boolean;
+  canDelete?: boolean;
+}
+
+export interface EmployeeTasksResponse {
+  tasks: EmployeeTask[];
+  scopeDescription: string;
+  subordinateCount: number;
+  counts: {
+    all: number;
+    aktif: number;
+    selesai: number;
+    jatuhTempoHariIni: number;
+  };
+}
+
 
 

@@ -303,9 +303,9 @@ export const WhatsAppReportPanel: React.FC<WhatsAppReportPanelProps> = ({
   };
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+    <section className="rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 shadow-xs overflow-hidden">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-900 px-4 py-4 text-white sm:px-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 bg-slate-900 px-4 py-4 text-white sm:px-6">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <MessageSquare className="h-5 w-5 text-emerald-400 shrink-0" />

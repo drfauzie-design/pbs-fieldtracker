@@ -55,7 +55,7 @@ export const CompanyLogo: React.FC<CompanyLogoProps> = ({
       alt="Logo CV. Pangan Berkah Sentosa"
       referrerPolicy="no-referrer"
       onError={() => setImgFailed(true)}
-      className={`shrink-0 border border-amber-400/80 bg-white object-contain shadow-xs ${sizeClass} ${className}`}
+      className={`shrink-0 border border-amber-400/80 bg-white dark:bg-slate-900/90 object-contain shadow-xs ${sizeClass} ${className}`}
     />
   );
 };
