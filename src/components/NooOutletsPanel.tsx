@@ -10,6 +10,7 @@ import {
   Eye,
   FileSpreadsheet,
   Image as ImageIcon,
+  ImageOff,
   MapPin,
   Navigation,
   Phone,
@@ -155,7 +156,9 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
   // Modals
   const [detailOutlet, setDetailOutlet] = useState<NooOutlet | null>(null);
   const [confirmDeleteOutlet, setConfirmDeleteOutlet] = useState<NooOutlet | null>(null);
+  const [confirmDeletePhotoOutlet, setConfirmDeletePhotoOutlet] = useState<NooOutlet | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deletingPhoto, setDeletingPhoto] = useState(false);
 
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [editingOutlet, setEditingOutlet] = useState<NooOutlet | null>(null);
@@ -436,6 +439,30 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
       onFeedback?.({ type: 'err', text: err?.message || 'Gagal menghapus data Outlet NOO.' });
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleConfirmDeletePhoto = async () => {
+    if (!confirmDeletePhotoOutlet) return;
+    setDeletingPhoto(true);
+    try {
+      await apiFetch(`/api/noo-outlets/${confirmDeletePhotoOutlet.id}/photo`, {
+        method: 'DELETE',
+      });
+      onFeedback?.({
+        type: 'ok',
+        text: `Foto NOO "${confirmDeletePhotoOutlet.outletName}" berhasil dihapus. Data outlet, status & checklist tetap utuh.`,
+      });
+      const targetId = confirmDeletePhotoOutlet.id;
+      setConfirmDeletePhotoOutlet(null);
+      if (detailOutlet?.id === targetId) {
+        setDetailOutlet((prev) => (prev ? { ...prev, photoUrl: '', photoFilename: '' } : null));
+      }
+      await loadOutlets();
+    } catch (err: any) {
+      onFeedback?.({ type: 'err', text: err?.message || 'Gagal menghapus foto Outlet NOO.' });
+    } finally {
+      setDeletingPhoto(false);
     }
   };
 
@@ -945,14 +972,28 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
                                 <span>Edit</span>
                               </button>
                             )}
+                            {o.canEdit !== false && Boolean(o.photoUrl) && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePhotoOutlet(o)}
+                                aria-label={`Hapus foto ${o.outletName}`}
+                                title="Hapus Foto Saja (Data NOO tetap aman)"
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                              >
+                                <ImageOff className="h-3.5 w-3.5 shrink-0" />
+                                <span>Hapus Foto</span>
+                              </button>
+                            )}
                             {o.canDelete && o.id > 0 && (
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteOutlet(o)}
-                                aria-label={`Hapus ${o.outletName}`}
-                                className="inline-flex items-center justify-center rounded-lg border border-red-200 bg-red-50 p-1.5 text-red-700 hover:bg-red-100"
+                                aria-label={`Hapus data ${o.outletName}`}
+                                title="Hapus Data Outlet NOO"
+                                className="inline-flex items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1.5 text-[11px] font-bold text-red-700 hover:bg-red-100"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
+                                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                                <span>Hapus Data</span>
                               </button>
                             )}
                           </div>
@@ -1073,6 +1114,26 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
                           >
                             <Edit3 className="h-3.5 w-3.5" />
                             <span>Edit</span>
+                          </button>
+                        )}
+                        {o.canEdit !== false && Boolean(o.photoUrl) && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeletePhotoOutlet(o)}
+                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                          >
+                            <ImageOff className="h-3.5 w-3.5" />
+                            <span>Hapus Foto</span>
+                          </button>
+                        )}
+                        {o.canDelete && o.id > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteOutlet(o)}
+                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Hapus Data</span>
                           </button>
                         )}
                       </div>
@@ -1298,7 +1359,7 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {detailOutlet.canEdit !== false && (
                   <button
                     type="button"
@@ -1307,6 +1368,26 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
                   >
                     <Edit3 className="h-3.5 w-3.5" />
                     <span>Edit Data</span>
+                  </button>
+                )}
+                {detailOutlet.canEdit !== false && Boolean(detailOutlet.photoUrl) && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeletePhotoOutlet(detailOutlet)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-400 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                  >
+                    <ImageOff className="h-3.5 w-3.5" />
+                    <span>Hapus Foto</span>
+                  </button>
+                )}
+                {detailOutlet.canDelete && detailOutlet.id > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteOutlet(detailOutlet)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Hapus Data</span>
                   </button>
                 )}
               </div>
@@ -1606,16 +1687,59 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Delete Photo Confirmation Modal */}
+      {confirmDeletePhotoOutlet && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+          <div className="w-full max-w-md rounded-2xl border-2 border-amber-500 bg-white p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+                <ImageOff className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-extrabold text-slate-950">Hapus Foto Outlet NOO?</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Hanya lampiran foto pada outlet <strong>{confirmDeletePhotoOutlet.outletName}</strong> yang akan dihapus dari Storage &amp; database.
+                  Seluruh data outlet, checklist berkas, status registrasi, dan catatan tetap tersimpan utuh.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingPhoto}
+                onClick={() => setConfirmDeletePhotoOutlet(null)}
+                className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deletingPhoto}
+                onClick={() => void handleConfirmDeletePhoto()}
+                className="min-h-[40px] rounded-lg bg-amber-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                {deletingPhoto ? 'Menghapus Foto...' : 'Ya, Hapus Foto'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Data Confirmation Modal */}
       {confirmDeleteOutlet && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4">
-            <div className="space-y-1">
-              <h3 className="text-base font-extrabold text-slate-950">Hapus Data Outlet NOO?</h3>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Anda akan menghapus data NOO <strong>{confirmDeleteOutlet.outletName}</strong> dari daftar.
-                Tindakan ini tidak dapat dibatalkan.
-              </p>
+          <div className="w-full max-w-md rounded-2xl border-2 border-red-500 bg-white p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-100 text-red-700">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-extrabold text-slate-950">Hapus Data Outlet NOO?</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Anda akan menghapus seluruh data NOO <strong>{confirmDeleteOutlet.outletName}</strong> beserta lampiran fotonya dari database.
+                  Tindakan ini tidak dapat dibatalkan.
+                </p>
+              </div>
             </div>
             <div className="flex items-center justify-end gap-2">
               <button
@@ -1632,7 +1756,7 @@ export const NooOutletsPanel: React.FC<NooOutletsPanelProps> = ({
                 onClick={() => void handleConfirmDelete()}
                 className="min-h-[40px] rounded-lg bg-red-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-red-700 disabled:opacity-50"
               >
-                {deleting ? 'Menghapus...' : 'Ya, Hapus'}
+                {deleting ? 'Menghapus...' : 'Ya, Hapus Data'}
               </button>
             </div>
           </div>

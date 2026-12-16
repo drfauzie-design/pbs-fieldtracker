@@ -250,35 +250,44 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
     }
   };
 
+  const hasActiveMapFilter = Boolean(pinQuery.trim() || roleFilter !== 'all');
+
   return (
-    <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-900 px-4 py-3 text-white">
-        <div className="flex items-center gap-2">
-          <MapPin className="h-5 w-5 text-amber-400 shrink-0" />
-          <div>
-            <h2 className="text-sm sm:text-base font-extrabold">
-              Peta Monitoring GPS Real-Time
-            </h2>
-            <p className="text-xs text-slate-300">
-              {filteredPins.length} posisi karyawan aktif ditampilkan (OpenStreetMap)
+    <section className="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-800 bg-[#0f172a] px-4 py-3 text-white">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 border border-amber-400/35 shrink-0">
+            <MapPin className="h-4 w-4 text-amber-400" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <h2 className="text-xs sm:text-sm font-extrabold tracking-tight text-white">
+                Peta Monitoring GPS Real-Time
+              </h2>
+              <span className="font-mono text-[11px] font-bold text-amber-300 tabular-nums whitespace-nowrap">
+                {filteredPins.length} titik aktif
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-300 truncate">
+              OpenStreetMap
               {isLeaderViewer
                 ? ' · Khusus Tim Downline Anda'
                 : viewerRank < 6
                 ? ' · Sesuai Hirarki & Wilayah Pengawasan'
-                : ''}
+                : ' · Pantauan Lapangan Langsung'}
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
-          <div className="relative flex-1 min-w-[170px] sm:w-52">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+        <div className="flex flex-wrap items-center gap-1.5 w-full lg:w-auto">
+          <div className="relative flex-1 min-w-[160px] sm:w-48">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
               value={pinQuery}
               onChange={(e) => setPinQuery(e.target.value)}
               placeholder="Cari karyawan / status..."
-              className="w-full min-h-[38px] rounded-lg border border-slate-700 bg-slate-800 pl-9 pr-3 text-xs font-medium text-white placeholder:text-slate-400 focus:border-orange-500 focus:outline-none"
+              className="w-full min-h-[34px] rounded-lg border border-slate-700 bg-slate-800/90 pl-8 pr-2.5 text-xs font-medium text-white placeholder:text-slate-400 focus:border-orange-500 focus:outline-none"
             />
           </div>
 
@@ -286,7 +295,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
             aria-label="Filter Peran Lapangan"
             value={roleFilter}
             onChange={(e) => setRoleFilter(e.target.value as MapRoleFilter)}
-            className="min-h-[38px] rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-xs font-bold text-white focus:border-orange-500 focus:outline-none"
+            className="min-h-[34px] rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 text-xs font-bold text-white focus:border-orange-500 focus:outline-none"
           >
             <option value="all">Semua Peran</option>
             <option value="Sales Representatif">Sales Representatif</option>
@@ -300,7 +309,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
           </select>
 
           {isLeaderViewer ? (
-            <span className="inline-flex min-h-[38px] items-center rounded-lg border border-blue-500/40 bg-blue-950/70 px-3 text-xs font-bold text-blue-200">
+            <span className="inline-flex min-h-[34px] items-center rounded-lg border border-blue-500/40 bg-blue-950/70 px-2.5 text-xs font-bold text-blue-200 whitespace-nowrap">
               {viewerAreaName ? `Area ${viewerAreaName}` : 'Area Wilayah Anda'}
             </span>
           ) : (
@@ -308,7 +317,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
               aria-label="Filter Area Wilayah"
               value={effectiveAreaId}
               onChange={(e) => handleAreaChange(e.target.value)}
-              className="min-h-[38px] rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-xs font-bold text-white focus:border-orange-500 focus:outline-none"
+              className="min-h-[34px] rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 text-xs font-bold text-white focus:border-orange-500 focus:outline-none"
             >
               <option value="">Semua Area</option>
               {areaOptions.map((a) => (
@@ -318,48 +327,83 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
               ))}
             </select>
           )}
+
+          {hasActiveMapFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setPinQuery('');
+                setRoleFilter('all');
+              }}
+              className="min-h-[34px] rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-[11px] font-bold text-amber-300 hover:bg-slate-700 transition whitespace-nowrap cursor-pointer"
+            >
+              Reset
+            </button>
+          )}
         </div>
       </div>
 
       <div className="relative">
-        <div ref={mapContainerRef} className="h-[320px] sm:h-[380px] w-full bg-slate-100" />
+        <div ref={mapContainerRef} className="h-[290px] sm:h-[350px] w-full bg-slate-100 dark:bg-[#0b0f19]" />
         {filteredPins.length === 0 && (
           <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-slate-950/15 p-4">
-            <div className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-center text-xs sm:text-sm font-bold text-slate-800 shadow-md">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f172a] px-4 py-3 text-center text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 shadow-md">
               Belum ada titik GPS karyawan yang masuk sesuai filter saat ini.
             </div>
           </div>
         )}
       </div>
 
-      {filteredPins.length > 0 && (
-        <div className="flex items-center gap-2 overflow-x-auto border-t border-slate-200 bg-slate-50 px-4 py-2.5">
-          <span className="text-xs font-bold text-slate-600 shrink-0">Lompat ke pin:</span>
-          {filteredPins.map((pin) => (
-            <button
-              key={pin.userId}
-              type="button"
-              onClick={() => handleFocusPin(pin)}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-900 hover:border-orange-600 hover:text-orange-700 whitespace-nowrap shrink-0"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  getRoleRank(pin.role) >= 3
-                    ? 'bg-violet-700'
-                    : pin.role === 'Leader/SPV'
-                    ? 'bg-blue-900'
-                    : 'bg-orange-600'
-                }`}
-              />
-              <span>
-                {pin.fullName}
-                {pin.employeeCategory ? ` · ${pin.employeeCategory}` : ''}
-                {pin.areaName ? ` (${pin.areaName})` : ''}
-              </span>
-            </button>
-          ))}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/50 px-3.5 py-2 sm:px-4">
+        {filteredPins.length > 0 ? (
+          <div className="flex items-center gap-1.5 overflow-x-auto flex-1 min-w-0 py-0.5">
+            <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0 mr-0.5">
+              Fokus pin:
+            </span>
+            {filteredPins.map((pin) => (
+              <button
+                key={pin.userId}
+                type="button"
+                onClick={() => handleFocusPin(pin)}
+                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/90 px-2.5 py-0.5 text-[11px] font-bold text-slate-800 dark:text-slate-100 hover:border-orange-500 hover:text-orange-700 dark:hover:border-orange-400 dark:hover:text-orange-300 transition whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span
+                  className={`h-2 w-2 rounded-full shrink-0 ${
+                    getRoleRank(pin.role) >= 3
+                      ? 'bg-violet-600'
+                      : pin.role === 'Leader/SPV'
+                      ? 'bg-[#1e3a8a] dark:bg-blue-400'
+                      : 'bg-orange-600'
+                  }`}
+                />
+                <span>
+                  {pin.fullName}
+                  {pin.employeeCategory ? ` · ${pin.employeeCategory}` : ''}
+                </span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Titik lokasi muncul otomatis saat karyawan melakukan Check-In atau kirim laporan ber-GPS.
+          </span>
+        )}
+
+        <div className="hidden md:flex items-center gap-3 text-[10px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-orange-600" />
+            Lapangan
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-[#1e3a8a] dark:bg-blue-400" />
+            SPV
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full border-2 border-amber-500 bg-transparent" />
+            Sudah Check-In
+          </span>
         </div>
-      )}
+      </div>
     </section>
   );
 };

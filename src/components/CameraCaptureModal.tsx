@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Camera, Check, ImagePlus, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, Camera, Check, ImagePlus, RefreshCw, RotateCcw, Sparkles, X } from 'lucide-react';
 import { GpsPosition } from '../hooks/useGeolocation';
-import { stampCanvasWithWatermark } from '../utils/watermark';
+import {
+  CompressedPhotoResult,
+  DAILY_PHOTO_STANDARD_LIMIT,
+  stampCanvasWithWatermark,
+} from '../utils/watermark';
 
 interface CameraCaptureModalProps {
   isOpen: boolean;
@@ -10,7 +14,9 @@ interface CameraCaptureModalProps {
   activityLabel: string;
   gpsPosition: GpsPosition | null;
   allowFileUpload?: boolean;
-  onConfirm: (watermarkedDataUrl: string, capturedAtIso: string) => void;
+  /** Number of photos already uploaded today (plus staged in current form) for the active employee. */
+  existingPhotoCountToday?: number;
+  onConfirm: (watermarkedDataUrl: string, capturedAtIso: string, meta?: CompressedPhotoResult) => void;
   onClose: () => void;
 }
 
@@ -21,6 +27,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
   activityLabel,
   gpsPosition,
   allowFileUpload = false,
+  existingPhotoCountToday = 0,
   onConfirm,
   onClose,
 }) => {
@@ -34,6 +41,10 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
   const [cameraReady, setCameraReady] = useState(false);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
   const [capturedIso, setCapturedIso] = useState<string>('');
+  const [captureMeta, setCaptureMeta] = useState<CompressedPhotoResult | null>(null);
+
+  const nextPhotoNumberToday = Math.max(1, Math.floor(existingPhotoCountToday) + 1);
+  const willUseExtraCompression = nextPhotoNumberToday > DAILY_PHOTO_STANDARD_LIMIT;
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -77,6 +88,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
     if (!isOpen) {
       stopStream();
       setPreviewDataUrl(null);
+      setCaptureMeta(null);
       setCameraError('');
       return;
     }
@@ -90,19 +102,21 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
 
   const stampImageOnCanvas = useCallback(
     (source: HTMLVideoElement | HTMLImageElement, srcWidth: number, srcHeight: number) => {
-      const { dataUrl, capturedAt } = stampCanvasWithWatermark(
+      const result = stampCanvasWithWatermark(
         source,
         srcWidth,
         srcHeight,
         userName,
         activityLabel,
-        gpsPosition
+        gpsPosition,
+        { photoNumberToday: nextPhotoNumberToday }
       );
-      setCapturedIso(capturedAt);
-      setPreviewDataUrl(dataUrl);
+      setCapturedIso(result.capturedAt);
+      setPreviewDataUrl(result.dataUrl);
+      setCaptureMeta(result);
       stopStream();
     },
-    [gpsPosition, userName, activityLabel, stopStream]
+    [gpsPosition, userName, activityLabel, nextPhotoNumberToday, stopStream]
   );
 
   const handleLiveCapture = () => {
@@ -137,8 +151,8 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
       <div className="flex w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 text-white shadow-2xl">
         {/* Top bar */}
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-          <div>
-            <h3 className="text-sm sm:text-base font-bold text-white">{title}</h3>
+          <div className="min-w-0 pr-2">
+            <h3 className="text-sm sm:text-base font-bold text-white truncate">{title}</h3>
             <p className="text-xs text-amber-400">
               {allowFileUpload
                 ? 'Kamera / Lampiran Foto · Stempel Waktu & GPS Otomatis'
@@ -148,11 +162,37 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700"
             aria-label="Tutup Kamera"
           >
             <X className="h-5 w-5" />
           </button>
+        </div>
+
+        {/* Tiered Compression Info Banner */}
+        <div
+          className={`flex items-start gap-2 border-b px-4 py-2 text-[11px] sm:text-xs font-semibold ${
+            willUseExtraCompression
+              ? 'border-amber-500/60 bg-amber-950/90 text-amber-200'
+              : 'border-slate-800 bg-slate-950/80 text-slate-300'
+          }`}
+        >
+          {willUseExtraCompression ? (
+            <>
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>
+                <strong className="text-amber-300">Kompresi Ekstra Aktif (Foto ke-{nextPhotoNumberToday} hari ini):</strong>{' '}
+                Batas 16 foto/hari terlampaui — resolusi maks 600px &amp; target ~20–35 KB untuk menghemat ruang penyimpanan.
+              </span>
+            </>
+          ) : (
+            <>
+              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <span>
+                Kompresi hemat otomatis (Foto ke-{nextPhotoNumberToday} dari {DAILY_PHOTO_STANDARD_LIMIT} kuota harian standar · maks 720px, ~35–60 KB).
+              </span>
+            </>
+          )}
         </div>
 
         {/* Viewport */}
@@ -180,6 +220,25 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
                 </div>
               )}
             </>
+          )}
+
+          {previewDataUrl && captureMeta && (
+            <div className="absolute bottom-2 left-2 right-2 flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-slate-950/85 px-2.5 py-1.5 text-[11px] font-mono text-slate-100 border border-slate-700/80">
+              <span>
+                {captureMeta.sizeKb} KB · {captureMeta.width}×{captureMeta.height}px · Q{Math.round(captureMeta.quality * 100)}
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 font-sans text-[10px] font-extrabold ${
+                  captureMeta.tier === 'extra'
+                    ? 'bg-amber-500/25 text-amber-300 border border-amber-400/50'
+                    : 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                }`}
+              >
+                {captureMeta.tier === 'extra'
+                  ? `Kompresi Ekstra (#${captureMeta.photoNumberToday})`
+                  : `Mode Hemat (#${captureMeta.photoNumberToday})`}
+              </span>
+            </div>
           )}
         </div>
 
@@ -210,7 +269,10 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
             <div className="flex items-center gap-3">
               <button
                 type="button"
-                onClick={() => setPreviewDataUrl(null)}
+                onClick={() => {
+                  setPreviewDataUrl(null);
+                  setCaptureMeta(null);
+                }}
                 className="flex flex-1 min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-600 bg-slate-800 px-4 py-2.5 text-sm font-bold text-white hover:bg-slate-700"
               >
                 <RotateCcw className="h-4 w-4" />
@@ -218,7 +280,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onConfirm(previewDataUrl, capturedIso)}
+                onClick={() => onConfirm(previewDataUrl, capturedIso, captureMeta || undefined)}
                 className="flex flex-1 min-h-[48px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-orange-700"
               >
                 <Check className="h-4 w-4" />

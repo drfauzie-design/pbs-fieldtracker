@@ -803,6 +803,7 @@ export interface MyTodayResponse {
     totalRemaining: number;
   };
   targets: TargetsProgress;
+  todayUploadedPhotoCount?: number;
 }
 
 export interface LeaderTeamMember {
@@ -970,6 +971,18 @@ export interface MonitoringEmployeeSummaryRow {
   latestActivityAt: string | null;
 }
 
+export interface StorageUsageStatus {
+  usedBytes: number;
+  usedMb: number;
+  quotaMb: number;
+  usagePct: number;
+  totalPhotos: number;
+  source: 'storage_bucket' | 'db_estimate';
+  warningThresholdPct: number;
+  criticalThresholdPct: number;
+  status: 'normal' | 'warning' | 'critical';
+}
+
 export interface AdminMonitoringResponse {
   scopeDescription?: string;
   missingScope?: boolean;
@@ -981,6 +994,7 @@ export interface AdminMonitoringResponse {
   scopeSubAreas?: SubArea[];
   areaSummary?: AreaRecapSummaryItem[];
   storeSummary?: StoreRecapSummaryItem[];
+  storageStatus?: StorageUsageStatus;
   summary: {
     checkedInToday: number;
     totalFieldUsers: number;

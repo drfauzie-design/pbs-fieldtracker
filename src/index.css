@@ -495,6 +495,76 @@ html.dark .sell-out-dark-card .sell-out-dot {
   color: #34d399 !important;
 }
 
+/* ===== Storage Usage & Threshold Reminder Banners (Light & Dark Contrast Safe) ===== */
+.storage-banner-warning {
+  background-color: #fffbeb !important;
+  border-color: #d97706 !important;
+  color: #78350f !important;
+}
+
+.storage-banner-warning .storage-banner-title {
+  color: #78350f !important;
+}
+
+.storage-banner-warning .storage-banner-sub {
+  color: #92400e !important;
+}
+
+.storage-banner-warning .storage-banner-icon {
+  color: #d97706 !important;
+}
+
+html.dark .storage-banner-warning {
+  background-color: #2b1d05 !important;
+  border-color: #f59e0b !important;
+  color: #fef3c7 !important;
+}
+
+html.dark .storage-banner-warning .storage-banner-title {
+  color: #fef08a !important;
+}
+
+html.dark .storage-banner-warning .storage-banner-sub {
+  color: #fde68a !important;
+}
+
+html.dark .storage-banner-warning .storage-banner-icon {
+  color: #fbbf24 !important;
+}
+
+.storage-banner-critical,
+html.dark .storage-banner-critical {
+  background-color: #7f1d1d !important;
+  border-color: #ef4444 !important;
+  color: #ffffff !important;
+}
+
+.storage-banner-critical .storage-banner-title,
+html.dark .storage-banner-critical .storage-banner-title {
+  color: #ffffff !important;
+}
+
+.storage-banner-critical .storage-banner-sub,
+html.dark .storage-banner-critical .storage-banner-sub {
+  color: #fecaca !important;
+}
+
+.storage-banner-critical .storage-banner-icon,
+html.dark .storage-banner-critical .storage-banner-icon {
+  color: #fde047 !important;
+}
+
+html.dark .compression-extra-banner {
+  background-color: #2b1d05 !important;
+  border-color: #f59e0b !important;
+  color: #fef08a !important;
+}
+
+html.dark .compression-extra-banner svg {
+  color: #fbbf24 !important;
+}
+
+
 
 
 

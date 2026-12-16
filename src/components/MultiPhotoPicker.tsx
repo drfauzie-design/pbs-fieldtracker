@@ -1,14 +1,21 @@
 import React, { useRef, useState } from 'react';
-import { Camera, ImagePlus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Camera, ImagePlus, Trash2 } from 'lucide-react';
 import { GpsPosition } from '../hooks/useGeolocation';
 import { LightboxPhoto } from '../types';
-import { stampImageFileWithWatermark } from '../utils/watermark';
+import {
+  CompressedPhotoResult,
+  DAILY_PHOTO_STANDARD_LIMIT,
+  stampImageFileWithWatermark,
+} from '../utils/watermark';
 
 export interface StagedPhoto {
   dataUrl: string;
   capturedAt: string;
   existingFilename?: string;
   existingId?: number;
+  sizeKb?: number;
+  compressionTier?: 'standard' | 'extra';
+  photoNumberToday?: number;
 }
 
 interface MultiPhotoPickerProps {
@@ -20,6 +27,9 @@ interface MultiPhotoPickerProps {
   userName: string;
   activityLabel: string;
   gpsPosition: GpsPosition | null;
+  /** Number of photos already uploaded today by the active employee (excluding newly staged photos in this picker). */
+  existingPhotoCountToday?: number;
+  onExtraCompressionTriggered?: (firstExtraPhotoNumber: number, lastSizeKb: number) => void;
   onOpenCamera: () => void;
   onOpenPhoto?: (photo: LightboxPhoto) => void;
 }
@@ -33,11 +43,18 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
   userName,
   activityLabel,
   gpsPosition,
+  existingPhotoCountToday = 0,
+  onExtraCompressionTriggered,
   onOpenCamera,
   onOpenPhoto,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [processing, setProcessing] = useState(false);
+
+  const newlyStagedCount = photos.filter((p) => !p.existingFilename).length;
+  const currentEffectiveTotalToday = Math.max(0, Math.floor(existingPhotoCountToday)) + newlyStagedCount;
+  const hasExtraCompressedStaged = photos.some((p) => p.compressionTier === 'extra');
+  const nextWillBeExtra = currentEffectiveTotalToday >= DAILY_PHOTO_STANDARD_LIMIT;
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -51,16 +68,35 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
     setProcessing(true);
     try {
       const stamped: StagedPhoto[] = [];
-      for (const file of chosen) {
-        const res = await stampImageFileWithWatermark(
+      let firstExtraNum: number | null = null;
+      let lastExtraKb = 0;
+
+      for (let i = 0; i < chosen.length; i++) {
+        const file = chosen[i];
+        const photoNumberToday = currentEffectiveTotalToday + i + 1;
+        const res: CompressedPhotoResult = await stampImageFileWithWatermark(
           file,
           userName,
           activityLabel,
-          gpsPosition
+          gpsPosition,
+          { photoNumberToday }
         );
-        stamped.push(res);
+        if (res.tier === 'extra') {
+          if (firstExtraNum === null) firstExtraNum = res.photoNumberToday;
+          lastExtraKb = res.sizeKb;
+        }
+        stamped.push({
+          dataUrl: res.dataUrl,
+          capturedAt: res.capturedAt,
+          sizeKb: res.sizeKb,
+          compressionTier: res.tier,
+          photoNumberToday: res.photoNumberToday,
+        });
       }
       onChange([...photos, ...stamped]);
+      if (firstExtraNum !== null) {
+        onExtraCompressionTriggered?.(firstExtraNum, lastExtraKb);
+      }
     } catch {
       // Ignore invalid image file
     } finally {
@@ -80,6 +116,18 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
         {helperText && <span className="text-xs text-slate-600">{helperText}</span>}
       </div>
 
+      {/* Extra Compression Notice when employee exceeds 16 photos/day */}
+      {(nextWillBeExtra || hasExtraCompressedStaged) && (
+        <div className="compression-extra-banner flex items-start gap-2 rounded-xl border border-amber-500 bg-amber-50 px-3 py-2 text-[11px] sm:text-xs font-semibold text-amber-950">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <span>
+            {hasExtraCompressedStaged
+              ? `Kompresi ekstra aktif untuk foto ke-${DAILY_PHOTO_STANDARD_LIMIT + 1}+ hari ini (maks 600px, ~20–35 KB) agar kuota penyimpanan tetap hemat.`
+              : `Anda sudah mencapai ${currentEffectiveTotalToday} foto hari ini. Foto berikutnya (ke-${currentEffectiveTotalToday + 1}+) akan otomatis dikompresi ekstra (maks 600px, ~20–35 KB).`}
+          </span>
+        </div>
+      )}
+
       {photos.length > 0 && (
         <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
           {photos.map((p, idx) => (
@@ -93,7 +141,7 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
                   onOpenPhoto?.({
                     url: p.dataUrl,
                     title: `${userName} · ${activityLabel}`,
-                    subtitle: `Foto #${idx + 1}`,
+                    subtitle: `Foto #${idx + 1}${p.sizeKb ? ` · ${p.sizeKb} KB` : ''}`,
                     lat: gpsPosition?.lat,
                     lng: gpsPosition?.lng,
                   })
@@ -106,6 +154,17 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
                   className="h-full w-full object-cover"
                 />
               </button>
+              {typeof p.sizeKb === 'number' && p.sizeKb > 0 && (
+                <span
+                  className={`pointer-events-none absolute bottom-1 left-1 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold shadow-xs ${
+                    p.compressionTier === 'extra'
+                      ? 'bg-amber-600/95 text-white'
+                      : 'bg-slate-950/85 text-slate-100'
+                  }`}
+                >
+                  {p.sizeKb} KB{p.compressionTier === 'extra' ? ' · Ekstra' : ''}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => onChange(photos.filter((_, i) => i !== idx))}
@@ -145,7 +204,7 @@ export const MultiPhotoPicker: React.FC<MultiPhotoPickerProps> = ({
             className="flex w-full min-w-0 max-w-full min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60 transition"
           >
             <ImagePlus className="h-4 w-4 shrink-0 text-slate-700" />
-            <span className="truncate">{processing ? 'Memberi Stempel...' : 'Upload Multi-Foto (File)'}</span>
+            <span className="truncate">{processing ? 'Mengompresi & Stempel...' : 'Upload Multi-Foto (File)'}</span>
           </button>
         </div>
       )}

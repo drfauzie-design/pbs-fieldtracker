@@ -32,6 +32,7 @@ import {
   formatTimeWIB,
   getTodayDateKeyJakarta,
 } from '../utils/format';
+import { countTodayUploadedPhotos } from '../utils/watermark';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { StagedPhoto } from './MultiPhotoPicker';
 
@@ -950,9 +951,22 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
         activityLabel={`Kolektor: ${selectedInvoice?.invoiceNumber || 'Penagihan'}`}
         gpsPosition={gpsPosition}
         allowFileUpload={true}
-        onConfirm={(dataUrl, capturedAt) => {
+        existingPhotoCountToday={countTodayUploadedPhotos(todayData)}
+        onConfirm={(dataUrl, capturedAt, meta) => {
           setCameraOpen(false);
-          setProofPhoto({ dataUrl, capturedAt });
+          setProofPhoto({
+            dataUrl,
+            capturedAt,
+            sizeKb: meta?.sizeKb,
+            compressionTier: meta?.tier,
+            photoNumberToday: meta?.photoNumberToday,
+          });
+          if (meta?.tier === 'extra') {
+            onFeedback({
+              type: 'ok',
+              text: `Foto ke-${meta.photoNumberToday} hari ini melebihi batas 16 foto/hari — kompresi ekstra otomatis diterapkan (${meta.sizeKb} KB, maks 600px).`,
+            });
+          }
         }}
         onClose={() => setCameraOpen(false)}
       />

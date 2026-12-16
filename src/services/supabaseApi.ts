@@ -4,6 +4,8 @@ import {
   getJakartaDateKey,
   uploadDataUrlToStorage,
   uploadDataUrlWithPublicUrl,
+  deletePhotoObjectsFromStorage,
+  getActivePhotoStorageProvider,
   resolveStorageUrl,
   gramsToKg,
   gramsToTons,
@@ -18,6 +20,270 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+async function removeStoragePhotoPaths(supabase: any, rawValues: unknown[]): Promise<number> {
+  const res = await deletePhotoObjectsFromStorage(supabase, rawValues);
+  return Math.max(res.supabaseRemovedCount, res.r2RemovedCount, res.attemptedCount);
+}
+
+function collectPhotosJsonPaths(photosJson: unknown): string[] {
+  const arr = safeJsonParse<any[]>(photosJson, []);
+  if (!Array.isArray(arr)) return [];
+  const out: string[] = [];
+  for (const ph of arr) {
+    if (typeof ph === 'string') {
+      out.push(ph);
+    } else if (ph && typeof ph === 'object') {
+      if (ph.photoFilename) out.push(String(ph.photoFilename));
+      if (ph.filename) out.push(String(ph.filename));
+      if (ph.photoUrl) out.push(String(ph.photoUrl));
+    }
+  }
+  return out;
+}
+
+const DEFAULT_STORAGE_QUOTA_MB = 1000;
+const STORAGE_WARNING_THRESHOLD_PCT = 75;
+const STORAGE_CRITICAL_THRESHOLD_PCT = 90;
+const FALLBACK_ESTIMATE_BYTES_PER_PHOTO = 52 * 1024;
+const PHOTO_STORAGE_FOLDERS = [
+  '',
+  'visit-photos',
+  'daily-photos',
+  'sales-rep-photos',
+  'collection-photos',
+  'absence-photos',
+  'attachments',
+  'spreading-photos',
+  'noo-photos',
+  'branding',
+];
+
+function parseStorageQuotaMb(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_STORAGE_QUOTA_MB;
+  return Math.max(50, Math.min(102400, Math.round(n)));
+}
+
+async function computeStorageUsageStatus(
+  supabase: any,
+  rawQuotaValue: unknown
+): Promise<{
+  usedBytes: number;
+  usedMb: number;
+  quotaMb: number;
+  usagePct: number;
+  totalPhotos: number;
+  source: 'storage_bucket' | 'db_estimate';
+  warningThresholdPct: number;
+  criticalThresholdPct: number;
+  status: 'normal' | 'warning' | 'critical';
+}> {
+  const quotaMb = parseStorageQuotaMb(rawQuotaValue);
+
+  // 1. Inspect Supabase Storage 'photos' bucket across all known folders for actual file sizes
+  let bucketBytes = 0;
+  let bucketFiles = 0;
+
+  try {
+    const folderResults = await Promise.all(
+      PHOTO_STORAGE_FOLDERS.map(async (folder) => {
+        let folderBytes = 0;
+        let folderCount = 0;
+        let offset = 0;
+        const pageSize = 1000;
+        for (let page = 0; page < 5; page++) {
+          const { data, error } = await supabase.storage
+            .from('photos')
+            .list(folder, { limit: pageSize, offset });
+          if (error || !Array.isArray(data) || data.length === 0) break;
+          for (const entry of data) {
+            // Folders have no id/metadata.size; only count real file objects
+            const sizeVal = Number(entry?.metadata?.size ?? 0);
+            const isFile = Boolean(entry?.id) || sizeVal > 0 || (entry?.name && /\.[a-z0-9]{2,5}$/i.test(entry.name));
+            if (isFile) {
+              folderCount += 1;
+              folderBytes += Number.isFinite(sizeVal) && sizeVal > 0 ? sizeVal : FALLBACK_ESTIMATE_BYTES_PER_PHOTO;
+            }
+          }
+          if (data.length < pageSize) break;
+          offset += pageSize;
+        }
+        return { folderBytes, folderCount };
+      })
+    );
+    for (const r of folderResults) {
+      bucketBytes += r.folderBytes;
+      bucketFiles += r.folderCount;
+    }
+  } catch {
+    // Fall through to DB reference estimation below
+  }
+
+  // 2. Fallback / R2-aware accounting: count photo references across DB tables when Storage listing
+  // returns 0 OR when Cloudflare R2 is active (so R2-hosted photos are counted in storage alerts too).
+  let usedBytes = bucketBytes;
+  let totalPhotos = bucketFiles;
+  let source: 'storage_bucket' | 'db_estimate' = 'storage_bucket';
+  const usingR2 = getActivePhotoStorageProvider() === 'r2';
+
+  if (bucketFiles === 0 || usingR2) {
+    try {
+      const queries: PromiseLike<any>[] = [
+        supabase.from('attendance_visits').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+        supabase.from('daily_report_photos').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+        supabase.from('sales_rep_reports').select('photos_json').not('photos_json', 'is', null),
+        supabase.from('collection_reports').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+        supabase.from('absence_reports').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+        supabase.from('report_attachments').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+        supabase.from('noo_outlets').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+        supabase.from('spreading_customers').select('id', { count: 'exact', head: true }).not('photo_filename', 'is', null).neq('photo_filename', ''),
+      ];
+      const [vRes, drpRes, srRes, colRes, absRes, attRes, nooRes, spRes] = await Promise.all(queries);
+      let dbPhotoCount =
+        Number(vRes?.count || 0) +
+        Number(drpRes?.count || 0) +
+        Number(colRes?.count || 0) +
+        Number(absRes?.count || 0) +
+        Number(attRes?.count || 0) +
+        Number(nooRes?.count || 0) +
+        Number(spRes?.count || 0);
+
+      for (const sr of srRes?.data || []) {
+        const parsed = safeJsonParse<any[]>(sr?.photos_json, []);
+        if (Array.isArray(parsed)) {
+          dbPhotoCount += parsed.filter((p) =>
+            typeof p === 'string'
+              ? Boolean(p.trim())
+              : Boolean(p?.photoFilename || p?.filename || p?.photoUrl)
+          ).length;
+        }
+      }
+
+      if (dbPhotoCount > totalPhotos) {
+        const extraPhotos = dbPhotoCount - totalPhotos;
+        totalPhotos = dbPhotoCount;
+        usedBytes = bucketBytes + extraPhotos * FALLBACK_ESTIMATE_BYTES_PER_PHOTO;
+        source = 'db_estimate';
+      }
+    } catch {
+      // Keep current counts safely
+    }
+  }
+
+  const usedMb = Math.round((usedBytes / (1024 * 1024)) * 100) / 100;
+  const quotaBytes = quotaMb * 1024 * 1024;
+  const usagePct = quotaBytes > 0 ? Math.min(999, Math.round((usedBytes / quotaBytes) * 1000) / 10) : 0;
+  const status: 'normal' | 'warning' | 'critical' =
+    usagePct >= STORAGE_CRITICAL_THRESHOLD_PCT
+      ? 'critical'
+      : usagePct >= STORAGE_WARNING_THRESHOLD_PCT
+      ? 'warning'
+      : 'normal';
+
+  return {
+    usedBytes,
+    usedMb,
+    quotaMb,
+    usagePct,
+    totalPhotos,
+    source,
+    warningThresholdPct: STORAGE_WARNING_THRESHOLD_PCT,
+    criticalThresholdPct: STORAGE_CRITICAL_THRESHOLD_PCT,
+    status,
+  };
+}
+
+async function countUserTodayUploadedPhotos(
+  supabase: any,
+  userId: number,
+  todayKey: string
+): Promise<number> {
+  try {
+    const queries: PromiseLike<any>[] = [
+      supabase
+        .from('attendance_visits')
+        .select('id, photo_filename, photo_url')
+        .eq('user_id', userId)
+        .eq('date_key', todayKey),
+      supabase
+        .from('daily_reports')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('date_key', todayKey),
+      supabase
+        .from('sales_rep_reports')
+        .select('photos_json')
+        .eq('user_id', userId)
+        .eq('date_key', todayKey),
+      supabase
+        .from('collection_reports')
+        .select('id, photo_filename')
+        .eq('user_id', userId)
+        .eq('date_key', todayKey),
+      supabase
+        .from('absence_reports')
+        .select('id, photo_filename')
+        .eq('user_id', userId)
+        .eq('date_key', todayKey),
+      supabase
+        .from('spreading_customers')
+        .select('id, photo_filename, photo_url, created_at')
+        .eq('created_by', userId),
+    ];
+
+    const [vRes, drRes, srRes, colRes, absRes, spRes] = await Promise.all(queries);
+    let total = 0;
+
+    for (const v of vRes?.data || []) {
+      if (String(v.photo_filename || v.photo_url || '').trim()) total += 1;
+    }
+
+    const dailyIds = (drRes?.data || []).map((d: any) => Number(d.id)).filter(Boolean);
+    if (dailyIds.length > 0) {
+      const { data: drPhotos } = await supabase
+        .from('daily_report_photos')
+        .select('id, photo_filename')
+        .in('report_id', dailyIds);
+      for (const p of drPhotos || []) {
+        if (String(p.photo_filename || '').trim()) total += 1;
+      }
+    }
+
+    for (const sr of srRes?.data || []) {
+      const parsed = safeJsonParse<any[]>(sr.photos_json, []);
+      if (Array.isArray(parsed)) {
+        total += parsed.filter((p) =>
+          typeof p === 'string'
+            ? Boolean(p.trim())
+            : Boolean(p?.photoFilename || p?.filename || p?.photoUrl)
+        ).length;
+      }
+    }
+
+    for (const cr of colRes?.data || []) {
+      if (String(cr.photo_filename || '').trim()) total += 1;
+    }
+
+    for (const ar of absRes?.data || []) {
+      if (String(ar.photo_filename || '').trim()) total += 1;
+    }
+
+    for (const sp of spRes?.data || []) {
+      if (
+        sp.created_at &&
+        getJakartaDateKey(sp.created_at) === todayKey &&
+        String(sp.photo_filename || sp.photo_url || '').trim()
+      ) {
+        total += 1;
+      }
+    }
+
+    return total;
+  } catch {
+    return 0;
   }
 }
 
@@ -1264,11 +1530,14 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/branding/logo' && method === 'GET') {
     const { data } = await supabase.from('app_settings').select('key, value').in('key', ['company_logo_filename', 'company_logo_updated_at']);
     const map = new Map((data || []).map((r: any) => [r.key, r.value]));
-    const filename = map.get('company_logo_filename') || '';
+    const filename = String(map.get('company_logo_filename') || '').trim();
     const stamp = map.get('company_logo_updated_at') || '';
     if (filename) {
-      const logoUrl = resolveStorageUrl(`branding/${filename}`);
-      return { hasCustomLogo: true, logoUrl: `${logoUrl}?v=${stamp}` } as T;
+      const logoUrl = /^https?:\/\//i.test(filename)
+        ? filename
+        : resolveStorageUrl(filename.includes('/') ? filename : `branding/${filename}`);
+      const sep = logoUrl.includes('?') ? '&' : '?';
+      return { hasCustomLogo: true, logoUrl: stamp ? `${logoUrl}${sep}v=${stamp}` : logoUrl } as T;
     }
     return { hasCustomLogo: false, logoUrl: null } as T;
   }
@@ -1277,21 +1546,56 @@ export async function handleSupabaseApiRequest<T>(
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
     const { dataUrl } = bodyObj || {};
-    const storagePath = await uploadDataUrlToStorage(dataUrl, 'branding');
-    const filename = storagePath.replace('branding/', '');
+    const { data: prevSetting } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'company_logo_filename')
+      .maybeSingle();
+    const prevFilename = String(prevSetting?.value || '').trim();
+
+    const uploaded = await uploadDataUrlWithPublicUrl(dataUrl, 'branding');
+    const storedValue =
+      uploaded.provider === 'r2'
+        ? uploaded.publicUrl
+        : uploaded.storagePath.replace(/^branding\//, '');
     const stamp = String(Date.now());
 
     await supabase.from('app_settings').upsert([
-      { key: 'company_logo_filename', value: filename },
+      { key: 'company_logo_filename', value: storedValue },
       { key: 'company_logo_updated_at', value: stamp },
     ]);
-    const logoUrl = resolveStorageUrl(storagePath);
-    return { hasCustomLogo: true, logoUrl: `${logoUrl}?v=${stamp}` } as T;
+
+    if (prevFilename && prevFilename !== storedValue) {
+      const prevPath = /^https?:\/\//i.test(prevFilename)
+        ? prevFilename
+        : prevFilename.includes('/')
+        ? prevFilename
+        : `branding/${prevFilename}`;
+      await removeStoragePhotoPaths(supabase, [prevPath]);
+    }
+
+    const logoUrl = uploaded.publicUrl || resolveStorageUrl(uploaded.storagePath);
+    const sep = logoUrl.includes('?') ? '&' : '?';
+    return { hasCustomLogo: true, logoUrl: `${logoUrl}${sep}v=${stamp}` } as T;
   }
 
   if (pathname === '/api/admin/branding/logo' && method === 'DELETE') {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
+    const { data: prevSetting } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'company_logo_filename')
+      .maybeSingle();
+    const prevFilename = String(prevSetting?.value || '').trim();
+    if (prevFilename) {
+      const prevPath = /^https?:\/\//i.test(prevFilename)
+        ? prevFilename
+        : prevFilename.includes('/')
+        ? prevFilename
+        : `branding/${prevFilename}`;
+      await removeStoragePhotoPaths(supabase, [prevPath]);
+    }
     await supabase.from('app_settings').upsert([
       { key: 'company_logo_filename', value: '' },
       { key: 'company_logo_updated_at', value: '' },
@@ -1537,10 +1841,11 @@ export async function handleSupabaseApiRequest<T>(
       const photos = (Array.isArray(parsedPhotos) ? parsedPhotos : [])
         .map((ph: any) => {
           const fn = typeof ph === 'string' ? ph : ph?.photoFilename || ph?.filename || ph?.photo_filename || '';
-          const url = fn ? resolveStorageUrl(fn) : ph?.photoUrl || '';
+          const explicitUrl = typeof ph === 'object' ? String(ph?.photoUrl || ph?.photo_url || '').trim() : '';
+          const url = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : fn ? resolveStorageUrl(fn) : explicitUrl;
           if (!url) return null;
           return {
-            photoFilename: fn,
+            photoFilename: fn || url,
             photoUrl: url,
             capturedAt: (typeof ph === 'object' && ph?.capturedAt) || sr.reported_at || '',
           };
@@ -1769,6 +2074,32 @@ export async function handleSupabaseApiRequest<T>(
       };
     }
 
+    const isViewingOnlyToday = !allTimeParam && rangeStart === todayKey && rangeEnd === todayKey;
+    let todayUploadedPhotoCount = 0;
+    if (isViewingOnlyToday) {
+      for (const v of visits) {
+        if (v.photoUrl || v.photoFilename) todayUploadedPhotoCount += 1;
+      }
+      for (const dr of dailyReports) {
+        todayUploadedPhotoCount += Array.isArray(dr.photos)
+          ? dr.photos.filter((p: any) => p?.photoUrl || p?.photoFilename).length
+          : 0;
+      }
+      for (const sr of salesRepReports) {
+        todayUploadedPhotoCount += Array.isArray(sr.photos)
+          ? sr.photos.filter((p: any) => p?.photoUrl || p?.photoFilename).length
+          : 0;
+      }
+      for (const cr of collectionReports) {
+        if (cr.photoUrl || cr.photoFilename) todayUploadedPhotoCount += 1;
+      }
+      for (const ar of absenceReports) {
+        if (ar.photoUrl || ar.photoFilename) todayUploadedPhotoCount += 1;
+      }
+    } else {
+      todayUploadedPhotoCount = await countUserTodayUploadedPhotos(supabase, Number(user.id), todayKey);
+    }
+
     return {
       dateKey: todayKey,
       visits,
@@ -1805,6 +2136,7 @@ export async function handleSupabaseApiRequest<T>(
         globalTarget,
         specificTargets,
       },
+      todayUploadedPhotoCount,
     } as T;
   }
 
@@ -3073,9 +3405,11 @@ export async function handleSupabaseApiRequest<T>(
       const photos = rawPhotos
         .map((ph: any) => {
           const fn = typeof ph === 'string' ? ph : ph?.photoFilename || ph?.filename || '';
+          const explicitUrl = typeof ph === 'object' ? String(ph?.photoUrl || ph?.photo_url || '').trim() : '';
+          const resolvedUrl = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : resolveStorageUrl(fn);
           return {
-            photoFilename: fn,
-            photoUrl: resolveStorageUrl(fn),
+            photoFilename: fn || resolvedUrl,
+            photoUrl: resolvedUrl,
             capturedAt: (typeof ph === 'object' && ph?.capturedAt) || sr.reported_at,
           };
         })
@@ -3469,11 +3803,13 @@ export async function handleSupabaseApiRequest<T>(
     }));
 
     const scopeLeaders = scopedUsers.filter((u) => getRoleRank(u.role) >= 2 && u.role !== 'Super Admin');
+    const storageStatus = await computeStorageUsageStatus(supabase, settingsMap.get('storage_quota_mb'));
 
     return {
       scopeDescription,
       sortBy,
       periodDays,
+      storageStatus,
       summary: {
         checkedInToday: checkedInTodayCount,
         totalFieldUsers: filteredScopedUsers.length,
@@ -3542,50 +3878,347 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/admin/monitoring/purge' && (method === 'POST' || method === 'DELETE')) {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
-    const { startDate, endDate, userId } = bodyObj || {};
+    const { startDate, endDate, userId, mode } = bodyObj || {};
     if (!startDate || !endDate) throw new ApiError('Rentang tanggal wajib ditentukan.', 400);
-
-    let attQuery = supabase.from('attendance_visits').delete().gte('date_key', startDate).lte('date_key', endDate);
-    let dailyQuery = supabase.from('daily_reports').delete().gte('date_key', startDate).lte('date_key', endDate);
-    let srQuery = supabase.from('sales_rep_reports').delete().gte('date_key', startDate).lte('date_key', endDate);
-    let colQuery = supabase.from('collection_reports').delete().gte('date_key', startDate).lte('date_key', endDate);
-    let absQuery = supabase.from('absence_reports').delete().gte('date_key', startDate).lte('date_key', endDate);
-
-    if (userId) {
-      const uid = Number(userId);
-      attQuery = attQuery.eq('user_id', uid);
-      dailyQuery = dailyQuery.eq('user_id', uid);
-      srQuery = srQuery.eq('user_id', uid);
-      colQuery = colQuery.eq('user_id', uid);
-      absQuery = absQuery.eq('user_id', uid);
+    const purgeMode: 'photos_only' | 'all' = mode === 'photos_only' ? 'photos_only' : 'all';
+    const uid = userId ? Number(userId) : null;
+    if (userId && (!Number.isInteger(uid) || (uid ?? 0) <= 0)) {
+      throw new ApiError('Filter karyawan tidak valid.', 400);
     }
 
-    const [aRes, dRes, srRes, cRes, abRes] = await Promise.all([
-      attQuery.select('id, photo_filename'),
-      dailyQuery.select('id'),
-      srQuery.select('id'),
-      colQuery.select('id, photo_filename'),
-      absQuery.select('id, photo_filename'),
+    let attSelect = supabase
+      .from('attendance_visits')
+      .select('id, photo_filename, photo_url')
+      .gte('date_key', startDate)
+      .lte('date_key', endDate);
+    let dailySelect = supabase
+      .from('daily_reports')
+      .select('id, daily_report_photos(id, photo_filename)')
+      .gte('date_key', startDate)
+      .lte('date_key', endDate);
+    let srSelect = supabase
+      .from('sales_rep_reports')
+      .select('id, photos_json')
+      .gte('date_key', startDate)
+      .lte('date_key', endDate);
+    let colSelect = supabase
+      .from('collection_reports')
+      .select('id, photo_filename')
+      .gte('date_key', startDate)
+      .lte('date_key', endDate);
+    let absSelect = supabase
+      .from('absence_reports')
+      .select('id, photo_filename')
+      .gte('date_key', startDate)
+      .lte('date_key', endDate);
+
+    if (uid) {
+      attSelect = attSelect.eq('user_id', uid);
+      dailySelect = dailySelect.eq('user_id', uid);
+      srSelect = srSelect.eq('user_id', uid);
+      colSelect = colSelect.eq('user_id', uid);
+      absSelect = absSelect.eq('user_id', uid);
+    }
+
+    let [aRes, dRes, srRes, cRes, abRes] = await Promise.all([
+      attSelect,
+      dailySelect,
+      srSelect,
+      colSelect,
+      absSelect,
     ]);
 
-    const photoPaths: string[] = [];
-    for (const row of [...(aRes.data || []), ...(cRes.data || []), ...(abRes.data || [])]) {
-      if (row.photo_filename && !String(row.photo_filename).startsWith('http')) {
-        photoPaths.push(row.photo_filename);
+    if (aRes.error && /photo_url/i.test(aRes.error.message || '')) {
+      let legacyAtt = supabase
+        .from('attendance_visits')
+        .select('id, photo_filename')
+        .gte('date_key', startDate)
+        .lte('date_key', endDate);
+      if (uid) legacyAtt = legacyAtt.eq('user_id', uid);
+      aRes = await legacyAtt as any;
+    }
+
+    const attRows = aRes.data || [];
+    const dailyRows = dRes.data || [];
+    const srRows = srRes.data || [];
+    const colRows = cRes.data || [];
+    const absRows = abRes.data || [];
+
+    const attIds = attRows.map((r: any) => Number(r.id)).filter((n: number) => n > 0);
+    const dailyIds = dailyRows.map((r: any) => Number(r.id)).filter((n: number) => n > 0);
+    const srIds = srRows.map((r: any) => Number(r.id)).filter((n: number) => n > 0);
+    const colIds = colRows.map((r: any) => Number(r.id)).filter((n: number) => n > 0);
+    const absIds = absRows.map((r: any) => Number(r.id)).filter((n: number) => n > 0);
+
+    // Collect matching admin report_attachments
+    const attachmentQueries: PromiseLike<any>[] = [];
+    if (attIds.length > 0) attachmentQueries.push(supabase.from('report_attachments').select('id, photo_filename').eq('target_type', 'attendance').in('target_id', attIds));
+    if (dailyIds.length > 0) attachmentQueries.push(supabase.from('report_attachments').select('id, photo_filename').eq('target_type', 'daily_report').in('target_id', dailyIds));
+    if (srIds.length > 0) attachmentQueries.push(supabase.from('report_attachments').select('id, photo_filename').eq('target_type', 'sales_rep').in('target_id', srIds));
+    if (colIds.length > 0) attachmentQueries.push(supabase.from('report_attachments').select('id, photo_filename').eq('target_type', 'collection').in('target_id', colIds));
+    if (absIds.length > 0) attachmentQueries.push(supabase.from('report_attachments').select('id, photo_filename').eq('target_type', 'absence').in('target_id', absIds));
+    const attmtResults = await Promise.all(attachmentQueries);
+    const matchedAttachments = attmtResults.flatMap((res: any) => res?.data || []);
+    const matchedAttachmentIds = matchedAttachments.map((a: any) => Number(a.id)).filter((n: number) => n > 0);
+
+    const rawPhotoPaths: unknown[] = [];
+    let photoEntryCount = 0;
+
+    for (const row of attRows) {
+      if (row.photo_filename || row.photo_url) photoEntryCount += 1;
+      if (row.photo_filename) rawPhotoPaths.push(row.photo_filename);
+      if (row.photo_url) rawPhotoPaths.push(row.photo_url);
+    }
+    for (const row of dailyRows) {
+      const photos = Array.isArray(row.daily_report_photos) ? row.daily_report_photos : [];
+      photoEntryCount += photos.length;
+      for (const p of photos) {
+        if (p?.photo_filename) rawPhotoPaths.push(p.photo_filename);
       }
     }
-    if (photoPaths.length > 0) {
-      await supabase.storage.from('photos').remove(photoPaths).catch(() => {});
+    for (const row of srRows) {
+      const paths = collectPhotosJsonPaths(row.photos_json);
+      photoEntryCount += paths.length;
+      rawPhotoPaths.push(...paths);
+    }
+    for (const row of colRows) {
+      if (row.photo_filename) {
+        photoEntryCount += 1;
+        rawPhotoPaths.push(row.photo_filename);
+      }
+    }
+    for (const row of absRows) {
+      if (row.photo_filename) {
+        photoEntryCount += 1;
+        rawPhotoPaths.push(row.photo_filename);
+      }
+    }
+    for (const att of matchedAttachments) {
+      if (att.photo_filename) {
+        photoEntryCount += 1;
+        rawPhotoPaths.push(att.photo_filename);
+      }
     }
 
-    const deletedRecords =
-      (aRes.data?.length || 0) +
-      (dRes.data?.length || 0) +
-      (srRes.data?.length || 0) +
-      (cRes.data?.length || 0) +
-      (abRes.data?.length || 0);
+    const removedStorageCount = await removeStoragePhotoPaths(supabase, rawPhotoPaths);
+    const deletedPhotos = Math.max(removedStorageCount, photoEntryCount);
 
-    return { deletedRecords, deletedPhotos: photoPaths.length } as T;
+    if (matchedAttachmentIds.length > 0) {
+      await supabase.from('report_attachments').delete().in('id', matchedAttachmentIds);
+    }
+
+    if (purgeMode === 'photos_only') {
+      const ops: PromiseLike<any>[] = [];
+      if (attIds.length > 0) {
+        ops.push(
+          (async () => {
+            const r = await supabase
+              .from('attendance_visits')
+              .update({ photo_filename: '', photo_url: '' })
+              .in('id', attIds);
+            if (r.error && /photo_url/i.test(r.error.message || '')) {
+              await supabase.from('attendance_visits').update({ photo_filename: '' }).in('id', attIds);
+            }
+          })()
+        );
+      }
+      if (dailyIds.length > 0) {
+        ops.push(supabase.from('daily_report_photos').delete().in('report_id', dailyIds));
+      }
+      if (srIds.length > 0) {
+        ops.push(supabase.from('sales_rep_reports').update({ photos_json: '[]' }).in('id', srIds));
+      }
+      if (colIds.length > 0) {
+        ops.push(supabase.from('collection_reports').update({ photo_filename: '' }).in('id', colIds));
+      }
+      if (absIds.length > 0) {
+        ops.push(supabase.from('absence_reports').update({ photo_filename: '' }).in('id', absIds));
+      }
+      await Promise.all(ops);
+      dispatchMonitoringUpdated('monitoring_photos');
+      return {
+        mode: 'photos_only',
+        deletedRecords: 0,
+        affectedRecords: attIds.length + dailyIds.length + srIds.length + colIds.length + absIds.length,
+        deletedPhotos,
+      } as T;
+    }
+
+    // mode === 'all': delete all filtered records
+    const deleteOps: PromiseLike<any>[] = [];
+    if (attIds.length > 0) deleteOps.push(supabase.from('attendance_visits').delete().in('id', attIds));
+    if (dailyIds.length > 0) deleteOps.push(supabase.from('daily_reports').delete().in('id', dailyIds));
+    if (srIds.length > 0) deleteOps.push(supabase.from('sales_rep_reports').delete().in('id', srIds));
+    if (colIds.length > 0) deleteOps.push(supabase.from('collection_reports').delete().in('id', colIds));
+    if (absIds.length > 0) deleteOps.push(supabase.from('absence_reports').delete().in('id', absIds));
+    await Promise.all(deleteOps);
+
+    const deletedRecords =
+      attIds.length + dailyIds.length + srIds.length + colIds.length + absIds.length;
+    dispatchMonitoringUpdated('monitoring_purge');
+    return { mode: 'all', deletedRecords, deletedPhotos } as T;
+  }
+
+  if (
+    (pathname === '/api/admin/monitoring/item-photo' || pathname === '/api/admin/monitoring/item') &&
+    method === 'DELETE'
+  ) {
+    const user = await verifySessionUser(authToken);
+    if (!user || user.role !== 'Super Admin') {
+      throw new ApiError('Akses ditolak. Hanya Super Admin yang dapat melakukan penghapusan ini.', 403);
+    }
+    const targetType = String(bodyObj?.targetType || '').trim();
+    const targetId = Number(bodyObj?.targetId);
+    const allowedTypes = ['attendance', 'daily_report', 'sales_rep', 'collection', 'absence'] as const;
+    if (!allowedTypes.includes(targetType as any) || !Number.isInteger(targetId) || targetId <= 0) {
+      throw new ApiError('Parameter target penghapusan tidak valid.', 400);
+    }
+    const isPhotoOnly = pathname === '/api/admin/monitoring/item-photo';
+
+    const { data: attmts } = await supabase
+      .from('report_attachments')
+      .select('id, photo_filename')
+      .eq('target_type', targetType)
+      .eq('target_id', targetId);
+    const rawPaths: unknown[] = (attmts || []).map((a: any) => a.photo_filename).filter(Boolean);
+    let photoCount = rawPaths.length;
+
+    if (targetType === 'attendance') {
+      let rowRes = await supabase
+        .from('attendance_visits')
+        .select('id, photo_filename, photo_url')
+        .eq('id', targetId)
+        .maybeSingle();
+      if (rowRes.error && /photo_url/i.test(rowRes.error.message || '')) {
+        rowRes = (await supabase
+          .from('attendance_visits')
+          .select('id, photo_filename')
+          .eq('id', targetId)
+          .maybeSingle()) as any;
+      }
+      if (!rowRes.data) throw new ApiError('Data absensi/kunjungan tidak ditemukan.', 404);
+      if (rowRes.data.photo_filename || (rowRes.data as any).photo_url) photoCount += 1;
+      if (rowRes.data.photo_filename) rawPaths.push(rowRes.data.photo_filename);
+      if ((rowRes.data as any).photo_url) rawPaths.push((rowRes.data as any).photo_url);
+
+      await removeStoragePhotoPaths(supabase, rawPaths);
+      await supabase.from('report_attachments').delete().eq('target_type', 'attendance').eq('target_id', targetId);
+
+      if (isPhotoOnly) {
+        const upd = await supabase
+          .from('attendance_visits')
+          .update({ photo_filename: '', photo_url: '' })
+          .eq('id', targetId);
+        if (upd.error && /photo_url/i.test(upd.error.message || '')) {
+          const fallbackUpd = await supabase
+            .from('attendance_visits')
+            .update({ photo_filename: '' })
+            .eq('id', targetId);
+          if (fallbackUpd.error) throw new ApiError(fallbackUpd.error.message, 400);
+        } else if (upd.error) {
+          throw new ApiError(upd.error.message, 400);
+        }
+      } else {
+        const del = await supabase.from('attendance_visits').delete().eq('id', targetId);
+        if (del.error) throw new ApiError(del.error.message, 400);
+      }
+    } else if (targetType === 'daily_report') {
+      const { data: dr } = await supabase
+        .from('daily_reports')
+        .select('id, daily_report_photos(id, photo_filename)')
+        .eq('id', targetId)
+        .maybeSingle();
+      if (!dr) throw new ApiError('Laporan harian tidak ditemukan.', 404);
+      const photos = Array.isArray((dr as any).daily_report_photos) ? (dr as any).daily_report_photos : [];
+      photoCount += photos.length;
+      for (const p of photos) {
+        if (p?.photo_filename) rawPaths.push(p.photo_filename);
+      }
+      await removeStoragePhotoPaths(supabase, rawPaths);
+      await supabase.from('report_attachments').delete().eq('target_type', 'daily_report').eq('target_id', targetId);
+
+      if (isPhotoOnly) {
+        const delPh = await supabase.from('daily_report_photos').delete().eq('report_id', targetId);
+        if (delPh.error) throw new ApiError(delPh.error.message, 400);
+      } else {
+        const del = await supabase.from('daily_reports').delete().eq('id', targetId);
+        if (del.error) throw new ApiError(del.error.message, 400);
+      }
+    } else if (targetType === 'sales_rep') {
+      const { data: sr } = await supabase
+        .from('sales_rep_reports')
+        .select('id, photos_json')
+        .eq('id', targetId)
+        .maybeSingle();
+      if (!sr) throw new ApiError('Laporan Sales Rep tidak ditemukan.', 404);
+      const paths = collectPhotosJsonPaths(sr.photos_json);
+      photoCount += paths.length;
+      rawPaths.push(...paths);
+      await removeStoragePhotoPaths(supabase, rawPaths);
+      await supabase.from('report_attachments').delete().eq('target_type', 'sales_rep').eq('target_id', targetId);
+
+      if (isPhotoOnly) {
+        const upd = await supabase
+          .from('sales_rep_reports')
+          .update({ photos_json: '[]' })
+          .eq('id', targetId);
+        if (upd.error) throw new ApiError(upd.error.message, 400);
+      } else {
+        const del = await supabase.from('sales_rep_reports').delete().eq('id', targetId);
+        if (del.error) throw new ApiError(del.error.message, 400);
+      }
+    } else if (targetType === 'collection') {
+      const { data: cr } = await supabase
+        .from('collection_reports')
+        .select('id, photo_filename')
+        .eq('id', targetId)
+        .maybeSingle();
+      if (!cr) throw new ApiError('Laporan kolektor tidak ditemukan.', 404);
+      if (cr.photo_filename) {
+        photoCount += 1;
+        rawPaths.push(cr.photo_filename);
+      }
+      await removeStoragePhotoPaths(supabase, rawPaths);
+      await supabase.from('report_attachments').delete().eq('target_type', 'collection').eq('target_id', targetId);
+
+      if (isPhotoOnly) {
+        const upd = await supabase
+          .from('collection_reports')
+          .update({ photo_filename: '' })
+          .eq('id', targetId);
+        if (upd.error) throw new ApiError(upd.error.message, 400);
+      } else {
+        const del = await supabase.from('collection_reports').delete().eq('id', targetId);
+        if (del.error) throw new ApiError(del.error.message, 400);
+      }
+    } else if (targetType === 'absence') {
+      const { data: ab } = await supabase
+        .from('absence_reports')
+        .select('id, photo_filename')
+        .eq('id', targetId)
+        .maybeSingle();
+      if (!ab) throw new ApiError('Laporan ketidakhadiran tidak ditemukan.', 404);
+      if (ab.photo_filename) {
+        photoCount += 1;
+        rawPaths.push(ab.photo_filename);
+      }
+      await removeStoragePhotoPaths(supabase, rawPaths);
+      await supabase.from('report_attachments').delete().eq('target_type', 'absence').eq('target_id', targetId);
+
+      if (isPhotoOnly) {
+        const upd = await supabase
+          .from('absence_reports')
+          .update({ photo_filename: '' })
+          .eq('id', targetId);
+        if (upd.error) throw new ApiError(upd.error.message, 400);
+      } else {
+        const del = await supabase.from('absence_reports').delete().eq('id', targetId);
+        if (del.error) throw new ApiError(del.error.message, 400);
+      }
+    }
+
+    dispatchMonitoringUpdated(isPhotoOnly ? 'monitoring_item_photo' : 'monitoring_item_delete');
+    return { ok: true, deletedPhotos: photoCount } as T;
   }
 
   if (pathname === '/api/admin/settings-targets' && method === 'GET') {
@@ -3657,6 +4290,8 @@ export async function handleSupabaseApiRequest<T>(
     }
     const categories = Array.from(catSet).sort((a, b) => a.localeCompare(b));
 
+    const storageStatus = await computeStorageUsageStatus(supabase, settingsMap.get('storage_quota_mb'));
+
     return {
       settings: {
         allowPriceAdjustment: settingsMap.get('allow_price_adjustment') === 'true',
@@ -3665,7 +4300,9 @@ export async function handleSupabaseApiRequest<T>(
         globalTargetQty: Math.max(0, Number(settingsMap.get('global_target_qty') || 0) || 0),
         globalTargetTons: Math.max(0, Number(settingsMap.get('global_target_tons') || 0) || 0),
         closingReminderDays: closingStatus.closingReminderDays,
+        storageQuotaMb: storageStatus.quotaMb,
       },
+      storageStatus,
       closingStatus,
       employeeTargets: scopedTargets,
       manageableEmployees,
@@ -4096,15 +4733,15 @@ export async function handleSupabaseApiRequest<T>(
     let firstUploadedPhotoPath = '';
     let firstUploadedPhotoUrl = '';
     for (const ph of photoQueue) {
-      const { storagePath, publicUrl } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
+      const uploaded = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
       if (!firstUploadedPhotoPath) {
-        firstUploadedPhotoPath = storagePath;
-        firstUploadedPhotoUrl = publicUrl;
+        firstUploadedPhotoPath = uploaded.storagePath;
+        firstUploadedPhotoUrl = uploaded.publicUrl;
       }
       await supabase.from('daily_report_photos').insert({
         report_id: reportData.id,
         photo_kind: ph.kind,
-        photo_filename: storagePath,
+        photo_filename: uploaded.dbFilename,
         captured_at: ph.capturedAt || reportedIso,
       });
     }
@@ -4322,18 +4959,27 @@ export async function handleSupabaseApiRequest<T>(
     const poTotalQty = enrichedPoItems.reduce((s, i) => s + Number(i.equivalentPacks || i.quantity || 0), 0);
     const poTotalAmount = enrichedPoItems.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
 
-    const uploadedPhotos: Array<{ photoFilename: string; capturedAt: string }> = [];
+    const uploadedPhotos: Array<{ photoFilename: string; photoUrl?: string; capturedAt: string }> = [];
     if (Array.isArray(photos)) {
       for (const ph of photos) {
         if (typeof ph === 'string' && ph.startsWith('data:')) {
-          const { storagePath } = await uploadDataUrlWithPublicUrl(ph, 'sales-rep-photos');
-          uploadedPhotos.push({ photoFilename: storagePath, capturedAt: reportedIso });
+          const uploaded = await uploadDataUrlWithPublicUrl(ph, 'sales-rep-photos');
+          uploadedPhotos.push({
+            photoFilename: uploaded.storagePath,
+            photoUrl: uploaded.publicUrl,
+            capturedAt: reportedIso,
+          });
         } else if (ph?.dataUrl) {
-          const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'sales-rep-photos');
-          uploadedPhotos.push({ photoFilename: storagePath, capturedAt: ph.capturedAt || reportedIso });
+          const uploaded = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'sales-rep-photos');
+          uploadedPhotos.push({
+            photoFilename: uploaded.storagePath,
+            photoUrl: uploaded.publicUrl,
+            capturedAt: ph.capturedAt || reportedIso,
+          });
         } else if (ph?.photoFilename || ph?.filename) {
           uploadedPhotos.push({
             photoFilename: ph.photoFilename || ph.filename,
+            ...(ph.photoUrl ? { photoUrl: String(ph.photoUrl) } : {}),
             capturedAt: ph.capturedAt || reportedIso,
           });
         }
@@ -4433,7 +5079,9 @@ export async function handleSupabaseApiRequest<T>(
     let savedNooOutlet: ReturnType<typeof mapNooOutletRow> | null = null;
     if (resolvedSubType === 'noo' && String(outletName || '').trim()) {
       const firstPhotoFilename = uploadedPhotos[0]?.photoFilename || '';
-      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      const firstPhotoUrl =
+        uploadedPhotos[0]?.photoUrl ||
+        (firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '');
       try {
         const upserted = await upsertNooOutletSafe(supabase, {
           outletName: String(outletName || '').trim(),
@@ -4568,7 +5216,7 @@ export async function handleSupabaseApiRequest<T>(
     const rawPhoto = photoBase64 || photoDataUrl || '';
     if (rawPhoto && String(rawPhoto).startsWith('data:')) {
       const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'collection-photos');
-      filename = uploaded.storagePath;
+      filename = uploaded.dbFilename;
     }
 
     const { data, error } = await supabase.from('collection_reports').insert({
@@ -4643,7 +5291,7 @@ export async function handleSupabaseApiRequest<T>(
     const rawPhoto = photoBase64 || photoDataUrl || '';
     if (rawPhoto && String(rawPhoto).startsWith('data:')) {
       const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'absence-photos');
-      filename = uploaded.storagePath;
+      filename = uploaded.dbFilename;
     }
 
     const { data, error } = await supabase.from('absence_reports').insert({
@@ -4849,10 +5497,18 @@ export async function handleSupabaseApiRequest<T>(
     }
     if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
 
-    // Sync photos: keep existing retained filenames, upload new dataUrls, remove deleted ones
+    // Sync photos: keep existing retained filenames, upload new dataUrls, remove orphaned deleted ones from storage
     const hasPhotoUpdate =
       activityPhotos !== undefined || transactionProofPhoto !== undefined || photos !== undefined;
     if (hasPhotoUpdate) {
+      const { data: prevPhotoRows } = await supabase
+        .from('daily_report_photos')
+        .select('photo_filename')
+        .eq('report_id', reportId);
+      const prevFilenames = (prevPhotoRows || [])
+        .map((r: any) => String(r?.photo_filename || '').trim())
+        .filter(Boolean);
+
       const nextPhotos: Array<{ kind: 'activity' | 'transaction_proof'; filename: string; capturedAt: string }> = [];
       const enqueuePhoto = async (ph: any, kind: 'activity' | 'transaction_proof') => {
         if (!ph) return;
@@ -4863,10 +5519,10 @@ export async function handleSupabaseApiRequest<T>(
             capturedAt: ph.capturedAt || existing.reported_at || nowIso,
           });
         } else if (typeof ph.dataUrl === 'string' && ph.dataUrl.startsWith('data:')) {
-          const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
+          const uploaded = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'daily-photos');
           nextPhotos.push({
             kind,
-            filename: storagePath,
+            filename: uploaded.dbFilename,
             capturedAt: ph.capturedAt || nowIso,
           });
         }
@@ -4882,6 +5538,12 @@ export async function handleSupabaseApiRequest<T>(
         for (const ph of photos) {
           await enqueuePhoto(ph, ph?.kind === 'transaction_proof' ? 'transaction_proof' : 'activity');
         }
+      }
+
+      const retainedSet = new Set(nextPhotos.map((p) => p.filename));
+      const orphanedFilenames = prevFilenames.filter((fn) => !retainedSet.has(fn));
+      if (orphanedFilenames.length > 0) {
+        await removeStoragePhotoPaths(supabase, orphanedFilenames);
       }
 
       await supabase.from('daily_report_photos').delete().eq('report_id', reportId);
@@ -5056,26 +5718,63 @@ export async function handleSupabaseApiRequest<T>(
     const poTotalQty = enrichedPoItems.reduce((s, i) => s + Number(i.equivalentPacks || i.quantity || 0), 0);
     const poTotalAmount = enrichedPoItems.reduce((s, i) => s + Number(i.totalAmount || 0), 0);
 
-    const nextPhotos: Array<{ photoFilename: string; capturedAt: string }> = [];
+    const prevPhotosParsed = safeJsonParse<any[]>(existing.photos_json, []);
+    const prevPhotoUrlByFilename = new Map<string, string>();
+    for (const p of Array.isArray(prevPhotosParsed) ? prevPhotosParsed : []) {
+      const fn = typeof p === 'string' ? p : String(p?.photoFilename || p?.filename || '').trim();
+      const url = typeof p === 'object' ? String(p?.photoUrl || p?.photo_url || '').trim() : '';
+      if (fn && url) prevPhotoUrlByFilename.set(fn, url);
+    }
+
+    const nextPhotos: Array<{ photoFilename: string; photoUrl?: string; capturedAt: string }> = [];
     if (Array.isArray(photos)) {
       for (const ph of photos) {
         if (ph?.existingFilename) {
+          const fn = String(ph.existingFilename);
+          const preservedUrl =
+            (typeof ph.dataUrl === 'string' && /^https?:\/\//i.test(ph.dataUrl) ? ph.dataUrl : '') ||
+            prevPhotoUrlByFilename.get(fn) ||
+            '';
           nextPhotos.push({
-            photoFilename: String(ph.existingFilename),
+            photoFilename: fn,
+            ...(preservedUrl ? { photoUrl: preservedUrl } : {}),
             capturedAt: ph.capturedAt || existing.reported_at || nowIso,
           });
         } else if (typeof ph === 'string' && ph.startsWith('data:')) {
-          const { storagePath } = await uploadDataUrlWithPublicUrl(ph, 'sales-rep-photos');
-          nextPhotos.push({ photoFilename: storagePath, capturedAt: nowIso });
-        } else if (typeof ph?.dataUrl === 'string' && ph.dataUrl.startsWith('data:')) {
-          const { storagePath } = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'sales-rep-photos');
-          nextPhotos.push({ photoFilename: storagePath, capturedAt: ph.capturedAt || nowIso });
-        } else if (ph?.photoFilename || ph?.filename) {
+          const uploaded = await uploadDataUrlWithPublicUrl(ph, 'sales-rep-photos');
           nextPhotos.push({
-            photoFilename: ph.photoFilename || ph.filename,
+            photoFilename: uploaded.storagePath,
+            photoUrl: uploaded.publicUrl,
+            capturedAt: nowIso,
+          });
+        } else if (typeof ph?.dataUrl === 'string' && ph.dataUrl.startsWith('data:')) {
+          const uploaded = await uploadDataUrlWithPublicUrl(ph.dataUrl, 'sales-rep-photos');
+          nextPhotos.push({
+            photoFilename: uploaded.storagePath,
+            photoUrl: uploaded.publicUrl,
+            capturedAt: ph.capturedAt || nowIso,
+          });
+        } else if (ph?.photoFilename || ph?.filename) {
+          const fn = String(ph.photoFilename || ph.filename);
+          const preservedUrl = String(ph.photoUrl || prevPhotoUrlByFilename.get(fn) || '').trim();
+          nextPhotos.push({
+            photoFilename: fn,
+            ...(preservedUrl ? { photoUrl: preservedUrl } : {}),
             capturedAt: ph.capturedAt || existing.reported_at || nowIso,
           });
         }
+      }
+
+      const retainedKeys = new Set<string>();
+      for (const np of nextPhotos) {
+        if (np.photoFilename) retainedKeys.add(np.photoFilename);
+        if (np.photoUrl) retainedKeys.add(np.photoUrl);
+      }
+      const removedPaths = collectPhotosJsonPaths(existing.photos_json).filter(
+        (p) => !retainedKeys.has(p)
+      );
+      if (removedPaths.length > 0) {
+        await removeStoragePhotoPaths(supabase, removedPaths);
       }
     }
 
@@ -5208,7 +5907,9 @@ export async function handleSupabaseApiRequest<T>(
     if (resolvedSubType === 'noo' && String(baseUpdate.outlet_name || '').trim()) {
       const parsedPhotos = safeJsonParse<any[]>(baseUpdate.photos_json, []);
       const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
-      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      const firstPhotoUrl =
+        String(parsedPhotos[0]?.photoUrl || parsedPhotos[0]?.photo_url || '').trim() ||
+        (firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '');
       let savedNooId: number | null = null;
       try {
         const upserted = await upsertNooOutletSafe(supabase, {
@@ -5389,13 +6090,20 @@ export async function handleSupabaseApiRequest<T>(
         .eq('id', Number(existing.invoice_id));
     }
 
-    let nextFilename = existing.photo_filename || '';
+    const prevFilename = String(existing.photo_filename || '').trim();
+    let nextFilename = prevFilename;
     const rawPhoto = photoBase64 || photoDataUrl || '';
     if (rawPhoto && String(rawPhoto).startsWith('data:')) {
       const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'collection-photos');
-      nextFilename = uploaded.storagePath;
+      nextFilename = uploaded.dbFilename;
+      if (prevFilename && prevFilename !== nextFilename) {
+        await removeStoragePhotoPaths(supabase, [prevFilename]);
+      }
     } else if (keepExistingPhoto === false) {
       nextFilename = '';
+      if (prevFilename) {
+        await removeStoragePhotoPaths(supabase, [prevFilename]);
+      }
     }
 
     const baseUpdate: Record<string, any> = {
@@ -5493,13 +6201,20 @@ export async function handleSupabaseApiRequest<T>(
       throw new ApiError('Keterangan / alasan tidak masuk kerja wajib diisi.', 400);
     }
 
-    let nextFilename = existing.photo_filename || '';
+    const prevFilename = String(existing.photo_filename || '').trim();
+    let nextFilename = prevFilename;
     const rawPhoto = photoBase64 || photoDataUrl || '';
     if (rawPhoto && String(rawPhoto).startsWith('data:')) {
       const uploaded = await uploadDataUrlWithPublicUrl(rawPhoto, 'absence-photos');
-      nextFilename = uploaded.storagePath;
+      nextFilename = uploaded.dbFilename;
+      if (prevFilename && prevFilename !== nextFilename) {
+        await removeStoragePhotoPaths(supabase, [prevFilename]);
+      }
     } else if (keepExistingPhoto === false) {
       nextFilename = '';
+      if (prevFilename) {
+        await removeStoragePhotoPaths(supabase, [prevFilename]);
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -5569,18 +6284,44 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/admin/attachments' && method === 'POST') {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
-    const { targetType, targetId, photoBase64, note } = bodyObj || {};
-    const filename = await uploadDataUrlToStorage(photoBase64, 'attachments');
-    const { data, error } = await supabase.from('report_attachments').insert({
-      target_type: targetType || 'attendance',
-      target_id: Number(targetId),
-      photo_filename: filename,
-      note: note || '',
-      uploaded_by: user.id,
-      uploaded_by_name: user.fullName || 'Admin',
-    }).select().single();
-    if (error) throw new ApiError(error.message, 400);
-    return { attachment: { ...data, photoUrl: resolveStorageUrl(data.photo_filename) } } as T;
+    const { targetType, targetId, photoBase64, photos, note } = bodyObj || {};
+    const itemsToUpload: Array<{ dataUrl: string; note: string }> = [];
+    if (Array.isArray(photos) && photos.length > 0) {
+      for (const ph of photos) {
+        const raw = typeof ph === 'string' ? ph : ph?.dataUrl || ph?.photoBase64 || '';
+        if (raw && String(raw).startsWith('data:')) {
+          itemsToUpload.push({ dataUrl: String(raw), note: String(ph?.note ?? note ?? '') });
+        }
+      }
+    } else if (photoBase64 && String(photoBase64).startsWith('data:')) {
+      itemsToUpload.push({ dataUrl: String(photoBase64), note: String(note || '') });
+    }
+    if (itemsToUpload.length === 0) {
+      throw new ApiError('Foto lampiran wajib dipilih.', 400);
+    }
+
+    const insertedAttachments: any[] = [];
+    for (const item of itemsToUpload) {
+      const filename = await uploadDataUrlToStorage(item.dataUrl, 'attachments');
+      const { data, error } = await supabase
+        .from('report_attachments')
+        .insert({
+          target_type: targetType || 'attendance',
+          target_id: Number(targetId),
+          photo_filename: filename,
+          note: item.note || '',
+          uploaded_by: user.id,
+          uploaded_by_name: user.fullName || 'Admin',
+        })
+        .select()
+        .single();
+      if (error) throw new ApiError(error.message, 400);
+      insertedAttachments.push({ ...data, photoUrl: resolveStorageUrl(data.photo_filename) });
+    }
+    return {
+      attachment: insertedAttachments[0],
+      attachments: insertedAttachments,
+    } as T;
   }
 
   if (pathname.startsWith('/api/admin/attachments/') && method === 'DELETE') {
@@ -5588,8 +6329,8 @@ export async function handleSupabaseApiRequest<T>(
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
     const attId = Number(pathname.split('/').pop());
     const { data: attRow } = await supabase.from('report_attachments').select('photo_filename').eq('id', attId).single();
-    if (attRow?.photo_filename && !String(attRow.photo_filename).startsWith('http')) {
-      await supabase.storage.from('photos').remove([attRow.photo_filename]).catch(() => {});
+    if (attRow?.photo_filename) {
+      await removeStoragePhotoPaths(supabase, [attRow.photo_filename]);
     }
     const { error } = await supabase.from('report_attachments').delete().eq('id', attId);
     if (error) throw new ApiError(error.message, 400);
@@ -6241,6 +6982,7 @@ export async function handleSupabaseApiRequest<T>(
       globalTargetQty,
       globalTargetTons,
       closingReminderDays,
+      storageQuotaMb,
     } = bodyObj || {};
     const upserts = [];
     if (allowPriceAdjustment !== undefined) {
@@ -6265,6 +7007,10 @@ export async function handleSupabaseApiRequest<T>(
       const rawDays = Number(closingReminderDays);
       const clamped = Number.isFinite(rawDays) ? Math.max(1, Math.min(15, Math.round(rawDays))) : 5;
       upserts.push({ key: 'closing_reminder_days', value: String(clamped) });
+    }
+    if (storageQuotaMb !== undefined) {
+      const clampedQuota = parseStorageQuotaMb(storageQuotaMb);
+      upserts.push({ key: 'storage_quota_mb', value: String(clampedQuota) });
     }
 
     if (upserts.length > 0) {
@@ -7052,14 +7798,131 @@ export async function handleSupabaseApiRequest<T>(
 
     if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
     if (!existingRes.data) throw new ApiError('Data kustomer tidak ditemukan.', 404);
-    if (!canDeleteRecord(mapSpreadingCustomerRow(existingRes.data))) {
+    const mappedExisting = mapSpreadingCustomerRow(existingRes.data);
+    if (!canDeleteRecord(mappedExisting)) {
       throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
     }
 
+    await removeStoragePhotoPaths(supabase, [
+      existingRes.data.photo_filename,
+      existingRes.data.photo_url,
+    ]);
     const delRes = await supabase.from('spreading_customers').delete().eq('id', spId);
     if (delRes.error) throw new ApiError(delRes.error.message, 400);
     dispatchMonitoringUpdated('spreading_customers');
     return { ok: true, usingFallbackStorage: false } as T;
+  }
+
+  const spreadingPhotoMatch = pathname.match(/^\/api\/spreading-customers\/(\d+)\/photo$/);
+  if (spreadingPhotoMatch && method === 'DELETE') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 3) {
+      throw new ApiError(
+        'Akses ditolak. Hanya peran ASM ke atas yang dapat menghapus foto kustomer Warung / Lapak / Pembakar.',
+        403
+      );
+    }
+    const spId = Number(spreadingPhotoMatch[1]);
+    if (!Number.isInteger(spId) || spId <= 0) {
+      throw new ApiError('ID kustomer tidak valid.', 400);
+    }
+
+    const [usersRes, areasRes] = await Promise.all([
+      supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+      supabase.from('areas').select('id, name, is_active'),
+    ]);
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(
+      viewer,
+      usersRes.data || [],
+      areaMap
+    );
+    const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
+    const canManageRecord = (rec: ReturnType<typeof mapSpreadingCustomerRow>) => {
+      if (viewerRank >= 6) return true;
+      if (viewerRank === 5 && viewerAreaIds.length === 0) return true;
+      if (rec.createdByUserId && (rec.createdByUserId === Number(viewer.id) || manageableUserIdSet.has(rec.createdByUserId))) {
+        return true;
+      }
+      if (rec.areaId && viewerAreaIds.includes(Number(rec.areaId))) return true;
+      return false;
+    };
+
+    const existingRes = await supabase
+      .from('spreading_customers')
+      .select('*')
+      .eq('id', spId)
+      .maybeSingle();
+
+    if (existingRes.error && isMissingTableOrSchemaCacheError(existingRes.error, 'spreading_customers')) {
+      const list = await loadSpreadingCustomersFallback(supabase);
+      const idx = list.findIndex((item) => Number(item.id) === spId);
+      if (idx < 0) throw new ApiError('Data kustomer tidak ditemukan.', 404);
+      const found = list[idx];
+      if (!canManageRecord(found)) {
+        throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
+      }
+      await removeStoragePhotoPaths(supabase, [found.photoFilename, found.photoUrl]);
+      const updated = {
+        ...found,
+        photoFilename: '',
+        photoUrl: '',
+        updatedByUserId: Number(viewer.id),
+        updatedByName: viewer.fullName || '',
+        updatedAt: new Date().toISOString(),
+      };
+      list[idx] = updated;
+      await saveSpreadingCustomersFallback(supabase, list);
+      dispatchMonitoringUpdated('spreading_customers');
+      return { ok: true, customer: updated, usingFallbackStorage: true } as T;
+    }
+
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data kustomer tidak ditemukan.', 404);
+    const mapped = mapSpreadingCustomerRow(existingRes.data);
+    if (!canManageRecord(mapped)) {
+      throw new ApiError('Akses ditolak. Data ini berada di luar cakupan area atau tim Anda.', 403);
+    }
+
+    await removeStoragePhotoPaths(supabase, [
+      existingRes.data.photo_filename,
+      existingRes.data.photo_url,
+    ]);
+
+    const nowIso = new Date().toISOString();
+    let updRes = await supabase
+      .from('spreading_customers')
+      .update({
+        photo_filename: '',
+        photo_url: '',
+        updated_by_user_id: Number(viewer.id),
+        updated_by_name: viewer.fullName || '',
+        updated_at: nowIso,
+      })
+      .eq('id', spId)
+      .select()
+      .single();
+
+    if (updRes.error && /photo_url/i.test(updRes.error.message || '')) {
+      updRes = await supabase
+        .from('spreading_customers')
+        .update({
+          photo_filename: '',
+          updated_by_user_id: Number(viewer.id),
+          updated_by_name: viewer.fullName || '',
+          updated_at: nowIso,
+        })
+        .eq('id', spId)
+        .select()
+        .single();
+    }
+    if (updRes.error || !updRes.data) {
+      throw new ApiError(updRes.error?.message || 'Gagal menghapus foto kustomer.', 400);
+    }
+    dispatchMonitoringUpdated('spreading_customers');
+    return { ok: true, customer: mapSpreadingCustomerRow(updRes.data), usingFallbackStorage: false } as T;
   }
 
   // Update NOO checklist booleans & registration status from Monitoring / Leader / Owner
@@ -7177,7 +8040,9 @@ export async function handleSupabaseApiRequest<T>(
     const creatorUser = hierarchy.userById.get(creatorUserId);
     const parsedPhotos = safeJsonParse<any[]>(existing.photos_json, []);
     const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
-    const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+    const firstPhotoUrl =
+      String(parsedPhotos[0]?.photoUrl || parsedPhotos[0]?.photo_url || '').trim() ||
+      (firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '');
     let savedOutlet: ReturnType<typeof mapNooOutletRow> | null = null;
     try {
       const upserted = await upsertNooOutletSafe(supabase, {
@@ -7274,7 +8139,9 @@ export async function handleSupabaseApiRequest<T>(
       if (!srId || linkedSrIds.has(srId)) continue;
       const parsedPhotos = safeJsonParse<any[]>(sr.photos_json, []);
       const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
-      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      const firstPhotoUrl =
+        String(parsedPhotos[0]?.photoUrl || parsedPhotos[0]?.photo_url || '').trim() ||
+        (firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '');
       const creatorU = hierarchy.userById.get(Number(sr.user_id || 0));
       const checklist = resolveNooChecklistFromRow(sr, nooLookup.metaFallbackMap[`sr:${srId}`] || null);
       mergedRawOutlets.push(
@@ -7497,7 +8364,9 @@ export async function handleSupabaseApiRequest<T>(
       const creatorUser = hierarchy.userById.get(creatorId);
       const parsedPhotos = safeJsonParse<any[]>(srRow.photos_json, []);
       const firstPhotoFilename = String(parsedPhotos[0]?.photoFilename || parsedPhotos[0]?.filename || '').trim();
-      const firstPhotoUrl = firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '';
+      const firstPhotoUrl =
+        String(parsedPhotos[0]?.photoUrl || parsedPhotos[0]?.photo_url || '').trim() ||
+        (firstPhotoFilename ? resolveStorageUrl(firstPhotoFilename) : '');
 
       const upserted = await upsertNooOutletSafe(supabase, {
         outletName: bodyObj?.outletName !== undefined ? String(bodyObj.outletName).trim() : String(srRow.outlet_name || '').trim(),
@@ -7768,10 +8637,148 @@ export async function handleSupabaseApiRequest<T>(
       throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
     }
 
+    await removeStoragePhotoPaths(supabase, [
+      existingRes.data.photo_filename,
+      existingRes.data.photo_url,
+    ]);
     const delRes = await supabase.from('noo_outlets').delete().eq('id', nooId);
     if (delRes.error) throw new ApiError(delRes.error.message, 400);
     dispatchMonitoringUpdated('noo_outlets');
     return { ok: true, usingFallbackStorage: false } as T;
+  }
+
+  const nooOutletPhotoMatch = pathname.match(/^\/api\/noo-outlets\/(-?\d+)\/photo$/);
+  if (nooOutletPhotoMatch && method === 'DELETE') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const nooId = Number(nooOutletPhotoMatch[1]);
+    if (!Number.isInteger(nooId) || nooId === 0) {
+      throw new ApiError('ID NOO outlet tidak valid.', 400);
+    }
+
+    const usersRes = await supabase
+      .from('users')
+      .select('id, full_name, role, leader_id, area_id, is_active');
+    const hierarchy = resolveNooHierarchyScope(viewer, usersRes.data || []);
+
+    // Virtual NOO backed by sales_rep_reports (negative ID)
+    if (nooId < 0) {
+      const srId = Math.abs(nooId);
+      const { data: srRow } = await supabase
+        .from('sales_rep_reports')
+        .select('*')
+        .eq('id', srId)
+        .maybeSingle();
+      if (!srRow) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+      if (!hierarchy.canEditCreator(Number(srRow.user_id || 0))) {
+        throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+      }
+      const paths = collectPhotosJsonPaths(srRow.photos_json);
+      await removeStoragePhotoPaths(supabase, paths);
+      const upd = await supabase
+        .from('sales_rep_reports')
+        .update({ photos_json: '[]' })
+        .eq('id', srId);
+      if (upd.error) throw new ApiError(upd.error.message, 400);
+      dispatchMonitoringUpdated('noo_outlets');
+      return { ok: true, deletedPhotos: paths.length, usingFallbackStorage: false } as T;
+    }
+
+    const existingRes = await supabase.from('noo_outlets').select('*').eq('id', nooId).maybeSingle();
+    if (existingRes.error && isMissingTableOrSchemaCacheError(existingRes.error, 'noo_outlets')) {
+      const list = await loadNooOutletsFallback(supabase);
+      const idx = list.findIndex((item) => Number(item.id) === nooId);
+      if (idx < 0) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+      const found = list[idx];
+      if (!hierarchy.canEditCreator(found.createdByUserId)) {
+        throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+      }
+      await removeStoragePhotoPaths(supabase, [found.photoFilename, found.photoUrl]);
+      const updated = {
+        ...found,
+        photoFilename: '',
+        photoUrl: '',
+        updatedByUserId: Number(viewer.id),
+        updatedByName: viewer.fullName || '',
+        updatedAt: new Date().toISOString(),
+      };
+      list[idx] = updated;
+      await saveNooOutletsFallback(supabase, list);
+      if (found.salesRepReportId) {
+        const { data: srRow } = await supabase
+          .from('sales_rep_reports')
+          .select('id, photos_json')
+          .eq('id', found.salesRepReportId)
+          .maybeSingle();
+        if (srRow) {
+          await removeStoragePhotoPaths(supabase, collectPhotosJsonPaths(srRow.photos_json));
+          await supabase.from('sales_rep_reports').update({ photos_json: '[]' }).eq('id', found.salesRepReportId);
+        }
+      }
+      dispatchMonitoringUpdated('noo_outlets');
+      return { ok: true, outlet: updated, usingFallbackStorage: true } as T;
+    }
+
+    if (existingRes.error) throw new ApiError(existingRes.error.message, 400);
+    if (!existingRes.data) throw new ApiError('Data NOO outlet tidak ditemukan.', 404);
+    const metaMap = await loadNooMetaFallbackMap(supabase);
+    const mapped = mapNooOutletRow(existingRes.data, metaMap);
+    if (!hierarchy.canEditCreator(mapped.createdByUserId)) {
+      throw new ApiError('Akses ditolak. Data NOO ini berada di luar rantai hirarki Anda.', 403);
+    }
+
+    const rawPaths: unknown[] = [existingRes.data.photo_filename, existingRes.data.photo_url];
+    if (mapped.salesRepReportId) {
+      const { data: srRow } = await supabase
+        .from('sales_rep_reports')
+        .select('id, photos_json')
+        .eq('id', mapped.salesRepReportId)
+        .maybeSingle();
+      if (srRow) {
+        rawPaths.push(...collectPhotosJsonPaths(srRow.photos_json));
+        await supabase.from('sales_rep_reports').update({ photos_json: '[]' }).eq('id', mapped.salesRepReportId);
+      }
+    }
+    const deletedPhotos = await removeStoragePhotoPaths(supabase, rawPaths);
+
+    const nowIso = new Date().toISOString();
+    let updRes = await supabase
+      .from('noo_outlets')
+      .update({
+        photo_filename: '',
+        photo_url: '',
+        updated_by_user_id: Number(viewer.id),
+        updated_by_name: viewer.fullName || '',
+        updated_at: nowIso,
+      })
+      .eq('id', nooId)
+      .select()
+      .single();
+
+    if (updRes.error && /photo_url/i.test(updRes.error.message || '')) {
+      updRes = await supabase
+        .from('noo_outlets')
+        .update({
+          photo_filename: '',
+          updated_by_user_id: Number(viewer.id),
+          updated_by_name: viewer.fullName || '',
+          updated_at: nowIso,
+        })
+        .eq('id', nooId)
+        .select()
+        .single();
+    }
+
+    if (updRes.error || !updRes.data) {
+      throw new ApiError(updRes.error?.message || 'Gagal menghapus foto NOO outlet.', 400);
+    }
+    dispatchMonitoringUpdated('noo_outlets');
+    return {
+      ok: true,
+      deletedPhotos,
+      outlet: mapNooOutletRow(updRes.data, metaMap),
+      usingFallbackStorage: false,
+    } as T;
   }
 
   // 22. DRILLDOWN DETAIL TOKO (PROFILE + TRANSAKSI + NOO HIERARCHY-SAFE)

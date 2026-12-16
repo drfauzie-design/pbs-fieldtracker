@@ -46,6 +46,7 @@ import {
   gramsToTons,
   resolveProductGramasiGrams,
 } from '../utils/format';
+import { CompressedPhotoResult, countTodayUploadedPhotos } from '../utils/watermark';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { MultiPhotoPicker, StagedPhoto } from './MultiPhotoPicker';
 
@@ -451,13 +452,43 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     }
   };
 
-  const handleCameraConfirm = (dataUrl: string, capturedAt: string) => {
+  const todayUploadedPhotoCount = useMemo(
+    () => countTodayUploadedPhotos(todayData),
+    [todayData]
+  );
+
+  const stagedNewCountForTarget = (target: 'penawaran' | 'po' | 'noo') => {
+    const arr = target === 'penawaran' ? offerPhotos : target === 'po' ? poPhotos : nooPhotos;
+    return arr.filter((p) => !p.existingFilename).length;
+  };
+
+  const notifyExtraCompression = (photoNum: number, sizeKb: number) => {
+    onFeedback({
+      type: 'ok',
+      text: `Foto ke-${photoNum} hari ini melebihi batas 16 foto/hari — kompresi ekstra otomatis diterapkan (${sizeKb} KB, maks 600px).`,
+    });
+  };
+
+  const handleCameraConfirm = (
+    dataUrl: string,
+    capturedAt: string,
+    meta?: CompressedPhotoResult
+  ) => {
     const target = camModal.target;
     setCamModal((prev) => ({ ...prev, open: false }));
-    const photo: StagedPhoto = { dataUrl, capturedAt };
+    const photo: StagedPhoto = {
+      dataUrl,
+      capturedAt,
+      sizeKb: meta?.sizeKb,
+      compressionTier: meta?.tier,
+      photoNumberToday: meta?.photoNumberToday,
+    };
     if (target === 'penawaran') setOfferPhotos((p) => [...p, photo]);
     else if (target === 'po') setPoPhotos((p) => [...p, photo]);
     else if (target === 'noo') setNooPhotos((p) => [...p, photo]);
+    if (meta?.tier === 'extra') {
+      notifyExtraCompression(meta.photoNumberToday, meta.sizeKb);
+    }
   };
 
   const cancelEditReport = () => {
@@ -1304,6 +1335,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 userName={user.fullName}
                 activityLabel={`PO Sales Rep: ${poClient || 'Toko'}`}
                 gpsPosition={gpsPosition}
+                existingPhotoCountToday={todayUploadedPhotoCount}
+                onExtraCompressionTriggered={notifyExtraCompression}
                 onOpenCamera={() =>
                   setCamModal({
                     open: true,
@@ -1446,6 +1479,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 userName={user.fullName}
                 activityLabel={`Penawaran: ${offerClient || 'Klien'}`}
                 gpsPosition={gpsPosition}
+                existingPhotoCountToday={todayUploadedPhotoCount}
+                onExtraCompressionTriggered={notifyExtraCompression}
                 onOpenCamera={() =>
                   setCamModal({
                     open: true,
@@ -1745,6 +1780,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 userName={user.fullName}
                 activityLabel={`NOO: ${nooName || 'Outlet Baru'}`}
                 gpsPosition={gpsPosition}
+                existingPhotoCountToday={todayUploadedPhotoCount}
+                onExtraCompressionTriggered={notifyExtraCompression}
                 onOpenCamera={() =>
                   setCamModal({
                     open: true,
@@ -2026,6 +2063,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         activityLabel={camModal.label}
         gpsPosition={gpsPosition}
         allowFileUpload={true}
+        existingPhotoCountToday={todayUploadedPhotoCount + stagedNewCountForTarget(camModal.target)}
         onConfirm={handleCameraConfirm}
         onClose={() => setCamModal((prev) => ({ ...prev, open: false }))}
       />

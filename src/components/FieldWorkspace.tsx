@@ -64,6 +64,7 @@ import {
   getTodayDateKeyJakarta,
 } from '../utils/format';
 import { sortLeaderTeamMembers } from '../utils/monitoringSort';
+import { CompressedPhotoResult, countTodayUploadedPhotos } from '../utils/watermark';
 import { AbsencePanel } from './AbsencePanel';
 import { AdminLiveMap } from './AdminLiveMap';
 import { AnnouncementBoard } from './AnnouncementBoard';
@@ -509,7 +510,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     });
   };
 
-  const handleCameraConfirm = async (dataUrl: string, capturedAtIso: string) => {
+  const handleCameraConfirm = async (
+    dataUrl: string,
+    capturedAtIso: string,
+    meta?: CompressedPhotoResult
+  ) => {
     const purpose = cameraMode.purpose;
     setCameraMode((prev) => ({ ...prev, open: false }));
 
@@ -531,6 +536,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
       capturedAt: capturedAtIso,
     };
 
+    const extraNote =
+      meta?.tier === 'extra'
+        ? ` (Kompresi ekstra aktif untuk foto ke-${meta.photoNumberToday} hari ini · ${meta.sizeKb} KB)`
+        : '';
+
     setSubmittingAttendance(true);
     try {
       if (!offline.isOnline) {
@@ -541,7 +551,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         });
         setFeedback({
           type: 'ok',
-          text: 'Sinyal terputus. Data dan foto disimpan di antrean offline dan akan terkirim otomatis.',
+          text: `Sinyal terputus. Data dan foto disimpan di antrean offline dan akan terkirim otomatis.${extraNote}`,
         });
       } else {
         await apiFetch('/api/attendance/record', {
@@ -551,9 +561,9 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         setFeedback({
           type: 'ok',
           text:
-            purpose === 'check_in'
+            (purpose === 'check_in'
               ? 'Check-In berhasil dicatat dengan foto GPS berstempel!'
-              : 'Check-Out berhasil dicatat dengan foto GPS berstempel!',
+              : 'Check-Out berhasil dicatat dengan foto GPS berstempel!') + extraNote,
         });
         await loadWorkspaceData();
         onAttendanceRecorded?.();
@@ -615,7 +625,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         { id: 'report', label: 'Laporan Kerja', mobileLabel: 'Laporan', icon: <ClipboardList className="h-5 w-5" /> },
         { id: 'tasks', label: 'Catatan & Pengingat', mobileLabel: 'Catatan', icon: taskIconNode },
         { id: 'noo', label: 'Outlet NOO', mobileLabel: 'NOO', icon: <Store className="h-5 w-5" /> },
-        { id: 'absence', label: 'Tidak Masuk', mobileLabel: 'Izin', icon: <CalendarOff className="h-5 w-5" /> },
+        { id: 'absence', label: 'Tidak Masuk', mobileLabel: 'Tidak Masuk', icon: <CalendarOff className="h-5 w-5" /> },
         { id: 'history', label: 'Riwayat', mobileLabel: 'Riwayat', icon: <History className="h-5 w-5" /> },
       ]
     : [
@@ -625,7 +635,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         ...(canShowNooTab
           ? [{ id: 'noo' as FieldTab, label: 'Outlet NOO', mobileLabel: 'NOO', icon: <Store className="h-5 w-5" /> }]
           : []),
-        { id: 'absence', label: 'Tidak Masuk', mobileLabel: 'Izin', icon: <CalendarOff className="h-5 w-5" /> },
+        { id: 'absence', label: 'Tidak Masuk', mobileLabel: 'Tidak Masuk', icon: <CalendarOff className="h-5 w-5" /> },
         { id: 'history', label: 'Riwayat', icon: <History className="h-5 w-5" /> },
       ];
 
@@ -3837,7 +3847,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                 }`}
               >
                 {item.icon}
-                <span className="max-w-full truncate text-[9.5px] leading-tight font-bold tracking-tight whitespace-nowrap">
+                <span className="max-w-full text-center text-[9px] sm:text-[10px] leading-[1.1] font-bold tracking-tight">
                   {item.mobileLabel || item.label}
                 </span>
               </button>
@@ -3854,6 +3864,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         activityLabel={cameraMode.activityLabel}
         gpsPosition={gps.position}
         allowFileUpload={false}
+        existingPhotoCountToday={countTodayUploadedPhotos(todayData)}
         onConfirm={handleCameraConfirm}
         onClose={() => setCameraMode((prev) => ({ ...prev, open: false }))}
       />

@@ -13,6 +13,7 @@ import { QueuedAction } from '../hooks/useOfflineQueue';
 import { AbsenceReport, AbsenceType, LightboxPhoto, MyTodayResponse, User } from '../types';
 import { apiFetch } from '../utils/api';
 import { formatDateID, formatTimeWIB, getTodayDateKeyJakarta } from '../utils/format';
+import { countTodayUploadedPhotos } from '../utils/watermark';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { StagedPhoto } from './MultiPhotoPicker';
 
@@ -341,10 +342,10 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
               <button
                 type="button"
                 onClick={() => setProofPhoto(null)}
-                className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>Hapus</span>
+                <span>Hapus Foto</span>
               </button>
             </div>
           ) : (
@@ -498,9 +499,22 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
         activityLabel={`Tidak Masuk (${absenceType})`}
         gpsPosition={gpsPosition}
         allowFileUpload={true}
-        onConfirm={(dataUrl, capturedAt) => {
+        existingPhotoCountToday={countTodayUploadedPhotos(todayData)}
+        onConfirm={(dataUrl, capturedAt, meta) => {
           setCameraOpen(false);
-          setProofPhoto({ dataUrl, capturedAt });
+          setProofPhoto({
+            dataUrl,
+            capturedAt,
+            sizeKb: meta?.sizeKb,
+            compressionTier: meta?.tier,
+            photoNumberToday: meta?.photoNumberToday,
+          });
+          if (meta?.tier === 'extra') {
+            onFeedback({
+              type: 'ok',
+              text: `Foto ke-${meta.photoNumberToday} hari ini melebihi batas 16 foto/hari — kompresi ekstra otomatis diterapkan (${meta.sizeKb} KB, maks 600px).`,
+            });
+          }
         }}
         onClose={() => setCameraOpen(false)}
       />

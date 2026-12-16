@@ -20,8 +20,10 @@ import {
   Eye,
   FileSpreadsheet,
   FolderArchive,
+  HardDrive,
   Home,
   Image as ImageIcon,
+  ImageOff,
   Map as MapIcon,
   MapPin,
   Megaphone,
@@ -67,6 +69,7 @@ import {
   NooRegistrationStatus,
   Product,
   QuickPeriodMode,
+  StorageUsageStatus,
   StoreRecapSummaryItem,
   StoreSortBy,
   SubArea,
@@ -78,6 +81,7 @@ import {
   WhatsAppStoreDetailMode,
 } from '../types';
 import { apiFetch, getAuthToken } from '../utils/api';
+import { compressImageFileClientSide } from '../utils/watermark';
 import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
 import {
   calculatePoLineItemWeightGrams,
@@ -115,6 +119,7 @@ import { AreaRecapSection } from './AreaRecapSection';
 import { AttendanceRecapPanel } from './AttendanceRecapPanel';
 import { CompanyLogo } from './CompanyLogo';
 import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownContext';
+import { FieldComplianceReminderPanel } from './FieldComplianceReminderPanel';
 import { FieldWorkspace } from './FieldWorkspace';
 import { MultiProductTargetPicker } from './MultiProductTargetPicker';
 import { NooOutletsPanel } from './NooOutletsPanel';
@@ -208,6 +213,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [showAllCollectionRows, setShowAllCollectionRows] = useState(false);
   const [showAllAbsenceRows, setShowAllAbsenceRows] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState<{
+    reminder: boolean;
     area: boolean;
     store: boolean;
     employee: boolean;
@@ -216,6 +222,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     collector: boolean;
     absence: boolean;
   }>({
+    reminder: false,
     area: false,
     store: false,
     employee: false,
@@ -226,7 +233,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   const toggleMonitoringSection = useCallback(
-    (key: 'area' | 'store' | 'employee' | 'daily' | 'salesRep' | 'collector' | 'absence') => {
+    (
+      key:
+        | 'reminder'
+        | 'area'
+        | 'store'
+        | 'employee'
+        | 'daily'
+        | 'salesRep'
+        | 'collector'
+        | 'absence'
+    ) => {
       setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
     },
     []
@@ -241,6 +258,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCollapsedSections((prev) => {
       const nextCollapsed = !Object.values(prev).every(Boolean);
       return {
+        reminder: nextCollapsed,
         area: nextCollapsed,
         store: nextCollapsed,
         employee: nextCollapsed,
@@ -270,7 +288,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       globalTargetQty: number;
       globalTargetTons?: number;
       closingReminderDays?: number;
+      storageQuotaMb?: number;
     };
+    storageStatus?: StorageUsageStatus;
     closingStatus?: ClosingStatus;
     employeeTargets: Array<{
       id: number;
@@ -317,8 +337,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const [loadingMonitoring, setLoadingMonitoring] = useState(true);
   const [zipping, setZipping] = useState(false);
-  const [showPurgeModal, setShowPurgeModal] = useState(false);
+  const [purgeModalMode, setPurgeModalMode] = useState<'photos_only' | 'all' | null>(null);
   const [purging, setPurging] = useState(false);
+  const [confirmItemDelete, setConfirmItemDelete] = useState<{
+    mode: 'photo' | 'data';
+    targetType: AttachmentTargetType;
+    targetId: number;
+    label: string;
+    photoCount: number;
+  } | null>(null);
+  const [deletingItemAction, setDeletingItemAction] = useState(false);
 
   // Master Area Modal state
   const [areaModalOpen, setAreaModalOpen] = useState(false);
@@ -435,6 +463,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [gQty, setGQty] = useState('500');
   const [gTons, setGTons] = useState('0');
   const [gClosingDays, setGClosingDays] = useState('5');
+  const [gStorageQuotaMb, setGStorageQuotaMb] = useState('1000');
   const [allowPriceAdj, setAllowPriceAdj] = useState(false);
   const [savingGlobal, setSavingGlobal] = useState(false);
   const [targetEvalRefreshKey, setTargetEvalRefreshKey] = useState(0);
@@ -541,6 +570,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setGQty(String(stRes.settings.globalTargetQty));
         setGTons(String(stRes.settings.globalTargetTons ?? 0));
         setGClosingDays(String(stRes.settings.closingReminderDays ?? 5));
+        setGStorageQuotaMb(String(stRes.settings.storageQuotaMb ?? 1000));
         setAllowPriceAdj(stRes.settings.allowPriceAdjustment);
       } else {
         const [pRes, stRes, annRes, cRes, iRes, aRes, saRes] = await Promise.all([
@@ -1110,7 +1140,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (files.length === 0) return;
 
     const validResults: Array<{ name: string; dataUrl: string }> = [];
-    for (const file of files) {
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
       if (file.size > 5 * 1024 * 1024) {
         setFeedback({
           type: 'err',
@@ -1118,12 +1149,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
         continue;
       }
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(file);
-      });
+      let dataUrl = '';
+      if (file.type.startsWith('image/')) {
+        try {
+          const compressed = await compressImageFileClientSide(file, {
+            photoNumberToday: attStagedFiles.length + idx + 1,
+          });
+          dataUrl = compressed.dataUrl;
+        } catch {
+          dataUrl = '';
+        }
+      }
+      if (!dataUrl) {
+        dataUrl = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(file);
+        });
+      }
       if (dataUrl) {
         validResults.push({ name: file.name, dataUrl });
       }
@@ -2074,37 +2118,128 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // ==================== PERMANENT PURGE ====================
+  // ==================== PERMANENT PURGE (SEPARATED PHOTO VS DATA) ====================
+  const totalFilteredMonitoringRecords = useMemo(() => {
+    return (
+      (monitoring?.records.length ?? 0) +
+      (monitoring?.dailyReports?.length ?? 0) +
+      (monitoring?.salesRepReports?.length ?? 0) +
+      (monitoring?.collectionReports?.length ?? 0) +
+      (monitoring?.absenceReports?.length ?? 0)
+    );
+  }, [monitoring]);
+
+  const totalFilteredMonitoringPhotos = useMemo(() => {
+    if (!monitoring) return 0;
+    let count = 0;
+    for (const r of monitoring.records || []) {
+      if (r.photoUrl) count += 1;
+      count += r.adminAttachments?.length ?? 0;
+    }
+    for (const dr of monitoring.dailyReports || []) {
+      count += dr.photos?.length ?? 0;
+      count += dr.adminAttachments?.length ?? 0;
+    }
+    for (const sr of monitoring.salesRepReports || []) {
+      count += sr.photos?.length ?? 0;
+      count += sr.adminAttachments?.length ?? 0;
+    }
+    for (const cr of monitoring.collectionReports || []) {
+      if (cr.photoUrl) count += 1;
+      count += cr.adminAttachments?.length ?? 0;
+    }
+    for (const ab of monitoring.absenceReports || []) {
+      if (ab.photoUrl) count += 1;
+      count += ab.adminAttachments?.length ?? 0;
+    }
+    return count;
+  }, [monitoring]);
+
   const handleConfirmPurge = async () => {
+    if (!purgeModalMode) return;
     setPurging(true);
     setFeedback(null);
+    const activeMode = purgeModalMode;
     try {
-      const res = await apiFetch<{ deletedRecords: number; deletedPhotos: number }>(
-        '/api/admin/monitoring/purge',
-        {
-          method: 'DELETE',
-          body: JSON.stringify({
-            startDate,
-            endDate,
-            userId: filterUserId || null,
-            leaderId: filterLeaderId || null,
-            areaId: filterAreaId ? Number(filterAreaId) : null,
-            subAreaId: filterSubAreaId ? Number(filterSubAreaId) : null,
-            status: filterStatus || null,
-            reportType: filterReportType || null,
-          }),
-        }
-      );
-      setShowPurgeModal(false);
+      const res = await apiFetch<{
+        mode?: 'photos_only' | 'all';
+        deletedRecords: number;
+        affectedRecords?: number;
+        deletedPhotos: number;
+      }>('/api/admin/monitoring/purge', {
+        method: 'DELETE',
+        body: JSON.stringify({
+          mode: activeMode,
+          startDate,
+          endDate,
+          userId: filterUserId || null,
+          leaderId: filterLeaderId || null,
+          areaId: filterAreaId ? Number(filterAreaId) : null,
+          subAreaId: filterSubAreaId ? Number(filterSubAreaId) : null,
+          status: filterStatus || null,
+          reportType: filterReportType || null,
+        }),
+      });
+      setPurgeModalMode(null);
       setFeedback({
         type: 'ok',
-        text: `Berhasil menghapus permanen ${res.deletedRecords} data laporan dan ${res.deletedPhotos} file foto dari Storage.`,
+        text:
+          activeMode === 'photos_only'
+            ? `Berhasil menghapus ${res.deletedPhotos} lampiran foto dari Storage & database. Seluruh data laporan tetap tersimpan utuh.`
+            : `Berhasil menghapus permanen ${res.deletedRecords} data laporan dan ${res.deletedPhotos} file foto terkait.`,
       });
       await loadMonitoring();
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err.message || 'Gagal menghapus data terfilter.' });
+      setFeedback({
+        type: 'err',
+        text:
+          err.message ||
+          (activeMode === 'photos_only'
+            ? 'Gagal menghapus foto terfilter.'
+            : 'Gagal menghapus data terfilter.'),
+      });
     } finally {
       setPurging(false);
+    }
+  };
+
+  const handleConfirmItemDelete = async () => {
+    if (!confirmItemDelete) return;
+    setDeletingItemAction(true);
+    setFeedback(null);
+    const current = confirmItemDelete;
+    try {
+      const endpoint =
+        current.mode === 'photo'
+          ? '/api/admin/monitoring/item-photo'
+          : '/api/admin/monitoring/item';
+      const res = await apiFetch<{ ok: boolean; deletedPhotos: number }>(endpoint, {
+        method: 'DELETE',
+        body: JSON.stringify({
+          targetType: current.targetType,
+          targetId: current.targetId,
+        }),
+      });
+      setConfirmItemDelete(null);
+      setFeedback({
+        type: 'ok',
+        text:
+          current.mode === 'photo'
+            ? `Berhasil menghapus ${res.deletedPhotos || current.photoCount} foto pada "${current.label}". Data teks & nominal tetap aman.`
+            : `Data "${current.label}" berhasil dihapus permanen dari database.`,
+      });
+      await loadMonitoring();
+    } catch (err: any) {
+      setFeedback({
+        type: 'err',
+        text:
+          err.message ||
+          (current.mode === 'photo'
+            ? 'Gagal menghapus foto item ini.'
+            : 'Gagal menghapus data item ini.'),
+      });
+    } finally {
+      setDeletingItemAction(false);
     }
   };
 
@@ -3147,9 +3282,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           globalTargetQty: Number(gQty || 0),
           globalTargetTons: Number(String(gTons || '0').replace(',', '.')),
           closingReminderDays: Number(gClosingDays || 5),
+          storageQuotaMb: Number(gStorageQuotaMb || 1000),
         }),
       });
-      setFeedback({ type: 'ok', text: 'Target Global & pengaturan closing berhasil disimpan.' });
+      setFeedback({ type: 'ok', text: 'Target Global, pengaturan closing & batas kuota penyimpanan berhasil disimpan.' });
       await Promise.all([loadAdminMasterData(), loadMonitoring()]);
     } catch (err: any) {
       setFeedback({ type: 'err', text: err.message || 'Gagal menyimpan pengaturan.' });
@@ -3512,14 +3648,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ==================== TAB 1: MONITORING & LIVE MAP ==================== */}
       {activeTab === 'monitoring' && (
-        <div className="space-y-6">
+        <div className="space-y-4 sm:space-y-5">
           {/* Hierarchy Monitoring Scope Info for ASM / RSM / NSM */}
           {!isSuperAdmin && (
             <div
-              className={`rounded-2xl border px-4 py-3 text-xs sm:text-sm ${
+              className={`rounded-2xl border px-4 py-2.5 text-xs sm:text-sm ${
                 monitoring?.missingScope
-                  ? 'border-amber-400 bg-amber-50 text-amber-950'
-                  : 'border-slate-200 bg-white text-slate-800'
+                  ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-slate-800 dark:text-slate-200'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3585,6 +3721,63 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
+          {/* Storage Threshold Reminder Banner (Tahap Waspada >=75% & Tahap Kritis >=90%) */}
+          {(() => {
+            const st = monitoring?.storageStatus || settingsData?.storageStatus;
+            if (!st || st.status === 'normal') return null;
+            const isCritical = st.status === 'critical';
+            return (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 px-4 py-3 text-xs sm:text-sm shadow-sm ${
+                  isCritical ? 'storage-banner-critical' : 'storage-banner-warning'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="storage-banner-icon mt-0.5 h-5 w-5 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="storage-banner-title font-extrabold">
+                        {isCritical
+                          ? `Peringatan Kritis Penyimpanan (${st.usagePct.toFixed(1)}% Terpakai — Hampir Penuh!)`
+                          : `Peringatan Tahap Waspada Penyimpanan (${st.usagePct.toFixed(1)}% Terpakai)`}
+                      </span>
+                      <span className="rounded-md bg-black/15 px-2 py-0.5 font-mono text-[11px] font-extrabold tabular-nums">
+                        {st.usedMb.toFixed(2)} MB / {st.quotaMb.toLocaleString('id-ID')} MB · {st.totalPhotos.toLocaleString('id-ID')} foto
+                      </span>
+                    </div>
+                    <p className="storage-banner-sub mt-0.5 text-[11px] sm:text-xs font-semibold">
+                      {isCritical
+                        ? 'Kapasitas penyimpanan mendekati batas aman (≥90%). Segera unduh arsip ZIP lalu gunakan tombol "Hapus Foto" untuk mengosongkan ruang tanpa menghapus data laporan.'
+                        : 'Kapasitas penyimpanan mencapai tahap waspada (≥75%). Mulai jadwalkan arsip ZIP dan pembersihan foto lama secara berkala.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={zipping}
+                    onClick={handleDownloadZip}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-slate-800 disabled:opacity-60 transition cursor-pointer"
+                  >
+                    <FolderArchive className="h-3.5 w-3.5 text-amber-400" />
+                    <span>{zipping ? 'Menyiapkan ZIP...' : 'Unduh Arsip ZIP'}</span>
+                  </button>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      disabled={totalFilteredMonitoringPhotos === 0}
+                      onClick={() => setPurgeModalMode('photos_only')}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-700 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      <ImageOff className="h-3.5 w-3.5" />
+                      <span>Bersihkan Foto ({totalFilteredMonitoringPhotos})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Interactive Live Map */}
           <AdminLiveMap
             pins={monitoring?.livePins || []}
@@ -3610,125 +3803,134 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             viewerRole={currentUser.role}
           />
 
-          {/* Quick Period Selector + Super Admin Dummy Simulation Bar */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 mr-1">
-                <Calendar className="h-4 w-4 text-orange-600 shrink-0" />
-                <span>Periode Cepat:</span>
+          {/* Quick Period Selector Bar */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-3.5 py-2.5 sm:px-4 sm:py-3 shadow-xs flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white mr-1">
+                <Calendar className="h-4 w-4 text-orange-600 dark:text-amber-400 shrink-0" />
+                <span>Periode:</span>
               </div>
-              {(
-                [
-                  { id: 'today', label: 'Hari Ini' },
-                  { id: 'weekly', label: 'Mingguan' },
-                  { id: 'monthly', label: 'Bulanan' },
-                  { id: 'yearly', label: 'Tahunan' },
-                ] as const
-              ).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => applyQuickPeriod(p.id)}
-                  className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
-                    activeQuickPeriod === p.id
-                      ? 'border-orange-600 bg-orange-600 text-white shadow-xs'
-                      : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
-              {(
-                [
-                  { id: '7d', label: '7 Hari' },
-                  { id: '30d', label: '30 Hari' },
-                ] as const
-              ).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => applyRollingQuickPeriod(p.id)}
-                  className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-bold transition whitespace-nowrap ${
-                    activeRollingPreset === p.id
-                      ? 'border-orange-600 bg-orange-600 text-white shadow-xs'
-                      : 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100'
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
+              <div className="inline-flex flex-wrap items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5 gap-0.5">
+                {(
+                  [
+                    { id: 'today', label: 'Hari Ini' },
+                    { id: 'weekly', label: 'Mingguan' },
+                    { id: 'monthly', label: 'Bulanan' },
+                    { id: 'yearly', label: 'Tahunan' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyQuickPeriod(p.id)}
+                    className={`min-h-[32px] rounded-lg px-2.5 sm:px-3 py-1 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                      activeQuickPeriod === p.id
+                        ? 'bg-orange-600 text-white shadow-xs'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+                {(
+                  [
+                    { id: '7d', label: '7 Hari' },
+                    { id: '30d', label: '30 Hari' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyRollingQuickPeriod(p.id)}
+                    className={`min-h-[32px] rounded-lg px-2.5 sm:px-3 py-1 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                      activeRollingPreset === p.id
+                        ? 'bg-orange-600 text-white shadow-xs'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
               {activeQuickPeriod === 'custom' &&
                 activeRollingPreset !== '7d' &&
                 activeRollingPreset !== '30d' && (
-                  <span className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 whitespace-nowrap">
-                    Kustom ({formatDateID(draftStartDate)} – {formatDateID(draftEndDate)})
+                  <span className="rounded-lg border border-amber-500/50 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 text-[11px] font-bold text-amber-900 dark:text-amber-200 whitespace-nowrap">
+                    Kustom: {formatDateID(draftStartDate)} – {formatDateID(draftEndDate)}
                   </span>
                 )}
-              {(isFilterPending || loadingMonitoring) && (
-                <span className="text-[11px] font-semibold text-orange-700 whitespace-nowrap">
-                  Memperbarui...
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+              {(isFilterPending || loadingMonitoring) ? (
+                <span className="font-sans font-bold text-orange-600 dark:text-amber-400">
+                  Memperbarui data...
+                </span>
+              ) : (
+                <span>
+                  {startDate === endDate
+                    ? formatDateID(startDate)
+                    : `${formatDateID(startDate)} – ${formatDateID(endDate)}`}
                 </span>
               )}
             </div>
-
-
           </section>
 
-          {/* Daily Summary Stat Cards (Gold Accent Borders) */}
-          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2 sm:gap-3">
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
-              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+          {/* Primary KPI Summary Strip (Crisp White/Navy/Gold Surfaces) */}
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 border-t-2 border-t-amber-500 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                 Check-In Hari Ini
               </div>
-              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 dark:text-white tabular-nums whitespace-nowrap">
                 {monitoring?.summary.checkedInToday ?? 0}
-                <span className="text-xs sm:text-sm font-semibold text-slate-500">
+                <span className="text-xs sm:text-sm font-semibold text-slate-400 dark:text-slate-500">
                   {' '}
                   / {monitoring?.summary.totalFieldUsers ?? 0}
                 </span>
               </div>
-              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+              <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 Karyawan lapangan
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
-              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 border-t-2 border-t-[#1e3a8a] dark:border-t-blue-500 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                 Kunjungan Selesai
               </div>
-              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 dark:text-white tabular-nums whitespace-nowrap">
                 {monitoring?.summary.completedVisits ?? 0}
               </div>
-              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+              <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 Sesuai filter tanggal
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
-              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 border-t-2 border-t-amber-500 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                 Total Qty Terjual
               </div>
-              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+              <div className="mt-1 font-mono text-lg sm:text-2xl font-extrabold text-slate-950 dark:text-white tabular-nums whitespace-nowrap">
                 {monitoring?.summary.totalSalesQty ?? 0}
               </div>
-              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+              <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 Unit terjual terfilter
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-400 bg-white p-2.5 sm:p-4 shadow-xs">
-              <div className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 border-t-2 border-t-orange-600 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs">
+              <div className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                 Total Penjualan (Rp)
               </div>
-              <div className="mt-1 font-mono text-sm sm:text-xl font-extrabold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="mt-1 font-mono text-sm sm:text-xl font-extrabold text-orange-600 dark:text-orange-400 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.totalSalesAmount ?? 0)}
               </div>
-              <div className="mt-0.5 text-[10px] sm:text-xs text-slate-500 truncate">
+              <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 Omzet filter aktif
               </div>
             </div>
 
-            <div className="col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-500 bg-slate-900 p-3 sm:p-4 text-white shadow-xs">
+            <div className="col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-2xl border border-amber-500/80 bg-[#0f172a] p-3 sm:p-3.5 text-white shadow-xs">
               <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs font-bold text-amber-400 min-w-0">
                 <span className="truncate">
                   Target Global ({monitoring?.summary.globalTarget?.period || 'bulanan'})
@@ -3737,15 +3939,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {monitoring?.summary.globalTarget?.pct ?? 0}%
                 </span>
               </div>
-              <div className="mt-1.5 sm:mt-2 h-1.5 sm:h-2 w-full overflow-hidden rounded-full bg-slate-700">
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                 <div
-                  className="h-full rounded-full bg-orange-500"
+                  className="h-full rounded-full bg-gradient-to-r from-orange-500 to-amber-400"
                   style={{
                     width: `${Math.min(100, monitoring?.summary.globalTarget?.pct ?? 0)}%`,
                   }}
                 />
               </div>
-              <div className="mt-1.5 sm:mt-2 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-[11px] sm:text-xs text-slate-200 tabular-nums">
+              <div className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono text-[11px] sm:text-xs text-slate-300 tabular-nums">
                 <span className="font-bold text-white whitespace-nowrap break-keep">
                   {formatRupiah(monitoring?.summary.globalTarget?.teamActualAmount ?? 0)}
                 </span>
@@ -3769,9 +3971,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
-          {/* Separated Sell In & Sell Out KPI Breakdown Cards */}
-          <div className="grid grid-cols-2 gap-2 sm:gap-3">
-            <div className="sell-in-dark-card min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-[#3b82f6] bg-[#0c192e] p-2.5 sm:p-4 shadow-sm space-y-1 sm:space-y-2">
+          {/* Separated Sell In & Sell Out KPI Breakdown Cards (Protected Dark Surfaces) */}
+          <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+            <div className="sell-in-dark-card min-w-0 overflow-hidden rounded-2xl border border-[#3b82f6] bg-[#0c192e] p-3 sm:p-4 shadow-sm space-y-1 sm:space-y-1.5">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
                 <span className="sell-in-title text-[11px] sm:text-xs font-extrabold text-[#93c5fd] truncate">
                   Total Sell In
@@ -3800,7 +4002,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            <div className="sell-out-dark-card min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-[#10b981] bg-[#07261e] p-2.5 sm:p-4 shadow-sm space-y-1 sm:space-y-2">
+            <div className="sell-out-dark-card min-w-0 overflow-hidden rounded-2xl border border-[#10b981] bg-[#07261e] p-3 sm:p-4 shadow-sm space-y-1 sm:space-y-1.5">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
                 <span className="sell-out-title text-[11px] sm:text-xs font-extrabold text-[#6ee7b7] truncate">
                   Total Sell Out
@@ -3830,99 +4032,129 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
-          {/* Secondary Strip: Daily Report, Sales Rep, Tonnage, Collector & Absence KPIs */}
-          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2 sm:gap-3">
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+          {/* Secondary Strip: Unified Operational Metrics */}
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5 sm:gap-3">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs space-y-0.5">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-bold text-slate-600 truncate">
+                <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                   Laporan Harian
                 </span>
-                <Package className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-slate-700 shrink-0" />
+                <Package className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-[#1e3a8a] dark:text-amber-400 shrink-0" />
               </div>
-              <div className="font-mono text-base sm:text-xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap">
+              <div className="font-mono text-base sm:text-xl font-extrabold text-slate-950 dark:text-white tabular-nums whitespace-nowrap">
                 {monitoring?.summary.totalDailyReports ?? 0}{' '}
-                <span className="text-[11px] sm:text-sm font-semibold text-slate-500">lap</span>
+                <span className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">lap</span>
               </div>
-              <div className="text-[10px] sm:text-[11px] text-slate-500 truncate">
+              <div className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 SPG/SPB · SMD · Event
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-amber-300 bg-amber-50/40 p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs space-y-0.5">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                   Sales Rep ({monitoring?.summary.totalSalesRepReports ?? 0})
                 </span>
-                <ShoppingCart className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-orange-600 shrink-0" />
+                <ShoppingCart className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-orange-600 dark:text-orange-400 shrink-0" />
               </div>
-              <div className="font-mono text-sm sm:text-xl font-extrabold text-orange-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-sm sm:text-xl font-extrabold text-orange-600 dark:text-orange-400 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.totalPoAmount ?? 0)}
               </div>
-              <div className="text-[10px] sm:text-[11px] text-slate-600 truncate">
+              <div className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 Total nilai PO
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-emerald-400 bg-emerald-50/60 p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs space-y-0.5">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-bold text-emerald-950 truncate">
+                <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                   Total Tonase
                 </span>
-                <Target className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-700 shrink-0" />
+                <Target className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               </div>
-              <div className="font-mono text-base sm:text-xl font-extrabold text-emerald-800 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-base sm:text-xl font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatWeightTons(monitoring?.summary.totalWeightTons ?? 0)}
               </div>
-              <div className="text-[10px] sm:text-[11px] font-mono text-emerald-700 tabular-nums whitespace-nowrap truncate">
+              <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap truncate">
                 {formatWeightKg(monitoring?.summary.totalWeightKg ?? 0)}
               </div>
             </div>
 
-            <div className="min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-emerald-300 bg-emerald-50/40 p-2.5 sm:p-4 shadow-xs space-y-0.5 sm:space-y-1">
+            <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs space-y-0.5">
               <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <span className="text-[11px] sm:text-xs font-bold text-emerald-900 truncate">
+                <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 truncate">
                   Kolektor ({monitoring?.summary.totalCollectionCount ?? 0})
                 </span>
-                <CreditCard className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-700 shrink-0" />
+                <CreditCard className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
               </div>
-              <div className="font-mono text-sm sm:text-xl font-extrabold text-emerald-700 tabular-nums leading-tight break-keep whitespace-nowrap">
+              <div className="font-mono text-sm sm:text-xl font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums leading-tight break-keep whitespace-nowrap">
                 {formatRupiah(monitoring?.summary.totalCollectedAmount ?? 0)}
               </div>
-              <div className="text-[10px] sm:text-[11px] font-mono text-slate-600 tabular-nums whitespace-nowrap truncate">
+              <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap truncate">
                 Sisa: {formatRupiah(monitoring?.summary.totalCollectionRemaining ?? 0)}
               </div>
             </div>
 
-            <div className="col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-xl sm:rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 shadow-xs">
+            <div className="col-span-2 lg:col-span-2 xl:col-span-1 min-w-0 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3 sm:p-3.5 shadow-xs">
               <div className="flex items-center justify-between gap-2 min-w-0">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold text-slate-600">
-                    <CalendarOff className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-amber-700 shrink-0" />
+                  <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400">
+                    <CalendarOff className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-amber-600 dark:text-amber-400 shrink-0" />
                     <span className="truncate">Tidak Masuk Kerja</span>
                   </div>
-                  <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 truncate">
+                  <div className="mt-0.5 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
                     Libur · Sakit · Izin · Cuti
                   </div>
                 </div>
-                <div className="font-mono text-base sm:text-xl font-extrabold text-slate-950 tabular-nums whitespace-nowrap shrink-0">
+                <div className="font-mono text-base sm:text-xl font-extrabold text-slate-950 dark:text-white tabular-nums whitespace-nowrap shrink-0">
                   {monitoring?.summary.totalAbsenceReports ?? 0}{' '}
-                  <span className="text-[11px] sm:text-sm font-semibold text-slate-500">catatan</span>
+                  <span className="text-[11px] sm:text-xs font-semibold text-slate-500 dark:text-slate-400">catatan</span>
                 </div>
               </div>
             </div>
           </div>
 
+          {/* Dedicated Attendance & Daily Report Reminder Panel (SPG/SPB · SMD · Event) */}
+          <FieldComplianceReminderPanel
+            monitoring={monitoring}
+            startDate={startDate}
+            endDate={endDate}
+            filterAreaId={filterAreaId}
+            filterSubAreaId={filterSubAreaId}
+            filterLeaderId={filterLeaderId}
+            filterUserId={filterUserId}
+            filterReportType={filterReportType}
+            filterStatus={filterStatus}
+            areas={effectiveAreas}
+            subAreas={effectiveSubAreas}
+            leaders={filterLeadersList}
+            collapsed={collapsedSections.reminder}
+            onToggleCollapse={() => toggleMonitoringSection('reminder')}
+            onResetNarrowingFilters={() =>
+              startFilterTransition(() => {
+                setFilterReportType('');
+                setFilterStatus('');
+              })
+            }
+            onSelectEmployeeFilter={(uid) =>
+              startFilterTransition(() =>
+                setFilterUserId((prev) => (prev === uid ? '' : uid))
+              )
+            }
+            onShowFeedback={(type, text) => setFeedback({ type, text })}
+          />
+
           {/* Unified Area & Store Recap Switcher */}
           <div className="space-y-3 sm:space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3 py-2.5 sm:px-4 sm:py-3 shadow-xs">
-              <div className="inline-flex flex-wrap rounded-xl border border-slate-300 bg-slate-50 p-0.5 gap-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-3.5 py-2.5 sm:px-4 shadow-xs">
+              <div className="inline-flex flex-wrap rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5 gap-0.5">
                 <button
                   type="button"
                   onClick={() => setRecapDisplayTab('both')}
-                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                     recapDisplayTab === 'both'
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-700 hover:bg-white'
+                      ? 'bg-[#0f172a] dark:bg-orange-600 text-white'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
                   }`}
                 >
                   Area &amp; Toko
@@ -3930,10 +4162,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setRecapDisplayTab('area')}
-                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                     recapDisplayTab === 'area'
                       ? 'bg-orange-600 text-white'
-                      : 'text-slate-700 hover:bg-white'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
                   }`}
                 >
                   Per Area ({monitoring?.areaSummary?.length ?? 0})
@@ -3941,10 +4173,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setRecapDisplayTab('store')}
-                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap ${
+                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                     recapDisplayTab === 'store'
                       ? 'bg-orange-600 text-white'
-                      : 'text-slate-700 hover:bg-white'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
                   }`}
                 >
                   Per Toko ({displayedStoreSummary.length})
@@ -3953,16 +4185,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={toggleAllMonitoringSections}
-                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0 transition"
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-orange-500 whitespace-nowrap shrink-0 transition cursor-pointer"
               >
                 {allMonitoringSectionsCollapsed ? (
                   <>
-                    <ChevronDown className="h-3.5 w-3.5 text-orange-600" />
+                    <ChevronDown className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400" />
                     <span>Buka Semua Bagian</span>
                   </>
                 ) : (
                   <>
-                    <ChevronUp className="h-3.5 w-3.5 text-slate-600" />
+                    <ChevronUp className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
                     <span>Tutup Semua Bagian</span>
                   </>
                 )}
@@ -4062,8 +4294,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {/* Filter & Export / Purge Bar */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-5 shadow-xs">
-            <div className="grid grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-5">
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-slate-900 dark:text-white">
+                <Search className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
+                <span>Filter &amp; Ekspor Data Monitoring</span>
+              </div>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Sesuaikan rentang tanggal, wilayah, peran, atau ekspor laporan
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:gap-2.5 lg:grid-cols-5">
               {/* Baris 1: Tanggal Mulai | Tanggal Akhir */}
               <div className="min-w-0">
                 <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
@@ -4287,6 +4528,89 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Compact Action & Export Buttons */}
+            {/* Compact Photo Storage Usage Indicator Bar */}
+            {(() => {
+              const st = monitoring?.storageStatus || settingsData?.storageStatus;
+              if (!st) return null;
+              const barPct = Math.min(100, Math.max(0, st.usagePct));
+              const isCritical = st.status === 'critical';
+              const isWarning = st.status === 'warning';
+              return (
+                <div
+                  className={`mt-3 rounded-xl border px-3.5 py-2.5 ${
+                    isCritical
+                      ? 'storage-banner-critical border-2'
+                      : isWarning
+                      ? 'storage-banner-warning border-2'
+                      : 'border-slate-200 bg-slate-50/90'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <HardDrive
+                        className={`h-4 w-4 shrink-0 ${
+                          isCritical
+                            ? 'text-yellow-300'
+                            : isWarning
+                            ? 'text-amber-600'
+                            : 'text-sky-600'
+                        }`}
+                      />
+                      <span className="font-extrabold">
+                        Kapasitas Penyimpanan Foto
+                      </span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide ${
+                          isCritical
+                            ? 'bg-red-950/70 text-yellow-200 border border-red-400/60'
+                            : isWarning
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-emerald-600 text-white'
+                        }`}
+                      >
+                        {isCritical
+                          ? 'Kritis ≥90%'
+                          : isWarning
+                          ? 'Waspada ≥75%'
+                          : 'Aman'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
+                      <span>
+                        {st.usedMb.toFixed(2)} MB / {st.quotaMb.toLocaleString('id-ID')} MB ({st.usagePct.toFixed(1)}%)
+                      </span>
+                      <span className="opacity-60">·</span>
+                      <span>{st.totalPhotos.toLocaleString('id-ID')} foto tersimpan</span>
+                      {st.source === 'db_estimate' && (
+                        <span className="font-sans text-[10px] opacity-80">(estimasi)</span>
+                      )}
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('targets')}
+                          className="ml-1 underline underline-offset-2 font-sans text-[11px] font-extrabold cursor-pointer"
+                        >
+                          Atur Kuota
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-700/80">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        isCritical
+                          ? 'bg-yellow-300'
+                          : isWarning
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                      }`}
+                      style={{ width: `${Math.max(barPct, st.totalPhotos > 0 ? 2 : 0)}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
             <div
               className={`mt-3 grid gap-1.5 sm:gap-2 border-t border-slate-200 pt-3 sm:flex sm:flex-wrap sm:items-center ${
                 isSuperAdmin ? 'grid-cols-3' : 'grid-cols-2'
@@ -4362,17 +4686,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
 
               {isSuperAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setShowPurgeModal(true)}
-                  className="col-span-2 sm:col-span-1 inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-red-700 whitespace-nowrap transition sm:ml-auto"
-                >
-                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    <span className="sm:hidden">Hapus Data Terfilter</span>
-                    <span className="hidden sm:inline">Hapus Foto &amp; Data Terfilter</span>
-                  </span>
-                </button>
+                <div className="col-span-2 sm:col-span-1 flex items-center gap-1.5 sm:ml-auto">
+                  <button
+                    type="button"
+                    disabled={totalFilteredMonitoringPhotos === 0}
+                    onClick={() => setPurgeModalMode('photos_only')}
+                    title={
+                      totalFilteredMonitoringPhotos === 0
+                        ? 'Tidak ada lampiran foto pada data terfilter'
+                        : `Hapus ${totalFilteredMonitoringPhotos} lampiran foto saja (data laporan tetap aman)`
+                    }
+                    className="flex-1 sm:flex-none inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-amber-500 bg-amber-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition"
+                  >
+                    <ImageOff className="h-3.5 w-3.5 shrink-0" />
+                    <span>Hapus Foto ({totalFilteredMonitoringPhotos})</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={totalFilteredMonitoringRecords === 0}
+                    onClick={() => setPurgeModalMode('all')}
+                    title="Hapus permanen seluruh data laporan terfilter beserta fotonya"
+                    className="flex-1 sm:flex-none inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-red-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Hapus Data</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -4467,53 +4806,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
 
                         <td className="px-3.5 py-3 align-top">
-                          <div className="flex flex-wrap gap-1.5 max-w-[140px]">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onOpenPhoto({
-                                  url: r.photoUrl,
-                                  title: `${r.userName} · ${r.clientName}`,
-                                  subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
-                                  notes: r.notes,
-                                  lat: r.lat,
-                                  lng: r.lng,
-                                })
-                              }
-                              className="group relative h-11 w-11 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-600"
-                              title="Klik untuk memperbesar foto"
-                            >
-                              <img
-                                src={r.photoUrl}
-                                alt={r.clientName}
-                                loading="lazy"
-                                className="h-full w-full object-cover"
-                              />
-                            </button>
-                            {r.adminAttachments?.map((att: any) => (
-                              <button
-                                key={`att-${att.id}`}
-                                type="button"
-                                onClick={() =>
-                                  onOpenPhoto({
-                                    url: att.photoUrl,
-                                    title: `Lampiran Admin · ${r.userName}`,
-                                    subtitle: formatDateTimeWIB(att.createdAt),
-                                    notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                  })
-                                }
-                                className="h-11 w-11 overflow-hidden rounded-lg border-2 border-amber-500"
-                                title={att.note || 'Lampiran Admin'}
-                              >
-                                <img
-                                  src={att.photoUrl}
-                                  alt="Lampiran Admin"
-                                  loading="lazy"
-                                  className="h-full w-full object-cover"
-                                />
-                              </button>
-                            ))}
-                          </div>
+                          {!r.photoUrl && !r.adminAttachments?.length ? (
+                            <span className="text-xs text-slate-400">-</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5 max-w-[140px]">
+                              {r.photoUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: r.photoUrl,
+                                      title: `${r.userName} · ${r.clientName}`,
+                                      subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
+                                      notes: r.notes,
+                                      lat: r.lat,
+                                      lng: r.lng,
+                                    })
+                                  }
+                                  className="group relative h-11 w-11 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-600"
+                                  title="Klik untuk memperbesar foto"
+                                >
+                                  <img
+                                    src={r.photoUrl}
+                                    alt={r.clientName}
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              )}
+                              {r.adminAttachments?.map((att: any) => (
+                                <button
+                                  key={`att-${att.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: att.photoUrl,
+                                      title: `Lampiran Admin · ${r.userName}`,
+                                      subtitle: formatDateTimeWIB(att.createdAt),
+                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                    })
+                                  }
+                                  className="h-11 w-11 overflow-hidden rounded-lg border-2 border-amber-500"
+                                  title={att.note || 'Lampiran Admin'}
+                                >
+                                  <img
+                                    src={att.photoUrl}
+                                    alt="Lampiran Admin"
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </td>
 
                         <td className="px-3.5 py-3 align-top whitespace-nowrap space-y-1.5">
@@ -4529,21 +4874,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </a>
                           </div>
                           {isSuperAdmin && (
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openAttachmentModal(
-                                    'attendance',
-                                    r.id,
-                                    `${r.userName} · ${r.visitStatus} (${formatDateID(r.dateKey)})`
-                                  )
-                                }
-                                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                              >
-                                <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                <span>+ Foto Form ({r.adminAttachments?.length ?? 0})</span>
-                              </button>
+                            <div className="space-y-1.5">
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAttachmentModal(
+                                      'attendance',
+                                      r.id,
+                                      `${r.userName} · ${r.visitStatus} (${formatDateID(r.dateKey)})`
+                                    )
+                                  }
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                  <span>+ Foto Form ({r.adminAttachments?.length ?? 0})</span>
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(Boolean(r.photoUrl) || (r.adminAttachments?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmItemDelete({
+                                        mode: 'photo',
+                                        targetType: 'attendance',
+                                        targetId: r.id,
+                                        label: `${r.userName} · ${r.clientName}`,
+                                        photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
+                                      })
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                    title="Hapus foto saja (data absensi tetap tersimpan)"
+                                  >
+                                    <ImageOff className="h-3 w-3 shrink-0" />
+                                    <span>Hapus Foto</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmItemDelete({
+                                      mode: 'data',
+                                      targetType: 'attendance',
+                                      targetId: r.id,
+                                      label: `${r.userName} · ${r.clientName}`,
+                                      photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                  title="Hapus seluruh data absensi/kunjungan ini"
+                                >
+                                  <Trash2 className="h-3 w-3 shrink-0" />
+                                  <span>Hapus Data</span>
+                                </button>
+                              </div>
                             </div>
                           )}
                         </td>
@@ -4991,21 +5376,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           )}
                           {isSuperAdmin && (
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openAttachmentModal(
-                                    'daily_report',
-                                    dr.id,
-                                    `${dr.userName} · ${reportTypeLabel(dr.reportType)} (${dr.eventName || dr.clientName})`
-                                  )
-                                }
-                                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                              >
-                                <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                <span>+ Foto Form ({dr.adminAttachments?.length ?? 0})</span>
-                              </button>
+                            <div className="space-y-1.5">
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAttachmentModal(
+                                      'daily_report',
+                                      dr.id,
+                                      `${dr.userName} · ${reportTypeLabel(dr.reportType)} (${dr.eventName || dr.clientName})`
+                                    )
+                                  }
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                  <span>+ Foto Form ({dr.adminAttachments?.length ?? 0})</span>
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(dr.photos.length > 0 || (dr.adminAttachments?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmItemDelete({
+                                        mode: 'photo',
+                                        targetType: 'daily_report',
+                                        targetId: dr.id,
+                                        label: `${dr.userName} · ${dr.eventName || dr.clientName || reportTypeLabel(dr.reportType)}`,
+                                        photoCount: dr.photos.length + (dr.adminAttachments?.length ?? 0),
+                                      })
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                    title="Hapus foto saja (data laporan harian tetap utuh)"
+                                  >
+                                    <ImageOff className="h-3 w-3 shrink-0" />
+                                    <span>Hapus Foto</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmItemDelete({
+                                      mode: 'data',
+                                      targetType: 'daily_report',
+                                      targetId: dr.id,
+                                      label: `${dr.userName} · ${dr.eventName || dr.clientName || reportTypeLabel(dr.reportType)}`,
+                                      photoCount: dr.photos.length + (dr.adminAttachments?.length ?? 0),
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                  title="Hapus seluruh data laporan harian ini"
+                                >
+                                  <Trash2 className="h-3 w-3 shrink-0" />
+                                  <span>Hapus Data</span>
+                                </button>
+                              </div>
                             </div>
                           )}
                         </td>
@@ -5390,21 +5815,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           )}
                           {isSuperAdmin && (
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openAttachmentModal(
-                                    'sales_rep',
-                                    sr.id,
-                                    `${sr.userName} · ${sr.subType.toUpperCase()} (${sr.outletName || sr.clientName})`
-                                  )
-                                }
-                                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                              >
-                                <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                <span>+ Foto Form ({sr.adminAttachments?.length ?? 0})</span>
-                              </button>
+                            <div className="space-y-1.5">
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAttachmentModal(
+                                      'sales_rep',
+                                      sr.id,
+                                      `${sr.userName} · ${sr.subType.toUpperCase()} (${sr.outletName || sr.clientName})`
+                                    )
+                                  }
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                  <span>+ Foto Form ({sr.adminAttachments?.length ?? 0})</span>
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(sr.photos.length > 0 || (sr.adminAttachments?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmItemDelete({
+                                        mode: 'photo',
+                                        targetType: 'sales_rep',
+                                        targetId: sr.id,
+                                        label: `${sr.userName} · ${sr.outletName || sr.clientName || sr.subType.toUpperCase()}`,
+                                        photoCount: sr.photos.length + (sr.adminAttachments?.length ?? 0),
+                                      })
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                    title="Hapus foto saja (data laporan Sales Rep tetap utuh)"
+                                  >
+                                    <ImageOff className="h-3 w-3 shrink-0" />
+                                    <span>Hapus Foto</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmItemDelete({
+                                      mode: 'data',
+                                      targetType: 'sales_rep',
+                                      targetId: sr.id,
+                                      label: `${sr.userName} · ${sr.outletName || sr.clientName || sr.subType.toUpperCase()}`,
+                                      photoCount: sr.photos.length + (sr.adminAttachments?.length ?? 0),
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                  title="Hapus seluruh data laporan Sales Rep ini"
+                                >
+                                  <Trash2 className="h-3 w-3 shrink-0" />
+                                  <span>Hapus Data</span>
+                                </button>
+                              </div>
                             </div>
                           )}
                         </td>
@@ -5653,21 +6118,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           )}
                           {isSuperAdmin && (
-                            <div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openAttachmentModal(
-                                    'collection',
-                                    cr.id,
-                                    `${cr.userName} · ${cr.customerName} (${cr.invoiceNumber})`
-                                  )
-                                }
-                                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                              >
-                                <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                <span>+ Foto Form ({cr.adminAttachments?.length ?? 0})</span>
-                              </button>
+                            <div className="space-y-1.5">
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAttachmentModal(
+                                      'collection',
+                                      cr.id,
+                                      `${cr.userName} · ${cr.customerName} (${cr.invoiceNumber})`
+                                    )
+                                  }
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                  <span>+ Foto Form ({cr.adminAttachments?.length ?? 0})</span>
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(Boolean(cr.photoUrl) || (cr.adminAttachments?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmItemDelete({
+                                        mode: 'photo',
+                                        targetType: 'collection',
+                                        targetId: cr.id,
+                                        label: `${cr.userName} · ${cr.customerName} (${cr.invoiceNumber})`,
+                                        photoCount: (cr.photoUrl ? 1 : 0) + (cr.adminAttachments?.length ?? 0),
+                                      })
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                    title="Hapus foto saja (data penagihan tetap utuh)"
+                                  >
+                                    <ImageOff className="h-3 w-3 shrink-0" />
+                                    <span>Hapus Foto</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmItemDelete({
+                                      mode: 'data',
+                                      targetType: 'collection',
+                                      targetId: cr.id,
+                                      label: `${cr.userName} · ${cr.customerName} (${cr.invoiceNumber})`,
+                                      photoCount: (cr.photoUrl ? 1 : 0) + (cr.adminAttachments?.length ?? 0),
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                  title="Hapus seluruh data laporan penagihan ini"
+                                >
+                                  <Trash2 className="h-3 w-3 shrink-0" />
+                                  <span>Hapus Data</span>
+                                </button>
+                              </div>
                             </div>
                           )}
                         </td>
@@ -5863,20 +6368,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
                         <td className="px-3.5 py-3 align-top whitespace-nowrap">
                           {isSuperAdmin ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                openAttachmentModal(
-                                  'absence',
-                                  ab.id,
-                                  `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`
-                                )
-                              }
-                              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                            >
-                              <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                              <span>+ Foto Form ({ab.adminAttachments?.length ?? 0})</span>
-                            </button>
+                            <div className="space-y-1.5">
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAttachmentModal(
+                                      'absence',
+                                      ab.id,
+                                      `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`
+                                    )
+                                  }
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                  <span>+ Foto Form ({ab.adminAttachments?.length ?? 0})</span>
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(Boolean(ab.photoUrl) || (ab.adminAttachments?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmItemDelete({
+                                        mode: 'photo',
+                                        targetType: 'absence',
+                                        targetId: ab.id,
+                                        label: `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`,
+                                        photoCount: (ab.photoUrl ? 1 : 0) + (ab.adminAttachments?.length ?? 0),
+                                      })
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                    title="Hapus foto bukti saja (data ketidakhadiran tetap utuh)"
+                                  >
+                                    <ImageOff className="h-3 w-3 shrink-0" />
+                                    <span>Hapus Foto</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmItemDelete({
+                                      mode: 'data',
+                                      targetType: 'absence',
+                                      targetId: ab.id,
+                                      label: `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`,
+                                      photoCount: (ab.photoUrl ? 1 : 0) + (ab.adminAttachments?.length ?? 0),
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                  title="Hapus seluruh data ketidakhadiran ini"
+                                >
+                                  <Trash2 className="h-3 w-3 shrink-0" />
+                                  <span>Hapus Data</span>
+                                </button>
+                              </div>
+                            </div>
                           ) : (
                             <span className="text-xs text-slate-400">-</span>
                           )}
@@ -7076,6 +7623,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </p>
                     </div>
 
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                          <HardDrive className="h-4 w-4 text-sky-600" />
+                          <span>Batas Kuota Penyimpanan Aman (MB)</span>
+                        </label>
+                        {settingsData?.storageStatus && (
+                          <span
+                            className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-extrabold tabular-nums ${
+                              settingsData.storageStatus.status === 'critical'
+                                ? 'bg-red-700 text-white'
+                                : settingsData.storageStatus.status === 'warning'
+                                ? 'bg-amber-600 text-white'
+                                : 'bg-emerald-600 text-white'
+                            }`}
+                          >
+                            Terpakai {settingsData.storageStatus.usedMb.toFixed(2)} MB ({settingsData.storageStatus.usagePct.toFixed(1)}%)
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        min={50}
+                        max={102400}
+                        step={50}
+                        value={gStorageQuotaMb}
+                        onChange={(e) => setGStorageQuotaMb(e.target.value)}
+                        className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 font-mono text-sm font-bold text-slate-950 tabular-nums"
+                      />
+                      <p className="text-[11px] text-slate-600">
+                        Default <strong>1000 MB (1 GB)</strong>. Pengingat <strong>Waspada</strong> muncul otomatis saat ≥75% dan peringatan <strong>Kritis</strong> saat ≥90%. Kompresi foto otomatis aktif di perangkat karyawan (1–16 foto/hari maks 720px; foto ke-17+ kompresi ekstra maks 600px).
+                      </p>
+                      {settingsData?.storageStatus && (
+                        <div className="space-y-1">
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full ${
+                                settingsData.storageStatus.status === 'critical'
+                                  ? 'bg-red-600'
+                                  : settingsData.storageStatus.status === 'warning'
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500'
+                              }`}
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.max(
+                                    settingsData.storageStatus.usagePct,
+                                    settingsData.storageStatus.totalPhotos > 0 ? 2 : 0
+                                  )
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex justify-between font-mono text-[10.5px] font-semibold text-slate-500">
+                            <span>{settingsData.storageStatus.totalPhotos.toLocaleString('id-ID')} foto tersimpan</span>
+                            <span>Waspada 75% · Kritis 90%</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     <label className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 cursor-pointer">
                       <input
                         type="checkbox"
@@ -8262,43 +8871,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {/* ==================== MODAL: KONFIRMASI HAPUS PERMANEN ==================== */}
-      {showPurgeModal && (
+      {purgeModalMode && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
-          <div className="w-full max-w-md rounded-2xl border-2 border-red-500 bg-white p-6 shadow-2xl">
+          <div
+            className={`w-full max-w-md rounded-2xl border-2 bg-white p-6 shadow-2xl ${
+              purgeModalMode === 'photos_only' ? 'border-amber-500' : 'border-red-500'
+            }`}
+          >
             <div className="flex items-start gap-3">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-100 text-red-700">
-                <AlertTriangle className="h-6 w-6" />
+              <div
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                  purgeModalMode === 'photos_only'
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-red-100 text-red-700'
+                }`}
+              >
+                {purgeModalMode === 'photos_only' ? (
+                  <ImageOff className="h-6 w-6" />
+                ) : (
+                  <AlertTriangle className="h-6 w-6" />
+                )}
               </div>
               <div>
                 <h3 className="text-lg font-extrabold text-slate-950">
-                  Hapus Permanen Foto &amp; Data Terfilter?
+                  {purgeModalMode === 'photos_only'
+                    ? 'Hapus Lampiran Foto Terfilter?'
+                    : 'Hapus Permanen Data Terfilter?'}
                 </h3>
-                <p className="mt-2 text-sm text-slate-700 leading-relaxed">
-                  Tindakan ini akan menghapus <strong>permanen</strong> sebanyak{' '}
-                  <strong className="text-red-700 font-mono">
-                    {(monitoring?.records.length ?? 0) +
-                      (monitoring?.dailyReports?.length ?? 0) +
-                      (monitoring?.salesRepReports?.length ?? 0) +
-                      (monitoring?.collectionReports?.length ?? 0) +
-                      (monitoring?.absenceReports?.length ?? 0)}{' '}
-                    data laporan
-                  </strong>{' '}
-                  (Absensi/Kunjungan, Laporan Harian, Sales Rep, Kolektor, &amp; Tidak Masuk Kerja beserta lampiran admin) pada rentang tanggal{' '}
-                  <strong className="font-mono">
-                    {formatDateID(startDate)} s.d. {formatDateID(endDate)}
-                  </strong>{' '}
-                  dari Storage (<code className="font-mono">visit-photos</code>) dan Database untuk menghemat ruang penyimpanan.
-                </p>
-                <p className="mt-2 text-xs font-bold text-red-700">
-                  Data yang sudah dihapus tidak dapat dikembalikan. Pastikan Anda telah mengunduh CSV / ZIP jika diperlukan.
-                </p>
+                {purgeModalMode === 'photos_only' ? (
+                  <>
+                    <p className="mt-2 text-sm text-slate-700 leading-relaxed">
+                      Tindakan ini akan menghapus <strong>hanya lampiran foto</strong> sebanyak{' '}
+                      <strong className="text-amber-700 font-mono">
+                        {totalFilteredMonitoringPhotos} foto
+                      </strong>{' '}
+                      pada rentang tanggal{' '}
+                      <strong className="font-mono">
+                        {formatDateID(startDate)} s.d. {formatDateID(endDate)}
+                      </strong>{' '}
+                      dari Storage dan mengosongkan kolom foto di database.
+                    </p>
+                    <p className="mt-2 text-xs font-bold text-emerald-700">
+                      Seluruh data teks, nominal omzet, qty, tonase, status kehadiran, dan catatan tetap dipertahankan utuh.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="mt-2 text-sm text-slate-700 leading-relaxed">
+                      Tindakan ini akan menghapus <strong>permanen</strong> sebanyak{' '}
+                      <strong className="text-red-700 font-mono">
+                        {totalFilteredMonitoringRecords} data laporan
+                      </strong>{' '}
+                      (Absensi/Kunjungan, Laporan Harian, Sales Rep, Kolektor, &amp; Tidak Masuk Kerja beserta lampiran fotonya) pada rentang tanggal{' '}
+                      <strong className="font-mono">
+                        {formatDateID(startDate)} s.d. {formatDateID(endDate)}
+                      </strong>{' '}
+                      dari Database dan Storage.
+                    </p>
+                    <p className="mt-2 text-xs font-bold text-red-700">
+                      Seluruh data yang dihapus tidak dapat dikembalikan. Jika hanya ingin mengosongkan ruang foto, gunakan tombol &quot;Hapus Foto&quot;.
+                    </p>
+                  </>
+                )}
               </div>
             </div>
 
             <div className="mt-6 flex items-center gap-3">
               <button
                 type="button"
-                onClick={() => setShowPurgeModal(false)}
+                disabled={purging}
+                onClick={() => setPurgeModalMode(null)}
                 className="flex-1 min-h-[46px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-800 hover:bg-slate-100"
               >
                 Batal
@@ -8307,9 +8949,87 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 disabled={purging}
                 onClick={handleConfirmPurge}
-                className="flex-1 min-h-[46px] rounded-xl bg-red-600 text-sm font-extrabold text-white hover:bg-red-700 disabled:opacity-60"
+                className={`flex-1 min-h-[46px] rounded-xl text-sm font-extrabold text-white disabled:opacity-60 ${
+                  purgeModalMode === 'photos_only'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-red-600 hover:bg-red-700'
+                }`}
               >
-                {purging ? 'Menghapus...' : 'Ya, Hapus'}
+                {purging
+                  ? 'Menghapus...'
+                  : purgeModalMode === 'photos_only'
+                  ? 'Ya, Hapus Foto'
+                  : 'Ya, Hapus Data'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmItemDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div
+            className={`w-full max-w-md rounded-2xl border-2 bg-white p-6 shadow-2xl ${
+              confirmItemDelete.mode === 'photo' ? 'border-amber-500' : 'border-red-500'
+            }`}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                  confirmItemDelete.mode === 'photo'
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-red-100 text-red-700'
+                }`}
+              >
+                {confirmItemDelete.mode === 'photo' ? (
+                  <ImageOff className="h-6 w-6" />
+                ) : (
+                  <Trash2 className="h-6 w-6" />
+                )}
+              </div>
+              <div>
+                <h3 className="text-base font-extrabold text-slate-950">
+                  {confirmItemDelete.mode === 'photo'
+                    ? 'Hapus Foto Laporan Ini?'
+                    : 'Hapus Permanen Data Laporan Ini?'}
+                </h3>
+                {confirmItemDelete.mode === 'photo' ? (
+                  <p className="mt-1.5 text-xs sm:text-sm text-slate-700 leading-relaxed">
+                    Hanya <strong>{confirmItemDelete.photoCount} lampiran foto</strong> pada{' '}
+                    <strong>{confirmItemDelete.label}</strong> yang akan dihapus dari Storage &amp; database.
+                    Seluruh data teks, nominal, status, dan catatan tetap utuh.
+                  </p>
+                ) : (
+                  <p className="mt-1.5 text-xs sm:text-sm text-slate-700 leading-relaxed">
+                    Seluruh data laporan <strong>{confirmItemDelete.label}</strong> (beserta lampiran fotonya) akan dihapus permanen dari database dan tidak dapat dikembalikan.
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="mt-5 flex items-center gap-3">
+              <button
+                type="button"
+                disabled={deletingItemAction}
+                onClick={() => setConfirmItemDelete(null)}
+                className="flex-1 min-h-[42px] rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold text-slate-800 hover:bg-slate-100"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deletingItemAction}
+                onClick={() => void handleConfirmItemDelete()}
+                className={`flex-1 min-h-[42px] rounded-xl text-xs sm:text-sm font-extrabold text-white disabled:opacity-60 ${
+                  confirmItemDelete.mode === 'photo'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-red-600 hover:bg-red-700'
+                }`}
+              >
+                {deletingItemAction
+                  ? 'Menghapus...'
+                  : confirmItemDelete.mode === 'photo'
+                  ? 'Ya, Hapus Foto'
+                  : 'Ya, Hapus Data'}
               </button>
             </div>
           </div>

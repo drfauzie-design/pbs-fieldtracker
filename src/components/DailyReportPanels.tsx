@@ -36,6 +36,7 @@ import {
   gramsToTons,
   resolveProductGramasiGrams,
 } from '../utils/format';
+import { CompressedPhotoResult, countTodayUploadedPhotos } from '../utils/watermark';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { MultiPhotoPicker, StagedPhoto } from './MultiPhotoPicker';
 
@@ -295,15 +296,50 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     );
   };
 
-  const handleCameraConfirm = (dataUrl: string, capturedAt: string) => {
+  const todayUploadedPhotoCount = useMemo(
+    () => countTodayUploadedPhotos(todayData),
+    [todayData]
+  );
+
+  const stagedNewCountForTarget = (
+    target: 'stay_activity' | 'mobile_activity' | 'event_activity' | 'event_tx'
+  ) => {
+    if (target === 'stay_activity') return stayPhotos.filter((p) => !p.existingFilename).length;
+    if (target === 'mobile_activity') return mobPhotos.filter((p) => !p.existingFilename).length;
+    if (target === 'event_activity') return evActivityPhotos.filter((p) => !p.existingFilename).length;
+    return evActivityPhotos.filter((p) => !p.existingFilename).length + (evTxPhoto && !evTxPhoto.existingFilename ? 1 : 0);
+  };
+
+  const notifyExtraCompression = (photoNum: number, sizeKb: number) => {
+    onFeedback({
+      type: 'ok',
+      text: `Foto ke-${photoNum} hari ini melebihi batas 16 foto/hari — kompresi ekstra otomatis diterapkan (${sizeKb} KB, maks 600px).`,
+    });
+  };
+
+  const handleCameraConfirm = (
+    dataUrl: string,
+    capturedAt: string,
+    meta?: CompressedPhotoResult
+  ) => {
     const target = camModal.target;
     setCamModal((prev) => ({ ...prev, open: false }));
-    const photo: StagedPhoto = { dataUrl, capturedAt };
+    const photo: StagedPhoto = {
+      dataUrl,
+      capturedAt,
+      sizeKb: meta?.sizeKb,
+      compressionTier: meta?.tier,
+      photoNumberToday: meta?.photoNumberToday,
+    };
 
     if (target === 'stay_activity') setStayPhotos((p) => [...p, photo]);
     else if (target === 'mobile_activity') setMobPhotos((p) => [...p, photo]);
     else if (target === 'event_activity') setEvActivityPhotos((p) => [...p, photo]);
     else if (target === 'event_tx') setEvTxPhoto(photo);
+
+    if (meta?.tier === 'extra') {
+      notifyExtraCompression(meta.photoNumberToday, meta.sizeKb);
+    }
   };
 
   const resetSpreadingFields = () => {
@@ -1574,6 +1610,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 userName={user.fullName}
                 activityLabel={`SPG/SPB: ${stayOutlet || 'Stand'}`}
                 gpsPosition={gpsPosition}
+                existingPhotoCountToday={todayUploadedPhotoCount}
+                onExtraCompressionTriggered={notifyExtraCompression}
                 onOpenCamera={() =>
                   setCamModal({
                     open: true,
@@ -1851,6 +1889,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 userName={user.fullName}
                 activityLabel={`SMD Mobile: ${mobClient || 'Klien'}`}
                 gpsPosition={gpsPosition}
+                existingPhotoCountToday={todayUploadedPhotoCount}
+                onExtraCompressionTriggered={notifyExtraCompression}
                 onOpenCamera={() =>
                   setCamModal({
                     open: true,
@@ -2155,6 +2195,8 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 userName={user.fullName}
                 activityLabel={`Event: ${evName || 'Kegiatan'}`}
                 gpsPosition={gpsPosition}
+                existingPhotoCountToday={todayUploadedPhotoCount}
+                onExtraCompressionTriggered={notifyExtraCompression}
                 onOpenCamera={() =>
                   setCamModal({
                     open: true,
@@ -2486,6 +2528,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         activityLabel={camModal.label}
         gpsPosition={gpsPosition}
         allowFileUpload={true}
+        existingPhotoCountToday={todayUploadedPhotoCount + stagedNewCountForTarget(camModal.target)}
         onConfirm={handleCameraConfirm}
         onClose={() => setCamModal((prev) => ({ ...prev, open: false }))}
       />

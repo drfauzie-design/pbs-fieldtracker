@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../utils/api';
 import { useOnlineStatus } from './useOnlineStatus';
 
@@ -8,134 +8,209 @@ export interface QueuedAction {
   payload: Record<string, any>;
   queuedAt: string;
   label: string;
+  fingerprint?: string;
+}
+
+const ENDPOINT_BY_KIND: Record<QueuedAction['kind'], string> = {
+  attendance: '/api/attendance/record',
+  sales: '/api/sales',
+  daily_report: '/api/daily-reports',
+  collection: '/api/collector/reports',
+  sales_rep: '/api/sales-rep/reports',
+  absence: '/api/absence-reports',
+};
+
+function readQueueFromStorage(storageKey: string | null): QueuedAction[] {
+  if (!storageKey) return [];
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is QueuedAction =>
+        Boolean(item && typeof item === 'object' && typeof item.id === 'string' && item.kind in ENDPOINT_BY_KIND)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeQueueToStorage(storageKey: string | null, items: QueuedAction[]): boolean {
+  if (!storageKey) return false;
+  try {
+    if (items.length === 0) {
+      localStorage.removeItem(storageKey);
+    } else {
+      localStorage.setItem(storageKey, JSON.stringify(items));
+    }
+    return true;
+  } catch (err) {
+    console.warn('[OfflineQueue] Gagal menyimpan antrean ke localStorage (kuota penuh/tidak tersedia):', err);
+    return false;
+  }
+}
+
+function buildPayloadFingerprint(kind: QueuedAction['kind'], payload: Record<string, any>): string {
+  const ts =
+    payload?.capturedAt ||
+    payload?.reportedAt ||
+    payload?.visitedAt ||
+    payload?.submittedAt ||
+    '';
+  const target =
+    payload?.clientName ||
+    payload?.outletName ||
+    payload?.invoiceId ||
+    payload?.eventName ||
+    payload?.absenceType ||
+    '';
+  const rawPhoto = String(payload?.photoBase64 || payload?.photoDataUrl || '');
+  const photoSig = rawPhoto ? `${rawPhoto.length}:${rawPhoto.slice(-24)}` : '';
+  const multiPhotoSig = Array.isArray(payload?.photos)
+    ? `p${payload.photos.length}:${String(payload.photos[0]?.dataUrl || '').slice(-16)}`
+    : Array.isArray(payload?.activityPhotos)
+    ? `a${payload.activityPhotos.length}:${String(payload.activityPhotos[0]?.dataUrl || '').slice(-16)}`
+    : '';
+  return `${kind}|${ts}|${target}|${photoSig}|${multiPhotoSig}`;
 }
 
 export function useOfflineQueue(userId: number | null, onSynced?: () => void) {
   const isOnline = useOnlineStatus();
   const storageKey = userId ? `pbs_offline_queue_${userId}` : null;
-  const [queue, setQueue] = useState<QueuedAction[]>([]);
+  const [queue, setQueue] = useState<QueuedAction[]>(() => readQueueFromStorage(storageKey));
   const [syncing, setSyncing] = useState(false);
 
-  // Load persisted offline queue when user changes
+  // Synchronous mutex & in-flight tracking prevent duplicate concurrent submissions
+  const flushingRef = useRef(false);
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+  const onSyncedRef = useRef(onSynced);
+  onSyncedRef.current = onSynced;
+
+  // Load persisted offline queue when active user changes
   useEffect(() => {
-    if (!storageKey) {
-      setQueue([]);
-      return;
-    }
-    try {
-      const raw = localStorage.getItem(storageKey);
-      setQueue(raw ? JSON.parse(raw) : []);
-    } catch {
-      setQueue([]);
-    }
+    setQueue(readQueueFromStorage(storageKey));
   }, [storageKey]);
 
-  const persistQueue = useCallback(
-    (next: QueuedAction[]) => {
-      setQueue(next);
-      if (storageKey) {
-        try {
-          localStorage.setItem(storageKey, JSON.stringify(next));
-        } catch {
-          // Storage quota fallback
-        }
+  // Keep queue state synced across browser tabs on the same device
+  useEffect(() => {
+    if (!storageKey || typeof window === 'undefined') return;
+    const handleStorage = (ev: StorageEvent) => {
+      if (ev.key === storageKey) {
+        setQueue(readQueueFromStorage(storageKey));
       }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [storageKey]);
+
+  const removeItemById = useCallback(
+    (itemId: string) => {
+      const latest = readQueueFromStorage(storageKey);
+      const next = latest.filter((entry) => entry.id !== itemId);
+      writeQueueToStorage(storageKey, next);
+      setQueue(next);
+      return next;
     },
     [storageKey]
   );
 
   const enqueue = useCallback(
     (item: Omit<QueuedAction, 'id' | 'queuedAt'>) => {
+      const fingerprint = buildPayloadFingerprint(item.kind, item.payload || {});
+      const latest = readQueueFromStorage(storageKey);
+
+      // Deduplicate accidental double-enqueue of the exact same submission payload
+      if (
+        fingerprint &&
+        latest.some((existing) => (existing.fingerprint || buildPayloadFingerprint(existing.kind, existing.payload || {})) === fingerprint)
+      ) {
+        setQueue(latest);
+        return;
+      }
+
       const entry: QueuedAction = {
         ...item,
         id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         queuedAt: new Date().toISOString(),
+        fingerprint,
       };
-      setQueue((prev) => {
-        const next = [...prev, entry];
-        if (storageKey) {
-          try {
-            localStorage.setItem(storageKey, JSON.stringify(next));
-          } catch {
-            // ignore
-          }
-        }
-        return next;
-      });
+
+      const next = [...latest, entry];
+      writeQueueToStorage(storageKey, next);
+      setQueue(next);
     },
     [storageKey]
   );
 
   const flushQueue = useCallback(async () => {
-    if (!storageKey || syncing || !navigator.onLine) return;
-    let current: QueuedAction[] = [];
-    try {
-      const raw = localStorage.getItem(storageKey);
-      current = raw ? JSON.parse(raw) : [];
-    } catch {
-      current = [];
+    if (!storageKey || flushingRef.current || !navigator.onLine) return;
+
+    const initialItems = readQueueFromStorage(storageKey);
+    if (initialItems.length === 0) {
+      setQueue([]);
+      return;
     }
-    if (current.length === 0) return;
 
+    flushingRef.current = true;
     setSyncing(true);
-    const remaining: QueuedAction[] = [];
-    let syncedAny = false;
+    let syncedCount = 0;
 
-    for (let i = 0; i < current.length; i++) {
-      const item = current[i];
-      try {
-        if (item.kind === 'attendance') {
-          await apiFetch('/api/attendance/record', {
-            method: 'POST',
-            body: JSON.stringify(item.payload),
-          });
-        } else if (item.kind === 'sales') {
-          await apiFetch('/api/sales', {
-            method: 'POST',
-            body: JSON.stringify(item.payload),
-          });
-        } else if (item.kind === 'daily_report') {
-          await apiFetch('/api/daily-reports', {
-            method: 'POST',
-            body: JSON.stringify(item.payload),
-          });
-        } else if (item.kind === 'collection') {
-          await apiFetch('/api/collector/reports', {
-            method: 'POST',
-            body: JSON.stringify(item.payload),
-          });
-        } else if (item.kind === 'sales_rep') {
-          await apiFetch('/api/sales-rep/reports', {
-            method: 'POST',
-            body: JSON.stringify(item.payload),
-          });
-        } else if (item.kind === 'absence') {
-          await apiFetch('/api/absence-reports', {
-            method: 'POST',
-            body: JSON.stringify(item.payload),
-          });
-        }
-        syncedAny = true;
-      } catch (err: any) {
-        // Keep in queue if network error or 5xx; discard only if 400 validation error
-        if (err?.status && err.status >= 400 && err.status < 500 && err.status !== 401) {
+    try {
+      // Process strictly one item at a time so compressed photos upload sequentially
+      // to the active storage backend (Cloudflare R2 or Supabase Storage) without duplicates.
+      while (navigator.onLine) {
+        const currentQueue = readQueueFromStorage(storageKey);
+        const nextItem = currentQueue.find((it) => !inFlightIdsRef.current.has(it.id));
+        if (!nextItem) break;
+
+        const endpoint = ENDPOINT_BY_KIND[nextItem.kind];
+        if (!endpoint) {
+          removeItemById(nextItem.id);
           continue;
         }
-        remaining.push(...current.slice(i));
-        break;
+
+        inFlightIdsRef.current.add(nextItem.id);
+        try {
+          await apiFetch(endpoint, {
+            method: 'POST',
+            body: JSON.stringify(nextItem.payload),
+          });
+          // Atomically remove succeeded item immediately from localStorage & state
+          removeItemById(nextItem.id);
+          syncedCount += 1;
+        } catch (err: any) {
+          const status = Number(err?.status || 0);
+          const isPermanentClientError =
+            status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+          if (isPermanentClientError) {
+            console.warn(
+              `[OfflineQueue] Item antrean "${nextItem.label}" ditolak (${status}) dan dihapus agar tidak menghambat sinkronisasi:`,
+              err?.message || ''
+            );
+            removeItemById(nextItem.id);
+            continue;
+          }
+          // Network drop, auth refresh needed (401), rate limit (429), or 5xx:
+          // stop sequential flush cleanly and keep remaining items queued for retry.
+          break;
+        } finally {
+          inFlightIdsRef.current.delete(nextItem.id);
+        }
+      }
+    } finally {
+      flushingRef.current = false;
+      setSyncing(false);
+      setQueue(readQueueFromStorage(storageKey));
+      if (syncedCount > 0 && onSyncedRef.current) {
+        onSyncedRef.current();
       }
     }
-
-    persistQueue(remaining);
-    setSyncing(false);
-    if (syncedAny && onSynced) {
-      onSynced();
-    }
-  }, [storageKey, syncing, persistQueue, onSynced]);
+  }, [storageKey, removeItemById]);
 
   useEffect(() => {
     if (isOnline && queue.length > 0) {
-      flushQueue();
+      void flushQueue();
     }
   }, [isOnline, queue.length, flushQueue]);
 

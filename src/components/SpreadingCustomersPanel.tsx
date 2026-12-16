@@ -8,6 +8,7 @@ import {
   Eye,
   FileSpreadsheet,
   Image as ImageIcon,
+  ImageOff,
   Lock,
   MapPin,
   Navigation,
@@ -122,7 +123,9 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
   // Modals
   const [detailCustomer, setDetailCustomer] = useState<SpreadingCustomer | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<number | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deletingPhoto, setDeletingPhoto] = useState(false);
 
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<SpreadingCustomer | null>(null);
@@ -369,6 +372,7 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
       });
       setDetailCustomer(null);
       setConfirmDeleteId(null);
+      setConfirmDeletePhotoId(null);
       await loadCustomers();
     } catch (err: any) {
       onFeedback?.({
@@ -377,6 +381,32 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
       });
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleDeleteCustomerPhoto = async (customer: SpreadingCustomer) => {
+    if (!hasAccess) return;
+    setDeletingPhoto(true);
+    try {
+      await apiFetch(`/api/spreading-customers/${customer.id}/photo`, {
+        method: 'DELETE',
+      });
+      onFeedback?.({
+        type: 'ok',
+        text: `Foto kustomer "${customer.businessName}" berhasil dihapus. Data teks & catatan tetap utuh.`,
+      });
+      setConfirmDeletePhotoId(null);
+      setDetailCustomer((prev) =>
+        prev && prev.id === customer.id ? { ...prev, photoUrl: '', photoFilename: '' } : prev
+      );
+      await loadCustomers();
+    } catch (err: any) {
+      onFeedback?.({
+        type: 'err',
+        text: err?.message || 'Gagal menghapus foto kustomer.',
+      });
+    } finally {
+      setDeletingPhoto(false);
     }
   };
 
@@ -863,6 +893,7 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
                             type="button"
                             onClick={() => {
                               setConfirmDeleteId(null);
+                              setConfirmDeletePhotoId(null);
                               setDetailCustomer(c);
                             }}
                             className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0"
@@ -1024,6 +1055,7 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
                       type="button"
                       onClick={() => {
                         setConfirmDeleteId(null);
+                        setConfirmDeletePhotoId(null);
                         setDetailCustomer(c);
                       }}
                       className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 whitespace-nowrap shrink-0"
@@ -1075,6 +1107,7 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
                 onClick={() => {
                   setDetailCustomer(null);
                   setConfirmDeleteId(null);
+                  setConfirmDeletePhotoId(null);
                 }}
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
                 aria-label="Tutup detail"
@@ -1210,13 +1243,41 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
               )}
             </div>
 
-            {confirmDeleteId === detailCustomer.id ? (
-              <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+            {confirmDeletePhotoId === detailCustomer.id ? (
+              <div className="mt-4 rounded-xl border-2 border-amber-500 bg-amber-50 p-3">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                  <ImageOff className="h-4 w-4 text-amber-700 shrink-0" />
+                  <span>Hapus foto kustomer &ldquo;{detailCustomer.businessName}&rdquo;?</span>
+                </div>
+                <p className="mt-1 text-[11px] text-amber-900">
+                  Hanya lampiran foto yang akan dihapus dari Storage &amp; database. Seluruh data kustomer, alamat, produk, dan catatan tetap utuh.
+                </p>
+                <div className="mt-2.5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeletePhotoId(null)}
+                    disabled={deletingPhoto}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteCustomerPhoto(detailCustomer)}
+                    disabled={deletingPhoto}
+                    className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-60"
+                  >
+                    {deletingPhoto ? 'Menghapus Foto...' : 'Ya, Hapus Foto'}
+                  </button>
+                </div>
+              </div>
+            ) : confirmDeleteId === detailCustomer.id ? (
+              <div className="mt-4 rounded-xl border-2 border-red-400 bg-red-50 p-3">
                 <div className="text-xs font-bold text-red-900">
                   Hapus data kustomer &ldquo;{detailCustomer.businessName}&rdquo;?
                 </div>
                 <p className="mt-0.5 text-[11px] text-red-700">
-                  Tindakan ini permanen dan tidak menghapus laporan harian asli SPG/SPB.
+                  Tindakan ini permanen (menghapus data beserta fotonya) dan tidak menghapus laporan harian asli SPG/SPB.
                 </p>
                 <div className="mt-2.5 flex items-center justify-end gap-2">
                   <button
@@ -1239,14 +1300,32 @@ export const SpreadingCustomersPanel: React.FC<SpreadingCustomersPanelProps> = (
               </div>
             ) : (
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteId(detailCustomer.id)}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100 whitespace-nowrap shrink-0"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Hapus</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {Boolean(detailCustomer.photoUrl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteId(null);
+                        setConfirmDeletePhotoId(detailCustomer.id);
+                      }}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-400 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                    >
+                      <ImageOff className="h-3.5 w-3.5" />
+                      <span>Hapus Foto</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeletePhotoId(null);
+                      setConfirmDeleteId(detailCustomer.id);
+                    }}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Hapus Data</span>
+                  </button>
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
