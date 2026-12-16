@@ -13,6 +13,8 @@ import {
   ClipboardList,
   Clock,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   History,
   Home,
@@ -22,14 +24,17 @@ import {
   Receipt,
   RefreshCw,
   ShoppingCart,
+  SlidersHorizontal,
   Store,
   Target,
   Users,
   WifiOff,
+  XCircle,
 } from 'lucide-react';
 import { useGeolocation } from '../hooks/useGeolocation';
 import { useOfflineQueue } from '../hooks/useOfflineQueue';
 import {
+  AbsenceReport,
   Announcement,
   DailyReportType,
   DateRangePreset,
@@ -44,6 +49,7 @@ import {
   MyTodayResponse,
   NOO_REGISTRATION_STATUS_LABELS,
   Product,
+  requiresAbsenceApproval,
   TargetsProgress,
   TimeSortOrder,
   User,
@@ -65,6 +71,7 @@ import {
 } from '../utils/format';
 import { sortLeaderTeamMembers } from '../utils/monitoringSort';
 import { CompressedPhotoResult, countTodayUploadedPhotos } from '../utils/watermark';
+import { AbsenceApprovalModal, AbsenceApprovalStatusBlock, resolveEffectiveApprovalStatus } from './AbsenceApprovalModal';
 import { AbsencePanel } from './AbsencePanel';
 import { AdminLiveMap } from './AdminLiveMap';
 import { AnnouncementBoard } from './AnnouncementBoard';
@@ -77,8 +84,12 @@ import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownCont
 import { LeaderTargetsPanel } from './LeaderTargetsPanel';
 import { NooOutletsPanel } from './NooOutletsPanel';
 import { SalesRepPanel } from './SalesRepPanel';
+import { SpgSmdChecklistDisplay } from './SpgSmdChecklistCard';
 import { TargetEvaluationPanel } from './TargetEvaluationPanel';
 import { WhatsAppReportPanel } from './WhatsAppReportPanel';
+import { EventTeamWorkspacePanel } from './EventTeamWorkspacePanel';
+import { LeaderSubordinateEvaluationPanel } from './LeaderSubordinateEvaluationPanel';
+import { AssistedSurveyInputPanel } from './AssistedSurveyInputPanel';
 
 import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
 
@@ -121,6 +132,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     (user.employeeCategory === 'SPG/SPB' ||
       user.employeeCategory === 'SMD' ||
       user.employeeCategory === 'Event');
+  const [teamViewMode, setTeamViewMode] = useState<'overview' | 'event'>('overview');
+  const [spgReportSubTab, setSpgReportSubTab] = useState<'daily' | 'survey'>('daily');
   const [teamTxFilter, setTeamTxFilter] = useState<'all' | 'sell_in' | 'sell_out'>('all');
   const [teamSortBy, setTeamSortBy] = useState<MonitoringSortBy>('latest');
   const [teamExportStart, setTeamExportStart] = useState(() => getTodayDateKeyJakarta());
@@ -193,11 +206,32 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   const [leaderTargets, setLeaderTargets] = useState<LeaderEmployeeTarget[]>([]);
   const [leaderGlobalTarget, setLeaderGlobalTarget] = useState<TargetsProgress['globalTarget'] | null>(null);
   const [leaderAreaMissing, setLeaderAreaMissing] = useState(false);
+  const [showTeamFilterBar, setShowTeamFilterBar] = useState(false);
   const [targetEvalRefreshKey, setTargetEvalRefreshKey] = useState(0);
   const [taskBadgeCount, setTaskBadgeCount] = useState<number>(0);
   const [taskHasDueToday, setTaskHasDueToday] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [absenceApprovalModal, setAbsenceApprovalModal] = useState<{
+    report: AbsenceReport;
+    initialDecision: 'approved' | 'rejected';
+  } | null>(null);
+
+  const pendingTeamAbsences = useMemo(() => {
+    const list: Array<{ member: LeaderTeamMember; report: AbsenceReport }> = [];
+    for (const m of teamMembers) {
+      for (const ab of m.absenceReports || []) {
+        if (
+          requiresAbsenceApproval(ab.absenceType) &&
+          resolveEffectiveApprovalStatus(ab) === 'pending' &&
+          ab.canApprove !== false
+        ) {
+          list.push({ member: m, report: ab });
+        }
+      }
+    }
+    return list;
+  }, [teamMembers]);
 
   // GPS + 30-second auto-ping
   const gps = useGeolocation(true, true);
@@ -1056,21 +1090,24 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
 
                 {/* Active Absence Notice if submitted today */}
                 {todayData?.absenceReports && todayData.absenceReports.length > 0 && (
-                  <div className="mt-3 rounded-xl border border-amber-400 bg-amber-50 px-3.5 py-2.5 text-xs font-bold text-amber-950 flex items-center justify-between gap-2">
-                    <span>
-                      Status Tidak Masuk Hari Ini:{' '}
-                      <strong className="text-orange-700">
-                        {todayData.absenceReports[0].absenceType}
-                      </strong>{' '}
-                      ({todayData.absenceReports[0].reason})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('absence')}
-                      className="text-xs font-extrabold underline shrink-0"
-                    >
-                      Lihat
-                    </button>
+                  <div className="mt-3 rounded-xl border border-amber-500/70 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 text-xs font-bold text-amber-950 dark:text-amber-100 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>
+                        Status Tidak Masuk Hari Ini:{' '}
+                        <strong className="text-orange-700 dark:text-amber-300">
+                          {todayData.absenceReports[0].absenceType}
+                        </strong>{' '}
+                        ({todayData.absenceReports[0].reason})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('absence')}
+                        className="text-xs font-extrabold underline shrink-0 cursor-pointer"
+                      >
+                        Lihat
+                      </button>
+                    </div>
+                    <AbsenceApprovalStatusBlock report={todayData.absenceReports[0]} compact />
                   </div>
                 )}
 
@@ -1578,54 +1615,95 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             />
           )}
 
-          {effectiveReportCategory === 'SPG/SPB' && (
-            <DailyReportPanels
-              user={user}
-              products={products}
-              todayData={todayData}
-              gpsPosition={gps.position}
-              refreshPosition={gps.refreshPosition}
-              isOnline={offline.isOnline}
-              enqueueOffline={offline.enqueue}
-              onSubmitted={loadWorkspaceData}
-              onFeedback={setFeedback}
-              onOpenPhoto={onOpenPhoto}
-              forcedMode="spg_stay"
-              hideModeSelector={true}
-            />
-          )}
+          {(effectiveReportCategory === 'SPG/SPB' || effectiveReportCategory === 'SMD') && (() => {
+            const latestDailyStore =
+              todayData?.dailyReports?.[0]?.clientName ||
+              todayData?.visits?.[0]?.clientName ||
+              '';
+            return (
+              <div className="space-y-4">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-2.5 shadow-xs flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSpgReportSubTab('daily')}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold transition ${
+                        spgReportSubTab === 'daily'
+                          ? 'bg-orange-600 text-white shadow-xs'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      <ClipboardList className="h-3.5 w-3.5" />
+                      <span>
+                        {effectiveReportCategory === 'SPG/SPB'
+                          ? 'Laporan Harian SPG & Ceklis'
+                          : 'Laporan Harian SMD & Ceklis'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSpgReportSubTab('survey')}
+                      className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold transition ${
+                        spgReportSubTab === 'survey'
+                          ? 'bg-blue-900 text-white shadow-xs'
+                          : 'bg-blue-50 dark:bg-blue-950/50 text-blue-900 dark:text-blue-200 border border-blue-200 dark:border-blue-800 hover:bg-blue-100'
+                      }`}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      <span>Kuesioner Frozen Food (Mewakili Responden)</span>
+                    </button>
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 px-1">
+                    {spgReportSubTab === 'survey'
+                      ? 'Terhubung ke Rekap Kuesioner Terpadu'
+                      : `Kategori: ${effectiveReportCategory}`}
+                  </span>
+                </div>
 
-          {effectiveReportCategory === 'SMD' && (
-            <DailyReportPanels
-              user={user}
-              products={products}
-              todayData={todayData}
-              gpsPosition={gps.position}
-              refreshPosition={gps.refreshPosition}
-              isOnline={offline.isOnline}
-              enqueueOffline={offline.enqueue}
-              onSubmitted={loadWorkspaceData}
-              onFeedback={setFeedback}
-              onOpenPhoto={onOpenPhoto}
-              forcedMode="spg_mobile"
-              hideModeSelector={true}
-            />
-          )}
+                {spgReportSubTab === 'daily' ? (
+                  <DailyReportPanels
+                    user={user}
+                    products={products}
+                    todayData={todayData}
+                    gpsPosition={gps.position}
+                    refreshPosition={gps.refreshPosition}
+                    isOnline={offline.isOnline}
+                    enqueueOffline={offline.enqueue}
+                    onSubmitted={loadWorkspaceData}
+                    onFeedback={setFeedback}
+                    onOpenPhoto={onOpenPhoto}
+                    forcedMode={effectiveReportCategory === 'SPG/SPB' ? 'spg_stay' : 'spg_mobile'}
+                    hideModeSelector={true}
+                  />
+                ) : (
+                  <AssistedSurveyInputPanel
+                    currentUser={user}
+                    mode="spg"
+                    defaultLocationContext={latestDailyStore}
+                    isOnline={offline.isOnline}
+                    enqueueOffline={(action) => offline.enqueue(action)}
+                    onFeedback={setFeedback}
+                    showMyRecentList={true}
+                  />
+                )}
+              </div>
+            );
+          })()}
 
           {effectiveReportCategory === 'Event' && (
-            <DailyReportPanels
-              user={user}
-              products={products}
-              todayData={todayData}
-              gpsPosition={gps.position}
-              refreshPosition={gps.refreshPosition}
+            <EventTeamWorkspacePanel
+              currentUser={user}
               isOnline={offline.isOnline}
-              enqueueOffline={offline.enqueue}
-              onSubmitted={loadWorkspaceData}
+              enqueueOffline={(action) => offline.enqueue(action)}
               onFeedback={setFeedback}
-              onOpenPhoto={onOpenPhoto}
-              forcedMode="event"
-              hideModeSelector={true}
+              onOpenPhoto={(ph) =>
+                onOpenPhoto({
+                  url: ph.url || ph.src || '',
+                  title: ph.title || 'Foto Event',
+                  subtitle: ph.subtitle,
+                })
+              }
+              todayPhotoCount={countTodayUploadedPhotos(todayData)}
             />
           )}
 
@@ -1690,6 +1768,33 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             </button>
           </div>
 
+          <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-1.5 shadow-xs">
+            <button
+              type="button"
+              onClick={() => setTeamViewMode('overview')}
+              className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold transition ${
+                teamViewMode === 'overview'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Users className="h-4 w-4 shrink-0" />
+              <span>Monitoring &amp; Evaluasi Tim</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTeamViewMode('event')}
+              className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-extrabold transition ${
+                teamViewMode === 'event'
+                  ? 'bg-orange-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <span>🎪</span>
+              <span>Laporan &amp; Kuesioner Tim Event</span>
+            </button>
+          </div>
+
           {leaderAreaMissing && (
             <div className="rounded-2xl border-2 border-amber-500 bg-amber-50 p-5 text-center space-y-2">
               <div className="text-sm sm:text-base font-extrabold text-amber-950">
@@ -1701,13 +1806,166 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             </div>
           )}
 
+          {!leaderAreaMissing && teamViewMode === 'event' && (
+            <EventTeamWorkspacePanel
+              currentUser={user}
+              isOnline={offline.isOnline}
+              enqueueOffline={(action) => offline.enqueue(action)}
+              onFeedback={setFeedback}
+              onOpenPhoto={(ph) =>
+                onOpenPhoto({
+                  url: ph.url || ph.src || '',
+                  title: ph.title || 'Foto Event',
+                  subtitle: ph.subtitle,
+                })
+              }
+              todayPhotoCount={countTodayUploadedPhotos(todayData)}
+            />
+          )}
+
+          {teamViewMode === 'overview' && (
+          <>
+          {/* Panel Persetujuan Sakit / Izin Tim Downline */}
+          {!leaderAreaMissing && pendingTeamAbsences.length > 0 && (
+            <section className="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0f172a] px-4 py-2.5 text-white border-b border-slate-800">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold">
+                  <Clock className="h-4 w-4 text-amber-400 shrink-0" />
+                  <span>
+                    Persetujuan Sakit &amp; Izin Tim ({pendingTeamAbsences.length} menunggu)
+                  </span>
+                </div>
+                <span className="text-[11px] text-amber-300 font-semibold">
+                  Perlu tindakan persetujuan atasan
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {pendingTeamAbsences.map(({ member, report }) => (
+                  <div
+                    key={`pending-abs-${report.id}`}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-extrabold text-slate-950 dark:text-white">
+                          {member.fullName}
+                        </span>
+                        <span className="rounded bg-[#0f172a] px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
+                          {report.absenceType}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                          {formatDateID(report.startDate)}
+                          {report.endDate !== report.startDate ? ` s.d. ${formatDateID(report.endDate)}` : ''}
+                        </span>
+                      </div>
+                      <div className="text-slate-700 dark:text-slate-300">{report.reason}</div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAbsenceApprovalModal({
+                            report: { ...report, userName: member.fullName, employeeCategory: member.employeeCategory },
+                            initialDecision: 'approved',
+                          })
+                        }
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1 text-[11px] font-extrabold text-white transition cursor-pointer"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Setujui</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAbsenceApprovalModal({
+                            report: { ...report, userName: member.fullName, employeeCategory: member.employeeCategory },
+                            initialDecision: 'rejected',
+                          })
+                        }
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-red-600 hover:bg-red-700 px-3 py-1 text-[11px] font-extrabold text-white transition cursor-pointer"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        <span>Tolak</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Panel Evaluasi Bawahan oleh Leader */}
+          {!leaderAreaMissing && (
+            <LeaderSubordinateEvaluationPanel
+              currentUser={user}
+              isOnline={offline.isOnline}
+              enqueueOffline={offline.enqueue}
+              collapsible
+              defaultCollapsed
+              onFeedback={setFeedback}
+            />
+          )}
+
           {/* Filter Sell In / Sell Out, Sortir Per Karyawan & Export Excel Tim */}
           {!leaderAreaMissing && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
+            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 ${
+                  showTeamFilterBar
+                    ? 'mb-3 border-b border-slate-100 dark:border-slate-800 pb-2.5'
+                    : ''
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
+                    <span>Filter &amp; Ekspor Data Monitoring Tim</span>
+                  </div>
+                  {!showTeamFilterBar && (
+                    <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                      {formatDateID(teamExportStart)}
+                      {teamExportStart !== teamExportEnd ? ` – ${formatDateID(teamExportEnd)}` : ''}
+                    </span>
+                  )}
+                  {(teamTxFilter !== 'all' || teamSortBy !== 'latest') && (
+                    <span className="inline-flex items-center rounded-md border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 px-2 py-0.5 text-[10px] sm:text-[11px] font-extrabold text-orange-700 dark:text-orange-300 whitespace-nowrap">
+                      {(teamTxFilter !== 'all' ? 1 : 0) + (teamSortBy !== 'latest' ? 1 : 0)} filter aktif
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowTeamFilterBar((prev) => !prev)}
+                  aria-expanded={showTeamFilterBar}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                    showTeamFilterBar
+                      ? 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 dark:hover:text-amber-300'
+                      : 'border-orange-500 bg-orange-600 text-white hover:bg-orange-700 shadow-2xs'
+                  }`}
+                >
+                  {showTeamFilterBar ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                      <span>Sembunyikan Filter</span>
+                      <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                      <span>Tampilkan Filter &amp; Ekspor</span>
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {showTeamFilterBar && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-extrabold text-slate-700">Filter Transaksi:</span>
-                  <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                  <span className="text-xs font-extrabold text-slate-700 dark:text-slate-300">Filter Transaksi:</span>
+                  <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-900 p-1">
                     {[
                       { id: 'all', label: 'Semua' },
                       { id: 'sell_in', label: 'Sell In' },
@@ -1724,7 +1982,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               : opt.id === 'sell_out'
                               ? 'bg-emerald-700 text-white shadow-xs'
                               : 'bg-slate-900 text-white shadow-xs'
-                            : 'text-slate-700 hover:text-slate-950'
+                            : 'text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
                         }`}
                       >
                         {opt.label}
@@ -1736,7 +1994,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <label
                     htmlFor="team-sort-select"
-                    className="inline-flex items-center gap-1 text-xs font-extrabold text-slate-700 whitespace-nowrap"
+                    className="inline-flex items-center gap-1 text-xs font-extrabold text-slate-700 dark:text-slate-300 whitespace-nowrap"
                   >
                     <ArrowUpDown className="h-3.5 w-3.5 text-orange-600 shrink-0" />
                     <span>Urutkan:</span>
@@ -1745,7 +2003,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     id="team-sort-select"
                     value={teamSortBy}
                     onChange={(e) => setTeamSortBy(e.target.value as MonitoringSortBy)}
-                    className="min-h-[38px] rounded-xl border border-orange-300 bg-orange-50/40 px-2.5 text-xs font-bold text-slate-950 focus:border-orange-600 focus:outline-none"
+                    className="min-h-[38px] rounded-xl border border-orange-300 dark:border-orange-800 bg-orange-50/40 dark:bg-slate-900 px-2.5 text-xs font-bold text-slate-950 dark:text-white focus:border-orange-600 focus:outline-none"
                   >
                     {MONITORING_SORT_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -1762,7 +2020,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   value={teamExportStart}
                   onChange={(e) => setTeamExportStart(e.target.value)}
                   aria-label="Tanggal mulai ekspor Excel tim"
-                  className="min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs font-semibold text-slate-900"
+                  className="min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-semibold text-slate-900 dark:text-white"
                 />
                 <span className="text-xs text-slate-500">s.d.</span>
                 <input
@@ -1770,7 +2028,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   value={teamExportEnd}
                   onChange={(e) => setTeamExportEnd(e.target.value)}
                   aria-label="Tanggal akhir ekspor Excel tim"
-                  className="min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs font-semibold text-slate-900"
+                  className="min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-semibold text-slate-900 dark:text-white"
                 />
                 <button
                   type="button"
@@ -1790,7 +2048,9 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   <span>Buat Laporan WA</span>
                 </button>
               </div>
-            </div>
+              </div>
+              )}
+            </section>
           )}
 
           <div className="grid grid-cols-1 min-[420px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
@@ -2113,69 +2373,116 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
 
                   {/* Downline Absence Reports (Libur / Sakit / Izin / Cuti) */}
                   {m.absenceReports && m.absenceReports.length > 0 && (
-                    <div className="space-y-1.5 border-t border-slate-100 pt-2">
-                      <div className="text-xs font-bold text-amber-800">
+                    <div className="space-y-1.5 border-t border-slate-100 dark:border-slate-800 pt-2">
+                      <div className="text-xs font-bold text-amber-800 dark:text-amber-300">
                         Status Tidak Masuk ({m.absenceReports.length})
                       </div>
-                      {m.absenceReports.map((ab) => (
-                        <div
-                          key={ab.id}
-                          className="rounded-lg border border-amber-300 bg-amber-50/70 p-2.5 text-xs space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
-                              {ab.absenceType}
-                            </span>
-                            <span className="font-mono text-[11px] text-slate-700">
-                              {formatDateID(ab.startDate)}
-                              {ab.endDate !== ab.startDate ? ` - ${formatDateID(ab.endDate)}` : ''}
-                            </span>
+                      {m.absenceReports.map((ab) => {
+                        const needsApproval = requiresAbsenceApproval(ab.absenceType);
+                        const canAct = needsApproval && ab.canApprove !== false;
+                        return (
+                          <div
+                            key={ab.id}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-900/60 p-2.5 text-xs space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="rounded bg-slate-900 px-2 py-0.5 text-[10px] font-extrabold text-amber-400">
+                                {ab.absenceType}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                                {formatDateID(ab.startDate)}
+                                {ab.endDate !== ab.startDate ? ` - ${formatDateID(ab.endDate)}` : ''}
+                              </span>
+                            </div>
+
+                            <AbsenceApprovalStatusBlock report={ab} compact />
+
+                            <div className="text-slate-800 dark:text-slate-200">{ab.reason}</div>
+                            {ab.fieldNotes && (
+                              <div className="text-[11px] text-slate-600 dark:text-slate-400 italic">
+                                Catatan Lapangan: {ab.fieldNotes}
+                              </div>
+                            )}
+                            {(ab.photoUrl || (ab.adminAttachments?.length ?? 0) > 0) && (
+                              <div className="flex flex-wrap gap-1.5 pt-1">
+                                {ab.photoUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenPhoto({
+                                        url: ab.photoUrl,
+                                        title: `${m.fullName} · ${ab.absenceType}`,
+                                        subtitle: `${formatDateID(ab.startDate)} s.d. ${formatDateID(ab.endDate)}`,
+                                        notes: ab.fieldNotes || ab.reason,
+                                      })
+                                    }
+                                    className="h-10 w-10 overflow-hidden rounded-md border border-slate-300"
+                                  >
+                                    <img src={ab.photoUrl} alt="Bukti tidak masuk" className="h-full w-full object-cover" />
+                                  </button>
+                                )}
+                                {ab.adminAttachments?.map((att) => (
+                                  <button
+                                    key={`att-${att.id}`}
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenPhoto({
+                                        url: att.photoUrl,
+                                        title: `Lampiran Admin · ${m.fullName}`,
+                                        subtitle: formatDateTimeWIB(att.createdAt),
+                                        notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                      })
+                                    }
+                                    className="h-10 w-10 overflow-hidden rounded-md border-2 border-amber-500"
+                                  >
+                                    <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {canAct && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-200 dark:border-slate-700">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAbsenceApprovalModal({
+                                      report: {
+                                        ...ab,
+                                        userName: m.fullName,
+                                        employeeCategory: m.employeeCategory,
+                                        areaName: m.areaName,
+                                      },
+                                      initialDecision: 'approved',
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px] font-extrabold text-white transition cursor-pointer"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>Setujui</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAbsenceApprovalModal({
+                                      report: {
+                                        ...ab,
+                                        userName: m.fullName,
+                                        employeeCategory: m.employeeCategory,
+                                        areaName: m.areaName,
+                                      },
+                                      initialDecision: 'rejected',
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-md bg-red-600 hover:bg-red-700 px-2.5 py-1 text-[11px] font-extrabold text-white transition cursor-pointer"
+                                >
+                                  <XCircle className="h-3 w-3" />
+                                  <span>Tolak</span>
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="text-slate-800">{ab.reason}</div>
-                          {ab.fieldNotes && (
-                            <div className="text-[11px] text-slate-600 italic">
-                              Catatan Lapangan: {ab.fieldNotes}
-                            </div>
-                          )}
-                          {(ab.photoUrl || (ab.adminAttachments?.length ?? 0) > 0) && (
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {ab.photoUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: ab.photoUrl,
-                                      title: `${m.fullName} · ${ab.absenceType}`,
-                                      subtitle: `${formatDateID(ab.startDate)} s.d. ${formatDateID(ab.endDate)}`,
-                                      notes: ab.fieldNotes || ab.reason,
-                                    })
-                                  }
-                                  className="h-10 w-10 overflow-hidden rounded-md border border-slate-300"
-                                >
-                                  <img src={ab.photoUrl} alt="Bukti tidak masuk" className="h-full w-full object-cover" />
-                                </button>
-                              )}
-                              {ab.adminAttachments?.map((att) => (
-                                <button
-                                  key={`att-${att.id}`}
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: att.photoUrl,
-                                      title: `Lampiran Admin · ${m.fullName}`,
-                                      subtitle: formatDateTimeWIB(att.createdAt),
-                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                    })
-                                  }
-                                  className="h-10 w-10 overflow-hidden rounded-md border-2 border-amber-500"
-                                >
-                                  <img src={att.photoUrl} alt="Lampiran Admin" className="h-full w-full object-cover" />
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -2393,6 +2700,10 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                   {dr.totalQty} pack terjual
                                   {dr.offerNotes ? ` · Penawaran: ${dr.offerNotes}` : ''}
                                 </div>
+                                {dr.spgSmdChecklist && (
+                                  <SpgSmdChecklistDisplay checklist={dr.spgSmdChecklist} compact />
+                                )}
+
                                 {dr.salesItems.length > 0 && (
                                   <div className="font-mono space-y-0.5">
                                     {dr.salesItems.map((it, idx) => (
@@ -2633,6 +2944,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                 </div>
               ))}
             </div>
+          )}
+          </>
           )}
         </div>
       )}
@@ -3724,7 +4037,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   {sortedHistory.absenceReports.map((ab) => (
                     <div
                       key={ab.id}
-                      className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50/40 p-3"
+                      className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-3"
                     >
                       {ab.photoUrl && (
                         <button
@@ -3747,26 +4060,27 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                           />
                         </button>
                       )}
-                      <div className="min-w-0 flex-1 text-xs space-y-0.5">
+                      <div className="min-w-0 flex-1 text-xs space-y-1">
                         <div className="flex items-baseline justify-between gap-2">
                           <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
-                            <span className="text-xs sm:text-sm font-extrabold text-slate-950">
+                            <span className="text-xs sm:text-sm font-extrabold text-slate-950 dark:text-white">
                               {ab.absenceType}
                             </span>
-                            <span className="font-mono text-[11px] font-semibold text-slate-700 tabular-nums whitespace-nowrap">
+                            <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
                               · {formatDateID(ab.startDate)}
                               {ab.endDate !== ab.startDate ? ` s.d. ${formatDateID(ab.endDate)}` : ''}
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] sm:text-[11px] text-slate-500 tabular-nums whitespace-nowrap shrink-0">
+                          <span className="font-mono text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap shrink-0">
                             {formatHistoryTs(ab.submittedAt)}
                           </span>
                         </div>
-                        <div className="text-[11px] sm:text-xs text-slate-700 leading-snug">
+                        <AbsenceApprovalStatusBlock report={ab} compact />
+                        <div className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300 leading-snug">
                           {ab.reason}
                         </div>
                         {ab.fieldNotes && (
-                          <div className="text-[11px] text-amber-900 italic">
+                          <div className="text-[11px] text-amber-900 dark:text-amber-300 italic">
                             Catatan Lapangan: {ab.fieldNotes}
                           </div>
                         )}
@@ -3885,6 +4199,22 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
           </div>
         </div>
       )}
+      {/* Modal Persetujuan Sakit / Izin untuk Leader/SPV */}
+      <AbsenceApprovalModal
+        report={absenceApprovalModal?.report || null}
+        initialDecision={absenceApprovalModal?.initialDecision || 'approved'}
+        onClose={() => setAbsenceApprovalModal(null)}
+        onOpenPhoto={onOpenPhoto}
+        onProcessed={async (decision, report) => {
+          setFeedback({
+            type: 'ok',
+            text: `Pengajuan ${report.absenceType} atas nama ${report.userName || 'karyawan'} berhasil ${
+              decision === 'approved' ? 'disetujui' : 'ditolak'
+            }.`,
+          });
+          await loadWorkspaceData();
+        }}
+      />
     </div>
   );
 };

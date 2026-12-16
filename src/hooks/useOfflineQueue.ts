@@ -4,7 +4,16 @@ import { useOnlineStatus } from './useOnlineStatus';
 
 export interface QueuedAction {
   id: string;
-  kind: 'attendance' | 'sales' | 'daily_report' | 'collection' | 'sales_rep' | 'absence';
+  kind:
+    | 'attendance'
+    | 'sales'
+    | 'daily_report'
+    | 'collection'
+    | 'sales_rep'
+    | 'absence'
+    | 'leader_evaluation'
+    | 'event_activity'
+    | 'event_survey_assisted';
   payload: Record<string, any>;
   queuedAt: string;
   label: string;
@@ -18,6 +27,9 @@ const ENDPOINT_BY_KIND: Record<QueuedAction['kind'], string> = {
   collection: '/api/collector/reports',
   sales_rep: '/api/sales-rep/reports',
   absence: '/api/absence-reports',
+  leader_evaluation: '/api/leader/evaluations/batch',
+  event_activity: '/api/event/activities',
+  event_survey_assisted: '/api/event/survey/assisted',
 };
 
 function readQueueFromStorage(storageKey: string | null): QueuedAction[] {
@@ -63,6 +75,8 @@ function buildPayloadFingerprint(kind: QueuedAction['kind'], payload: Record<str
     payload?.outletName ||
     payload?.invoiceId ||
     payload?.eventName ||
+    payload?.title ||
+    payload?.dateKey ||
     payload?.absenceType ||
     '';
   const rawPhoto = String(payload?.photoBase64 || payload?.photoDataUrl || '');

@@ -439,7 +439,7 @@ export function downloadAttendanceRecapExcel(params: {
   const safeLogs = Array.isArray(dailyLogs) ? dailyLogs : [];
 
   const summaryAoa: Array<Array<string | number>> = [
-    ['REKAP ABSENSI & KEHADIRAN KARYAWAN — CV. PANGAN BERKAH SENTOSA'],
+    ['REKAP ABSENSI & VISIT LAPANGAN KARYAWAN — CV. PANGAN BERKAH SENTOSA'],
     [`Periode: ${formatDateKeyIndo(safeStart)} s.d. ${formatDateKeyIndo(safeEnd)}`],
     [`Area: ${areaLabel || 'Semua Area'}  |  Jabatan/Peran: ${categoryLabel || 'Semua Jabatan'}`],
     [],
@@ -451,19 +451,41 @@ export function downloadAttendanceRecapExcel(params: {
       'Area',
       'Sub Area',
       'Masuk Kerja',
+      'Total Visit',
+      'Hari Aktif Visit',
+      'Rata-rata Visit/Hari',
       'Libur',
       'Sakit',
       'Izin',
       'Cuti',
-      'Total Tercatat',
+      'Total Hari Tercatat',
     ],
   ];
 
   if (safeSummary.length === 0) {
-    summaryAoa.push([1, 'Belum ada data rekap absensi pada periode ini', '-', '-', '-', '-', 0, 0, 0, 0, 0, 0]);
+    summaryAoa.push([
+      1,
+      'Belum ada data rekap absensi pada periode ini',
+      '-',
+      '-',
+      '-',
+      '-',
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+    ]);
   } else {
     safeSummary.forEach((r, idx) => {
       const masuk = safeNum(r?.totalMasukKerja);
+      const totalVisits = safeNum(r?.totalVisits);
+      const visitDays = safeNum(r?.visitDays);
+      const avgVisits = safeNum(r?.avgVisitsPerWorkday);
       const libur = safeNum(r?.totalLibur);
       const sakit = safeNum(r?.totalSakit);
       const izin = safeNum(r?.totalIzin);
@@ -476,6 +498,9 @@ export function downloadAttendanceRecapExcel(params: {
         safeText(r?.areaName),
         safeText(r?.subAreaName),
         masuk,
+        totalVisits,
+        visitDays,
+        avgVisits,
         libur,
         sakit,
         izin,
@@ -487,9 +512,9 @@ export function downloadAttendanceRecapExcel(params: {
 
   const ws1 = XLSX.utils.aoa_to_sheet(summaryAoa);
   ws1['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 11 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 11 } },
-    { s: { r: 2, c: 0 }, e: { r: 2, c: 11 } },
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 14 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 14 } },
+    { s: { r: 2, c: 0 }, e: { r: 2, c: 14 } },
   ];
   ws1['!cols'] = [
     { wch: 5 },
@@ -498,16 +523,19 @@ export function downloadAttendanceRecapExcel(params: {
     { wch: 18 },
     { wch: 18 },
     { wch: 18 },
-    { wch: 14 },
-    { wch: 10 },
-    { wch: 10 },
-    { wch: 10 },
-    { wch: 10 },
+    { wch: 13 },
+    { wch: 12 },
     { wch: 15 },
+    { wch: 18 },
+    { wch: 10 },
+    { wch: 10 },
+    { wch: 10 },
+    { wch: 10 },
+    { wch: 18 },
   ];
 
   const dailyAoa: Array<Array<string | number>> = [
-    ['LOG HARIAN ABSENSI & KEHADIRAN — CV. PANGAN BERKAH SENTOSA'],
+    ['LOG HARIAN ABSENSI & VISIT LAPANGAN — CV. PANGAN BERKAH SENTOSA'],
     [`Periode: ${formatDateKeyIndo(safeStart)} s.d. ${formatDateKeyIndo(safeEnd)}`],
     [`Area: ${areaLabel || 'Semua Area'}  |  Jabatan/Peran: ${categoryLabel || 'Semua Jabatan'}`],
     [],
@@ -521,14 +549,51 @@ export function downloadAttendanceRecapExcel(params: {
       'Status Kehadiran',
       'Jam Masuk (In)',
       'Jam Pulang (Out)',
+      'Jumlah Visit',
+      'Rincian Visit Harian',
       'Catatan',
     ],
   ];
 
+  const visitDetailAoa: Array<Array<string | number>> = [
+    ['RINCIAN VISIT TIM LAPANGAN — CV. PANGAN BERKAH SENTOSA'],
+    [`Periode: ${formatDateKeyIndo(safeStart)} s.d. ${formatDateKeyIndo(safeEnd)}`],
+    [`Area: ${areaLabel || 'Semua Area'}  |  Jabatan/Peran: ${categoryLabel || 'Semua Jabatan'}`],
+    [],
+    [
+      'No',
+      'Tanggal',
+      'Jam (WIB)',
+      'Nama Karyawan',
+      'Jabatan/Peran',
+      'Area',
+      'Jenis Visit',
+      'Klien / Toko / Lokasi',
+      'Status Visit',
+      'Catatan',
+    ],
+  ];
+
+  let visitRowNo = 0;
+
   if (safeLogs.length === 0) {
-    dailyAoa.push([1, '-', 'Belum ada log harian pada periode ini', '-', '-', '-', '-', '-', '-', '-']);
+    dailyAoa.push([1, '-', 'Belum ada log harian pada periode ini', '-', '-', '-', '-', '-', '-', 0, '-', '-']);
   } else {
     safeLogs.forEach((d, idx) => {
+      const visits = Array.isArray(d?.visits) ? d.visits : [];
+      const visitCount = safeNum(d?.visitCount ?? visits.length);
+      const visitSummaryText =
+        visits.length > 0
+          ? visits
+              .map(
+                (v) =>
+                  `${v.time ? `[${formatTimeWibClient(v.time)}] ` : ''}${v.sourceLabel}: ${v.clientName}${
+                    v.visitStatus ? ` (${v.visitStatus})` : ''
+                  }`
+              )
+              .join(' | ')
+          : '-';
+
       dailyAoa.push([
         idx + 1,
         formatDateKeyIndo(d?.dateKey || ''),
@@ -539,16 +604,38 @@ export function downloadAttendanceRecapExcel(params: {
         safeText(d?.statusLabel),
         formatTimeWibClient(d?.checkInTime),
         formatTimeWibClient(d?.checkOutTime),
+        visitCount,
+        visitSummaryText,
         safeText(d?.notes),
       ]);
+
+      for (const v of visits) {
+        visitRowNo += 1;
+        visitDetailAoa.push([
+          visitRowNo,
+          formatDateKeyIndo(d?.dateKey || ''),
+          formatTimeWibClient(v.time),
+          safeText(d?.fullName),
+          safeText(d?.employeeCategory || d?.role),
+          safeText(d?.areaName),
+          safeText(v.sourceLabel),
+          safeText(v.clientName),
+          safeText(v.visitStatus),
+          safeText(v.notes),
+        ]);
+      }
     });
+  }
+
+  if (visitRowNo === 0) {
+    visitDetailAoa.push([1, '-', '-', 'Belum ada rincian visit lapangan pada periode ini', '-', '-', '-', '-', '-', '-']);
   }
 
   const ws2 = XLSX.utils.aoa_to_sheet(dailyAoa);
   ws2['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 9 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 9 } },
-    { s: { r: 2, c: 0 }, e: { r: 2, c: 9 } },
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 11 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 11 } },
+    { s: { r: 2, c: 0 }, e: { r: 2, c: 11 } },
   ];
   ws2['!cols'] = [
     { wch: 5 },
@@ -557,15 +644,37 @@ export function downloadAttendanceRecapExcel(params: {
     { wch: 18 },
     { wch: 18 },
     { wch: 18 },
-    { wch: 20 },
-    { wch: 15 },
-    { wch: 15 },
+    { wch: 22 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 42 },
     { wch: 28 },
+  ];
+
+  const ws3 = XLSX.utils.aoa_to_sheet(visitDetailAoa);
+  ws3['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 9 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 9 } },
+    { s: { r: 2, c: 0 }, e: { r: 2, c: 9 } },
+  ];
+  ws3['!cols'] = [
+    { wch: 5 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 24 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 28 },
+    { wch: 22 },
+    { wch: 32 },
   ];
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws1, 'Rekap_Absensi');
   XLSX.utils.book_append_sheet(wb, ws2, 'Log_Harian');
+  XLSX.utils.book_append_sheet(wb, ws3, 'Rincian_Visit');
 
   const filename = `Rekap_Absensi_${safeStart}_sd_${safeEnd}.xlsx`;
   return triggerXlsxDownload(wb, filename);

@@ -12,12 +12,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   CreditCard,
   Database,
   Download,
   Edit3,
   ExternalLink,
   Eye,
+  EyeOff,
   FileSpreadsheet,
   FolderArchive,
   HardDrive,
@@ -37,6 +39,8 @@ import {
   RotateCcw,
   Search,
   ShoppingCart,
+  SlidersHorizontal,
+  Sparkles,
   Store,
   Target,
   Trash2,
@@ -44,8 +48,10 @@ import {
   UserPlus,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
+  AbsenceReport,
   AdminAttachment,
   AdminMonitoringResponse,
   Announcement,
@@ -69,6 +75,7 @@ import {
   NooRegistrationStatus,
   Product,
   QuickPeriodMode,
+  requiresAbsenceApproval,
   StorageUsageStatus,
   StoreRecapSummaryItem,
   StoreSortBy,
@@ -86,7 +93,6 @@ import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseCli
 import {
   calculatePoLineItemWeightGrams,
   detectQuickPeriodMode,
-  detectRollingDatePreset,
   formatDateID,
   formatDateTimeWIB,
   formatLineItemQtyText,
@@ -98,7 +104,6 @@ import {
   formatWeightKg,
   formatWeightTons,
   getQuickPeriodRange,
-  getRollingDateRange,
   getTodayDateKeyJakarta,
   gramsToKg,
   gramsToTons,
@@ -114,15 +119,22 @@ import {
   sortMonitoringRowsByPerson,
 } from '../utils/monitoringSort';
 import { formatWaQtyText } from '../utils/whatsappReport';
+import {
+  AbsenceApprovalModal,
+  AbsenceApprovalStatusBlock,
+  resolveEffectiveApprovalStatus,
+} from './AbsenceApprovalModal';
 import { AdminLiveMap } from './AdminLiveMap';
 import { AreaRecapSection } from './AreaRecapSection';
 import { AttendanceRecapPanel } from './AttendanceRecapPanel';
 import { CompanyLogo } from './CompanyLogo';
 import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownContext';
+import { EventTeamWorkspacePanel } from './EventTeamWorkspacePanel';
 import { FieldComplianceReminderPanel } from './FieldComplianceReminderPanel';
 import { FieldWorkspace } from './FieldWorkspace';
 import { MultiProductTargetPicker } from './MultiProductTargetPicker';
 import { NooOutletsPanel } from './NooOutletsPanel';
+import { SpgSmdChecklistDisplay } from './SpgSmdChecklistCard';
 import { SpreadingCustomersPanel } from './SpreadingCustomersPanel';
 import { StoreRecapSection } from './StoreRecapSection';
 import { TargetEvaluationPanel } from './TargetEvaluationPanel';
@@ -145,6 +157,7 @@ type AdminTab =
   | 'spreading_customers'
   | 'noo_outlets'
   | 'targets'
+  | 'event_module'
   | 'announcements'
   | 'my_workspace';
 
@@ -212,6 +225,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [showAllSalesRepRows, setShowAllSalesRepRows] = useState(false);
   const [showAllCollectionRows, setShowAllCollectionRows] = useState(false);
   const [showAllAbsenceRows, setShowAllAbsenceRows] = useState(false);
+  const [absenceApprovalFilter, setAbsenceApprovalFilter] = useState<
+    'all' | 'pending' | 'approved' | 'rejected'
+  >('all');
+  const [absenceApprovalModal, setAbsenceApprovalModal] = useState<{
+    report: AbsenceReport;
+    initialDecision: 'approved' | 'rejected';
+  } | null>(null);
+  const absenceSectionRef = useRef<HTMLElement | null>(null);
+  const [showMonitoringFilterBar, setShowMonitoringFilterBar] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState<{
     reminder: boolean;
     area: boolean;
@@ -223,14 +245,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     absence: boolean;
   }>({
     reminder: false,
-    area: false,
-    store: false,
-    employee: false,
+    area: true,
+    store: true,
+    employee: true,
     daily: false,
     salesRep: false,
     collector: false,
     absence: false,
   });
+
+  const activeMonitoringFilterCount = useMemo(() => {
+    let count = 0;
+    if (filterAreaId) count += 1;
+    if (filterSubAreaId) count += 1;
+    if (filterLeaderId) count += 1;
+    if (filterUserId) count += 1;
+    if (filterStatus) count += 1;
+    if (filterReportType) count += 1;
+    if (filterTransactionType !== 'all') count += 1;
+    if (sortBy !== 'latest') count += 1;
+    return count;
+  }, [
+    filterAreaId,
+    filterSubAreaId,
+    filterLeaderId,
+    filterUserId,
+    filterStatus,
+    filterReportType,
+    filterTransactionType,
+    sortBy,
+  ]);
 
   const toggleMonitoringSection = useCallback(
     (
@@ -785,26 +829,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [todayKey]
   );
 
-  const activeRollingPreset = useMemo(
-    () => detectRollingDatePreset(draftStartDate, draftEndDate, false),
-    [draftStartDate, draftEndDate]
-  );
-
-  const applyRollingQuickPeriod = useCallback(
-    (preset: '7d' | '30d') => {
-      const range = getRollingDateRange(preset, todayKey);
-      setDraftStartDate(range.startDate);
-      setDraftEndDate(range.endDate);
-      startFilterTransition(() => {
-        setStartDate(range.startDate);
-        setEndDate(range.endDate);
-      });
-    },
-    [todayKey]
-  );
-
-
-
   const effectiveUsers = useMemo(
     () => (isSuperAdmin ? users : monitoring?.scopeUsers || []),
     [isSuperAdmin, users, monitoring?.scopeUsers]
@@ -1049,6 +1073,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       ),
     [monitoring?.absenceReports, sortBy, empSortStatsMap]
   );
+
+  const absenceApprovalCounts = useMemo(() => {
+    let pending = 0;
+    let approved = 0;
+    let rejected = 0;
+    for (const ab of displayedAbsenceReports) {
+      if (!requiresAbsenceApproval(ab.absenceType)) continue;
+      const status = resolveEffectiveApprovalStatus(ab);
+      if (status === 'pending') pending += 1;
+      else if (status === 'approved') approved += 1;
+      else if (status === 'rejected') rejected += 1;
+    }
+    return {
+      all: displayedAbsenceReports.length,
+      pending,
+      approved,
+      rejected,
+    };
+  }, [displayedAbsenceReports]);
+
+  const pendingApprovalAbsenceReports = useMemo(
+    () =>
+      displayedAbsenceReports.filter(
+        (ab) =>
+          Boolean(ab.canApprove) &&
+          requiresAbsenceApproval(ab.absenceType) &&
+          resolveEffectiveApprovalStatus(ab) === 'pending'
+      ),
+    [displayedAbsenceReports]
+  );
+
+  const filteredMonitoringAbsenceReports = useMemo(() => {
+    if (absenceApprovalFilter === 'all') return displayedAbsenceReports;
+    return displayedAbsenceReports.filter((ab) => {
+      if (!requiresAbsenceApproval(ab.absenceType)) return false;
+      return resolveEffectiveApprovalStatus(ab) === absenceApprovalFilter;
+    });
+  }, [displayedAbsenceReports, absenceApprovalFilter]);
 
   const displayedStoreSummary = useMemo(() => {
     const raw = monitoring?.storeSummary || [];
@@ -3488,6 +3550,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleApproveAnnouncement = async (id: number) => {
+    try {
+      await apiFetch(`/api/admin/announcements/${id}/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ decision: 'approved' }),
+      });
+      setFeedback({ type: 'ok', text: 'Pengumuman Tim Event berhasil disetujui dan aktif.' });
+      await loadAdminMasterData();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Gagal menyetujui pengumuman.' });
+    }
+  };
+
+  const handleRejectAnnouncement = async (id: number) => {
+    const reason = window.prompt('Tuliskan alasan penolakan pengumuman Tim Event (wajib diisi):');
+    if (reason === null) return;
+    if (reason.trim().length < 3) {
+      setFeedback({ type: 'err', text: 'Alasan penolakan wajib diisi minimal 3 karakter.' });
+      return;
+    }
+    try {
+      await apiFetch(`/api/admin/announcements/${id}/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ decision: 'rejected', approvalNote: reason.trim() }),
+      });
+      setFeedback({ type: 'ok', text: 'Pengumuman Tim Event ditolak.' });
+      await loadAdminMasterData();
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Gagal menolak pengumuman.' });
+    }
+  };
+
   // ==================== COMPANY LOGO UPLOAD / RESET ====================
   const handleLogoFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -3575,6 +3669,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               id: 'targets',
               label: isSuperAdmin ? 'Target & Pengaturan' : 'Evaluasi Target Tim',
               icon: <Target className="h-4 w-4 shrink-0" />,
+              show: true,
+            },
+            {
+              id: 'event_module',
+              label: 'Tim Event',
+              icon: <Sparkles className="h-4 w-4 shrink-0" />,
               show: true,
             },
             { id: 'announcements', label: 'Pengumuman', icon: <Megaphone className="h-4 w-4 shrink-0" />, show: isSuperAdmin },
@@ -3832,33 +3932,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {p.label}
                   </button>
                 ))}
-                {(
-                  [
-                    { id: '7d', label: '7 Hari' },
-                    { id: '30d', label: '30 Hari' },
-                  ] as const
-                ).map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => applyRollingQuickPeriod(p.id)}
-                    className={`min-h-[32px] rounded-lg px-2.5 sm:px-3 py-1 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                      activeRollingPreset === p.id
-                        ? 'bg-orange-600 text-white shadow-xs'
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
               </div>
-              {activeQuickPeriod === 'custom' &&
-                activeRollingPreset !== '7d' &&
-                activeRollingPreset !== '30d' && (
-                  <span className="rounded-lg border border-amber-500/50 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 text-[11px] font-bold text-amber-900 dark:text-amber-200 whitespace-nowrap">
-                    Kustom: {formatDateID(draftStartDate)} – {formatDateID(draftEndDate)}
-                  </span>
-                )}
+              {activeQuickPeriod === 'custom' && (
+                <span className="rounded-lg border border-amber-500/50 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 text-[11px] font-bold text-amber-900 dark:text-amber-200 whitespace-nowrap">
+                  Kustom: {formatDateID(draftStartDate)} – {formatDateID(draftEndDate)}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
@@ -4114,6 +4193,141 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
+          {/* Pending Supervisor Approval Quick Panel for Sakit & Izin */}
+          {pendingApprovalAbsenceReports.length > 0 && (
+            <section className="rounded-2xl border border-amber-500/60 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                    <Clock className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
+                        Persetujuan Sakit &amp; Izin Menunggu Atasan
+                      </h2>
+                      <span className="inline-flex items-center rounded-md border border-amber-500/60 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 font-mono text-[11px] font-extrabold text-amber-900 dark:text-amber-200 tabular-nums">
+                        {pendingApprovalAbsenceReports.length} menunggu
+                      </span>
+                    </div>
+                    <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-400">
+                      Tinjau pengajuan Sakit dan Izin karyawan lalu berikan keputusan Setujui atau Tolak beserta catatan.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAbsenceApprovalFilter('pending');
+                    setCollapsedSections((prev) => ({ ...prev, absence: false }));
+                    window.setTimeout(() => {
+                      absenceSectionRef.current?.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'start',
+                      });
+                    }, 80);
+                  }}
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1 text-xs font-bold text-slate-800 dark:text-slate-200 hover:border-orange-500 hover:text-orange-700 dark:hover:text-orange-300 transition whitespace-nowrap"
+                >
+                  <span>Lihat Tabel Lengkap</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                {pendingApprovalAbsenceReports.slice(0, 6).map((ab) => (
+                  <div
+                    key={`pending-absence-${ab.id}`}
+                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/70 p-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-block rounded bg-slate-900 px-2 py-0.5 text-[11px] font-extrabold text-amber-400">
+                            {ab.absenceType}
+                          </span>
+                          <span className="font-extrabold text-xs sm:text-sm text-slate-950 dark:text-white truncate">
+                            {ab.userName || '-'}
+                          </span>
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                            ({ab.employeeCategory})
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                          {formatDateID(ab.startDate)}
+                          {ab.endDate !== ab.startDate ? ` s.d. ${formatDateID(ab.endDate)}` : ''}
+                          {ab.areaName ? ` · ${ab.areaName}` : ''}
+                        </div>
+                        <p className="text-xs text-slate-700 dark:text-slate-300 line-clamp-2">
+                          {ab.reason}
+                        </p>
+                      </div>
+                      {ab.photoUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPhoto({
+                              url: ab.photoUrl,
+                              title: `${ab.userName} · ${ab.absenceType}`,
+                              subtitle: `${formatDateID(ab.startDate)} - ${formatDateID(ab.endDate)}`,
+                              notes: ab.fieldNotes || ab.reason,
+                            })
+                          }
+                          className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-300 dark:border-slate-700 hover:border-orange-500"
+                          title="Lihat foto bukti"
+                        >
+                          <img
+                            src={ab.photoUrl}
+                            alt="Bukti tidak masuk"
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 dark:border-slate-800">
+                      <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                        Diajukan {formatDateTimeWIB(ab.submittedAt)}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAbsenceApprovalModal({
+                              report: ab,
+                              initialDecision: 'approved',
+                            })
+                          }
+                          className="inline-flex min-h-[30px] items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-extrabold text-white hover:bg-emerald-700 transition"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>Setujui</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAbsenceApprovalModal({
+                              report: ab,
+                              initialDecision: 'rejected',
+                            })
+                          }
+                          className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-red-500/60 bg-red-50 dark:bg-red-950/60 px-2.5 py-1 text-xs font-extrabold text-red-700 dark:text-red-200 hover:bg-red-100 dark:hover:bg-red-950 transition"
+                        >
+                          <XCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span>Tolak</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {pendingApprovalAbsenceReports.length > 6 && (
+                <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                  +{pendingApprovalAbsenceReports.length - 6} pengajuan lainnya menunggu persetujuan di tabel Monitoring Tidak Masuk Kerja.
+                </div>
+              )}
+            </section>
+          )}
+
           {/* Dedicated Attendance & Daily Report Reminder Panel (SPG/SPB · SMD · Event) */}
           <FieldComplianceReminderPanel
             monitoring={monitoring}
@@ -4295,15 +4509,88 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Filter & Export / Purge Bar */}
           <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
-              <div className="flex items-center gap-2 text-xs font-extrabold text-slate-900 dark:text-white">
-                <Search className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
-                <span>Filter &amp; Ekspor Data Monitoring</span>
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 ${
+                showMonitoringFilterBar
+                  ? 'mb-3 border-b border-slate-100 dark:border-slate-800 pb-2.5'
+                  : ''
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
+                  <span>Filter &amp; Ekspor Data Monitoring</span>
+                </div>
+                {!showMonitoringFilterBar && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                    {formatDateID(startDate)}
+                    {startDate !== endDate ? ` – ${formatDateID(endDate)}` : ''}
+                  </span>
+                )}
+                {activeMonitoringFilterCount > 0 && (
+                  <span className="inline-flex items-center rounded-md border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 px-2 py-0.5 text-[10px] sm:text-[11px] font-extrabold text-orange-700 dark:text-orange-300 whitespace-nowrap">
+                    {activeMonitoringFilterCount} filter aktif
+                  </span>
+                )}
               </div>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                Sesuaikan rentang tanggal, wilayah, peran, atau ekspor laporan
-              </span>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {showMonitoringFilterBar && (
+                  <span className="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
+                    Sesuaikan rentang tanggal, wilayah, peran, atau ekspor laporan
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowMonitoringFilterBar((prev) => !prev)}
+                  aria-expanded={showMonitoringFilterBar}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                    showMonitoringFilterBar
+                      ? 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 dark:hover:text-amber-300'
+                      : 'border-orange-500 bg-orange-600 text-white hover:bg-orange-700 shadow-2xs'
+                  }`}
+                >
+                  {showMonitoringFilterBar ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                      <span>Sembunyikan Filter</span>
+                      <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                      <span>Tampilkan Filter &amp; Ekspor</span>
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
+
+            {!showMonitoringFilterBar &&
+              (monitoring?.storageStatus?.status === 'critical' ||
+                settingsData?.storageStatus?.status === 'critical') && (
+                <div className="mt-2.5 storage-banner-critical rounded-xl border-2 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-extrabold">
+                    <HardDrive className="h-4 w-4 text-yellow-300 shrink-0" />
+                    <span>
+                      Kapasitas Foto Kritis (
+                      {(monitoring?.storageStatus || settingsData?.storageStatus)?.usagePct.toFixed(1)}
+                      %)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMonitoringFilterBar(true)}
+                    className="underline underline-offset-2 font-extrabold text-[11px] cursor-pointer"
+                  >
+                    Kelola / Hapus Foto
+                  </button>
+                </div>
+              )}
+
+            {showMonitoringFilterBar && (
+              <>
             <div className="grid grid-cols-2 gap-2 sm:gap-2.5 lg:grid-cols-5">
               {/* Baris 1: Tanggal Mulai | Tanggal Akhir */}
               <div className="min-w-0">
@@ -4714,6 +5001,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
             </div>
+              </>
+            )}
 
             {/* Monitoring Table */}
             <div className="mt-4 overflow-x-auto rounded-xl border border-slate-200">
@@ -5256,6 +5545,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <div>
                               <strong>Penawaran:</strong> {dr.offerNotes}
                             </div>
+                          )}
+                          {dr.spgSmdChecklist && (
+                            <SpgSmdChecklistDisplay checklist={dr.spgSmdChecklist} compact />
                           )}
                           {dr.reportType === 'event' && (
                             <div className="space-y-0.5">
@@ -6208,6 +6500,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Absence (Libur / Sakit / Izin / Cuti) Monitoring Table */}
           <section
+            ref={absenceSectionRef}
             className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
               collapsedSections.absence ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
             }`}
@@ -6221,17 +6514,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }`}
             >
               <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
                     Monitoring Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
                   </h2>
                   <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
                     · {displayedAbsenceReports.length} catatan
                   </span>
+                  {absenceApprovalCounts.pending > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/60 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-extrabold text-amber-900 dark:text-amber-200 whitespace-nowrap">
+                      <Clock className="h-3 w-3 shrink-0" />
+                      <span>{absenceApprovalCounts.pending} menunggu persetujuan</span>
+                    </span>
+                  )}
                 </div>
                 {!collapsedSections.absence && (
                   <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
-                    Catatan tidak masuk kerja sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                    Catatan tidak masuk kerja &amp; persetujuan Sakit/Izin sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
                   </p>
                 )}
               </div>
@@ -6247,12 +6546,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {!collapsedSections.absence && (
             <>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: 'all', label: `Semua (${absenceApprovalCounts.all})` },
+                    {
+                      key: 'pending',
+                      label: `Menunggu Persetujuan (${absenceApprovalCounts.pending})`,
+                    },
+                    {
+                      key: 'approved',
+                      label: `Disetujui (${absenceApprovalCounts.approved})`,
+                    },
+                    {
+                      key: 'rejected',
+                      label: `Ditolak (${absenceApprovalCounts.rejected})`,
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = absenceApprovalFilter === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setAbsenceApprovalFilter(opt.key)}
+                      className={`inline-flex min-h-[30px] items-center rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
+                        active
+                          ? opt.key === 'pending'
+                            ? 'border-amber-600 bg-amber-600 text-white'
+                            : opt.key === 'approved'
+                            ? 'border-emerald-600 bg-emerald-600 text-white'
+                            : opt.key === 'rejected'
+                            ? 'border-red-600 bg-red-600 text-white'
+                            : 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-orange-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Persetujuan atasan berlaku khusus untuk kategori <strong>Sakit</strong> &amp; <strong>Izin</strong>.
+              </div>
+            </div>
+
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
                   <tr>
                     <th className="px-3.5 py-3 font-bold">Karyawan &amp; Kategori</th>
-                    <th className="px-3.5 py-3 font-bold">Status</th>
+                    <th className="px-3.5 py-3 font-bold">Status &amp; Persetujuan</th>
                     <th className="px-3.5 py-3 font-bold">Rentang Tanggal</th>
                     <th className="px-3.5 py-3 font-bold">Keterangan &amp; Catatan Lapangan</th>
                     <th className="px-3.5 py-3 font-bold">Bukti &amp; Lampiran</th>
@@ -6260,17 +6606,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
-                  {!displayedAbsenceReports.length ? (
+                  {!filteredMonitoringAbsenceReports.length ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-7 text-center text-slate-500">
-                        Tidak ada catatan Tidak Masuk Kerja pada filter ini.
+                        {absenceApprovalFilter === 'all'
+                          ? 'Tidak ada catatan Tidak Masuk Kerja pada filter ini.'
+                          : 'Tidak ada pengajuan Sakit/Izin pada status persetujuan yang dipilih.'}
                       </td>
                     </tr>
                   ) : (
                     (showAllAbsenceRows
-                      ? displayedAbsenceReports
-                      : displayedAbsenceReports.slice(0, 60)
-                    ).map((ab) => (
+                      ? filteredMonitoringAbsenceReports
+                      : filteredMonitoringAbsenceReports.slice(0, 60)
+                    ).map((ab) => {
+                      const needsApproval = requiresAbsenceApproval(ab.absenceType);
+                      const effStatus = resolveEffectiveApprovalStatus(ab);
+                      return (
                       <tr key={ab.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top">
                           <div className="font-bold text-slate-950">
@@ -6297,10 +6648,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {formatDateTimeWIB(ab.submittedAt)}
                           </div>
                         </td>
-                        <td className="px-3.5 py-3 align-top whitespace-nowrap">
-                          <span className="inline-block rounded bg-slate-900 px-2.5 py-1 text-xs font-extrabold text-amber-400">
-                            {ab.absenceType}
-                          </span>
+                        <td className="px-3.5 py-3 align-top min-w-[200px] max-w-[270px] space-y-1.5">
+                          <div>
+                            <span className="inline-block rounded bg-slate-900 px-2.5 py-1 text-xs font-extrabold text-amber-400">
+                              {ab.absenceType}
+                            </span>
+                          </div>
+                          {needsApproval ? (
+                            <AbsenceApprovalStatusBlock report={ab} compact />
+                          ) : (
+                            <div className="text-[11px] text-slate-500">
+                              Tanpa persetujuan khusus
+                            </div>
+                          )}
                         </td>
                         <td className="px-3.5 py-3 align-top font-mono text-xs font-bold text-slate-900 whitespace-nowrap">
                           {formatDateID(ab.startDate)}
@@ -6367,81 +6727,135 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           )}
                         </td>
                         <td className="px-3.5 py-3 align-top whitespace-nowrap">
-                          {isSuperAdmin ? (
+                          {ab.canApprove || isSuperAdmin ? (
                             <div className="space-y-1.5">
-                              <div>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openAttachmentModal(
-                                      'absence',
-                                      ab.id,
-                                      `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`
-                                    )
-                                  }
-                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                                >
-                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                  <span>+ Foto Form ({ab.adminAttachments?.length ?? 0})</span>
-                                </button>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1">
-                                {(Boolean(ab.photoUrl) || (ab.adminAttachments?.length ?? 0) > 0) && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setConfirmItemDelete({
-                                        mode: 'photo',
-                                        targetType: 'absence',
-                                        targetId: ab.id,
-                                        label: `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`,
-                                        photoCount: (ab.photoUrl ? 1 : 0) + (ab.adminAttachments?.length ?? 0),
-                                      })
-                                    }
-                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
-                                    title="Hapus foto bukti saja (data ketidakhadiran tetap utuh)"
-                                  >
-                                    <ImageOff className="h-3 w-3 shrink-0" />
-                                    <span>Hapus Foto</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setConfirmItemDelete({
-                                      mode: 'data',
-                                      targetType: 'absence',
-                                      targetId: ab.id,
-                                      label: `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`,
-                                      photoCount: (ab.photoUrl ? 1 : 0) + (ab.adminAttachments?.length ?? 0),
-                                    })
-                                  }
-                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
-                                  title="Hapus seluruh data ketidakhadiran ini"
-                                >
-                                  <Trash2 className="h-3 w-3 shrink-0" />
-                                  <span>Hapus Data</span>
-                                </button>
-                              </div>
+                              {ab.canApprove && needsApproval && (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {effStatus === 'pending' ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setAbsenceApprovalModal({
+                                            report: ab,
+                                            initialDecision: 'approved',
+                                          })
+                                        }
+                                        className="inline-flex min-h-[28px] items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-emerald-700"
+                                      >
+                                        <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                        <span>Setujui</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setAbsenceApprovalModal({
+                                            report: ab,
+                                            initialDecision: 'rejected',
+                                          })
+                                        }
+                                        className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-400 bg-red-50 px-2.5 py-1 text-[11px] font-extrabold text-red-700 hover:bg-red-100"
+                                      >
+                                        <XCircle className="h-3 w-3 shrink-0" />
+                                        <span>Tolak</span>
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setAbsenceApprovalModal({
+                                          report: ab,
+                                          initialDecision:
+                                            effStatus === 'approved' ? 'approved' : 'rejected',
+                                        })
+                                      }
+                                      className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:border-orange-400 hover:text-orange-700"
+                                    >
+                                      <Edit3 className="h-3 w-3 shrink-0" />
+                                      <span>Ubah Keputusan</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              {isSuperAdmin && (
+                                <>
+                                  <div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        openAttachmentModal(
+                                          'absence',
+                                          ab.id,
+                                          `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`
+                                        )
+                                      }
+                                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                    >
+                                      <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                      <span>+ Foto Form ({ab.adminAttachments?.length ?? 0})</span>
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    {(Boolean(ab.photoUrl) || (ab.adminAttachments?.length ?? 0) > 0) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setConfirmItemDelete({
+                                            mode: 'photo',
+                                            targetType: 'absence',
+                                            targetId: ab.id,
+                                            label: `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`,
+                                            photoCount: (ab.photoUrl ? 1 : 0) + (ab.adminAttachments?.length ?? 0),
+                                          })
+                                        }
+                                        className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                        title="Hapus foto bukti saja (data ketidakhadiran tetap utuh)"
+                                      >
+                                        <ImageOff className="h-3 w-3 shrink-0" />
+                                        <span>Hapus Foto</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmItemDelete({
+                                          mode: 'data',
+                                          targetType: 'absence',
+                                          targetId: ab.id,
+                                          label: `${ab.userName} · ${ab.absenceType} (${formatDateID(ab.startDate)})`,
+                                          photoCount: (ab.photoUrl ? 1 : 0) + (ab.adminAttachments?.length ?? 0),
+                                        })
+                                      }
+                                      className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                      title="Hapus seluruh data ketidakhadiran ini"
+                                    >
+                                      <Trash2 className="h-3 w-3 shrink-0" />
+                                      <span>Hapus Data</span>
+                                    </button>
+                                  </div>
+                                </>
+                              )}
                             </div>
                           ) : (
                             <span className="text-xs text-slate-400">-</span>
                           )}
                         </td>
                       </tr>
-                    ))
+                    );
+                    })
                   )}
                 </tbody>
               </table>
             </div>
-            {displayedAbsenceReports.length > 60 && (
+            {filteredMonitoringAbsenceReports.length > 60 && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
                 <span>
                   Menampilkan{' '}
                   <strong className="text-slate-950">
-                    {showAllAbsenceRows ? displayedAbsenceReports.length : 60}
+                    {showAllAbsenceRows ? filteredMonitoringAbsenceReports.length : 60}
                   </strong>{' '}
-                  dari <strong className="text-slate-950">{displayedAbsenceReports.length}</strong> catatan tidak masuk kerja.
+                  dari <strong className="text-slate-950">{filteredMonitoringAbsenceReports.length}</strong> catatan tidak masuk kerja.
                 </span>
                 <button
                   type="button"
@@ -6450,7 +6864,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   {showAllAbsenceRows
                     ? 'Ringkas ke 60 Baris Terbaru'
-                    : `Tampilkan Semua (${displayedAbsenceReports.length})`}
+                    : `Tampilkan Semua (${filteredMonitoringAbsenceReports.length})`}
                 </button>
               </div>
             )}
@@ -8108,7 +8522,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ==================== TAB 5: PAPAN PENGUMUMAN ==================== */}
       {activeTab === 'announcements' && isSuperAdmin && (
-        <div className="grid gap-6 lg:grid-cols-12">
+        <div className="space-y-6">
+          {/* Panel Persetujuan Khusus Pengumuman Tim Event */}
+          {(() => {
+            const pendingEventAnnouncements = announcements.filter(
+              (a) => a.approvalStatus === 'pending'
+            );
+            if (pendingEventAnnouncements.length === 0) return null;
+            return (
+              <div className="rounded-2xl border-2 border-amber-400 bg-amber-50/70 p-4 sm:p-5 shadow-xs space-y-3">
+                <div className="flex items-center justify-between gap-2 border-b border-amber-200 pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-amber-200 text-amber-900 font-bold text-sm">
+                      ⏳
+                    </span>
+                    <div>
+                      <h3 className="text-sm sm:text-base font-extrabold text-amber-950">
+                        Persetujuan Pengumuman Tim Event ({pendingEventAnnouncements.length} Menunggu Persetujuan)
+                      </h3>
+                      <p className="text-[11px] text-amber-900">
+                        Pengumuman yang diajukan oleh Tim Event memerlukan verifikasi Super Admin sebelum ditayangkan ke beranda aplikasi.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  {pendingEventAnnouncements.map((pAnn) => (
+                    <div
+                      key={pAnn.id}
+                      className="rounded-xl border border-amber-300 bg-white p-3.5 shadow-xs space-y-2"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900 border border-amber-300">
+                              Tim Event · {pAnn.priority}
+                            </span>
+                            <span className="text-xs font-mono text-slate-500">
+                              Diajukan oleh: {pAnn.authorName} ({formatDateTimeWIB(pAnn.createdAt)})
+                            </span>
+                          </div>
+                          <h4 className="text-sm font-extrabold text-slate-900 mt-1">
+                            {pAnn.title}
+                          </h4>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleApproveAnnouncement(pAnn.id)}
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-xs transition"
+                          >
+                            ✓ Setujui
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRejectAnnouncement(pAnn.id)}
+                            className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-xs transition"
+                          >
+                            ✕ Tolak
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="text-xs text-slate-700 whitespace-pre-line bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                        {pAnn.content}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          <div className="grid gap-6 lg:grid-cols-12">
           <section className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs lg:col-span-5">
             <h2 className="text-lg font-extrabold text-slate-950">
               {editingAnnId ? 'Edit Pengumuman' : 'Buat Pengumuman Baru'}
@@ -8247,6 +8735,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {!ann.isActive && (
                             <span className="text-xs font-bold text-slate-600">· Diarsipkan</span>
                           )}
+                          {ann.approvalStatus === 'pending' && (
+                            <span className="rounded bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
+                              🟡 Menunggu Persetujuan
+                            </span>
+                          )}
+                          {ann.approvalStatus === 'approved' && (
+                            <span className="rounded bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                              🟢 Disetujui
+                            </span>
+                          )}
+                          {ann.approvalStatus === 'rejected' && (
+                            <span className="rounded bg-red-100 border border-red-300 px-2 py-0.5 text-[10px] font-extrabold text-red-800" title={ann.approvalNote ? `Alasan: ${ann.approvalNote}` : ''}>
+                              🔴 Ditolak {ann.approvalNote ? `(${ann.approvalNote})` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-xs font-mono text-slate-500">
                           {formatDateTimeWIB(ann.createdAt)} · oleh {ann.authorName}
@@ -8254,6 +8757,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {ann.approvalStatus === 'pending' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleApproveAnnouncement(ann.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-xs"
+                            >
+                              ✓ Setujui
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRejectAnnouncement(ann.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-xs"
+                            >
+                              ✕ Tolak
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -8312,6 +8833,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </section>
         </div>
+      </div>
+    )}
+
+      {/* ==================== TAB: MODUL TIM EVENT (ASM / RSM / NSM / ADMIN / SUPER ADMIN) ==================== */}
+      {activeTab === 'event_module' && (
+        <EventTeamWorkspacePanel
+          currentUser={currentUser}
+          onFeedback={setFeedback}
+          onOpenPhoto={onOpenPhoto}
+        />
       )}
 
       {/* ==================== TAB 6: ABSENSI & DATA SAYA (ASM / RSM / NSM) ==================== */}
@@ -9843,6 +10374,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* ==================== MODAL: PERSETUJUAN SAKIT / IZIN ATASAN ==================== */}
+      <AbsenceApprovalModal
+        report={absenceApprovalModal?.report ?? null}
+        initialDecision={absenceApprovalModal?.initialDecision}
+        onClose={() => setAbsenceApprovalModal(null)}
+        onOpenPhoto={onOpenPhoto}
+        onProcessed={async (decision, processedReport) => {
+          setAbsenceApprovalModal(null);
+          setFeedback({
+            type: 'ok',
+            text:
+              decision === 'approved'
+                ? `Pengajuan ${processedReport.absenceType} milik ${processedReport.userName || 'karyawan'} berhasil disetujui.`
+                : `Pengajuan ${processedReport.absenceType} milik ${processedReport.userName || 'karyawan'} ditolak dengan alasan tercatat.`,
+          });
+          await loadMonitoring({ silent: true });
+        }}
+      />
 
     </div>
   );

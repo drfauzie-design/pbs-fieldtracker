@@ -10,10 +10,21 @@ import {
 } from 'lucide-react';
 import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
-import { AbsenceReport, AbsenceType, LightboxPhoto, MyTodayResponse, User } from '../types';
+import {
+  AbsenceReport,
+  AbsenceType,
+  LightboxPhoto,
+  MyTodayResponse,
+  requiresAbsenceApproval,
+  User,
+} from '../types';
 import { apiFetch } from '../utils/api';
 import { formatDateID, formatTimeWIB, getTodayDateKeyJakarta } from '../utils/format';
 import { countTodayUploadedPhotos } from '../utils/watermark';
+import {
+  AbsenceApprovalStatusBlock,
+  resolveEffectiveApprovalStatus,
+} from './AbsenceApprovalModal';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { StagedPhoto } from './MultiPhotoPicker';
 
@@ -141,9 +152,12 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
           method: 'PUT',
           body: JSON.stringify(payload),
         });
+        const needsApproval = requiresAbsenceApproval(absenceType);
         onFeedback({
           type: 'ok',
-          text: `Revisi Status Tidak Masuk (${absenceType}) berhasil disimpan!`,
+          text: needsApproval
+            ? `Revisi pengajuan ${absenceType} berhasil disimpan — status kembali "Menunggu Persetujuan Atasan".`
+            : `Revisi Status Tidak Masuk (${absenceType}) berhasil disimpan!`,
         });
         cancelEditReport();
         await onSubmitted();
@@ -165,9 +179,12 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        const needsApproval = requiresAbsenceApproval(absenceType);
         onFeedback({
           type: 'ok',
-          text: `Status Tidak Masuk (${absenceType}) berhasil tercatat ke database.`,
+          text: needsApproval
+            ? `Pengajuan ${absenceType} berhasil dikirim dengan status "Menunggu Persetujuan Atasan".`
+            : `Status Tidak Masuk (${absenceType}) berhasil tercatat ke database.`,
         });
         setReason('');
         setFieldNotes('');
@@ -258,6 +275,12 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
               );
             })}
           </div>
+          {requiresAbsenceApproval(absenceType) && (
+            <div className="mt-2.5 rounded-xl border border-amber-500/60 bg-amber-50/80 dark:bg-amber-950/35 px-3.5 py-2.5 text-xs font-semibold text-amber-950 dark:text-amber-200">
+              Pengajuan <strong>{absenceType}</strong> otomatis berstatus{' '}
+              <strong>Menunggu Persetujuan Atasan</strong> hingga disetujui atau ditolak oleh atasan / koordinator / HRD / Super Admin yang berwenang.
+            </div>
+          )}
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2">
@@ -390,32 +413,34 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
 
       {/* Right Summary Column */}
       <div className="space-y-4 lg:col-span-4">
-        <div className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 border-t-2 border-t-amber-500 bg-white dark:bg-[#111827] p-5 shadow-xs">
           <div className="flex items-center justify-between">
-            <h3 className="text-base font-extrabold text-slate-950">
+            <h3 className="text-base font-extrabold text-slate-950 dark:text-white">
               Catatan Tidak Masuk Aktif ({absenceReports.length})
             </h3>
-            <CalendarOff className="h-5 w-5 text-orange-600" />
+            <CalendarOff className="h-5 w-5 text-orange-600 dark:text-amber-400" />
           </div>
           {absenceReports.length === 0 ? (
-            <p className="mt-3 text-xs text-slate-500">
+            <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
               Tidak ada catatan Libur, Sakit, Izin, atau Cuti untuk hari ini.
             </p>
           ) : (
-            <div className="mt-3 space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+            <div className="mt-3 space-y-2.5 max-h-[480px] overflow-y-auto pr-1">
               {absenceReports.map((ab) => {
+                const effectiveApproval = resolveEffectiveApprovalStatus(ab);
                 const canRevise =
                   Number(ab.userId) === Number(user.id) &&
                   ab.dateKey === todayKey &&
-                  !ab.isLocked;
+                  !ab.isLocked &&
+                  effectiveApproval !== 'approved';
                 const isBeingEdited = editingReport?.id === ab.id;
                 return (
                 <div
                   key={ab.id}
-                  className={`rounded-xl border p-3 text-xs space-y-1.5 transition ${
+                  className={`rounded-xl border p-3 text-xs space-y-2 transition ${
                     isBeingEdited
-                      ? 'border-orange-500 bg-amber-50/70 ring-1 ring-orange-400'
-                      : 'border-slate-200 bg-slate-50'
+                      ? 'border-orange-500 bg-amber-50/70 dark:bg-amber-950/30 ring-1 ring-orange-400'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -424,22 +449,26 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
                         {ab.absenceType}
                       </span>
                       {ab.isRevised && (
-                        <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-amber-300 bg-amber-100 text-amber-900">
+                        <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-amber-500/60 bg-amber-100 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200">
                           Direvisi
                         </span>
                       )}
                     </div>
-                    <span className="font-mono text-[11px] text-slate-500">
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                       {formatTimeWIB(ab.submittedAt)}
                     </span>
                   </div>
-                  <div className="font-mono font-bold text-slate-900">
+
+                  {/* Supervisor Approval Status & Reviewer Note (Sakit / Izin) */}
+                  <AbsenceApprovalStatusBlock report={ab} compact />
+
+                  <div className="font-mono font-bold text-slate-900 dark:text-white">
                     {formatDateID(ab.startDate)}
                     {ab.endDate !== ab.startDate ? ` s.d. ${formatDateID(ab.endDate)}` : ''}
                   </div>
-                  <p className="text-slate-700">{ab.reason}</p>
+                  <p className="text-slate-700 dark:text-slate-300">{ab.reason}</p>
                   {ab.fieldNotes && (
-                    <p className="text-[11px] text-slate-500 italic">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 italic">
                       Catatan Lapangan: {ab.fieldNotes}
                     </p>
                   )}
@@ -454,20 +483,20 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
                           notes: ab.reason,
                         })
                       }
-                      className="text-xs font-bold text-orange-700 hover:underline"
+                      className="text-xs font-bold text-orange-700 dark:text-amber-400 hover:underline cursor-pointer"
                     >
                       Lihat Foto Bukti
                     </button>
                   )}
                   {canRevise && (
-                    <div className="pt-1.5 border-t border-slate-200/80 flex items-center justify-end">
+                    <div className="pt-1.5 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-end">
                       <button
                         type="button"
                         onClick={() => (isBeingEdited ? cancelEditReport() : startEditReport(ab))}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold transition ${
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-extrabold transition cursor-pointer ${
                           isBeingEdited
-                            ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
-                            : 'border border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                            ? 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-100'
+                            : 'border border-orange-400/70 bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-300 hover:bg-orange-100'
                         }`}
                       >
                         {isBeingEdited ? (
@@ -478,7 +507,11 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
                         ) : (
                           <>
                             <Edit3 className="h-3 w-3" />
-                            <span>Revisi / Edit Laporan</span>
+                            <span>
+                              {effectiveApproval === 'rejected'
+                                ? 'Perbaiki & Ajukan Ulang'
+                                : 'Revisi / Edit Laporan'}
+                            </span>
                           </>
                         )}
                       </button>

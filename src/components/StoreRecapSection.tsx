@@ -101,7 +101,7 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
   collapsed,
   onToggleCollapse,
 }) => {
-  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(true);
   const isCollapsed = collapsed !== undefined ? collapsed : internalCollapsed;
   const handleToggleCollapse = () => {
     if (onToggleCollapse) {

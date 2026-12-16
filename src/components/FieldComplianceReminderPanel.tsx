@@ -20,6 +20,7 @@ import {
 import {
   AdminMonitoringResponse,
   Area,
+  requiresAbsenceApproval,
   SubArea,
   User,
 } from '../types';
@@ -201,13 +202,20 @@ export const FieldComplianceReminderPanel: React.FC<FieldComplianceReminderPanel
       }
     }
 
-    // Index absence reports by userId
+    // Index absence reports by userId (exclude rejected Sakit/Izin so rejected requests are not treated as excused)
     const absenceTypesByUser = new Map<number, Set<string>>();
     for (const ab of absenceReports) {
+      if (requiresAbsenceApproval(ab.absenceType) && ab.approvalStatus === 'rejected') {
+        continue;
+      }
       if (!absenceTypesByUser.has(ab.userId)) {
         absenceTypesByUser.set(ab.userId, new Set());
       }
-      absenceTypesByUser.get(ab.userId)!.add(ab.absenceType || 'Izin');
+      const label =
+        requiresAbsenceApproval(ab.absenceType) && ab.approvalStatus !== 'approved'
+          ? `${ab.absenceType} (Menunggu)`
+          : ab.absenceType || 'Izin';
+      absenceTypesByUser.get(ab.userId)!.add(label);
     }
 
     const filteredUsers = scopeUsers.filter((u) => {

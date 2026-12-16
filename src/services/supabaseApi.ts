@@ -10,8 +10,19 @@ import {
   gramsToKg,
   gramsToTons,
 } from './supabaseHelpers';
-import { getRoleRank } from '../types';
+import { AbsenceApprovalStatus, getRoleRank, requiresAbsenceApproval } from '../types';
 import { buildWhatsAppMonitoringReportText } from '../utils/whatsappReport';
+import {
+  handleFieldModulesRoute,
+  isAnnouncementVisibleToEmployees,
+  loadAnnouncementApprovalMetaMap,
+  loadSpgSmdChecklistMap,
+  mapAnnouncementWithApproval,
+  persistSpgSmdChecklist,
+  removeSpgSmdChecklistMeta,
+  resolveSpgSmdChecklistFromRow,
+  sanitizeSpgSmdChecklist,
+} from './fieldModulesApi';
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
   if (raw === null || raw === undefined) return fallback;
@@ -58,6 +69,7 @@ const PHOTO_STORAGE_FOLDERS = [
   'attachments',
   'spreading-photos',
   'noo-photos',
+  'event-photos',
   'branding',
 ];
 
@@ -1115,6 +1127,142 @@ async function saveNooMetaFallbackEntry(
   }
 }
 
+const ABSENCE_APPROVAL_META_SETTINGS_KEY = 'absence_approval_meta_v1';
+
+interface AbsenceApprovalMeta {
+  approvalStatus: AbsenceApprovalStatus;
+  approvalNote: string;
+  approvedBy: number | null;
+  approvedByName: string | null;
+  approvedAt: string | null;
+}
+
+async function loadAbsenceApprovalMetaMap(
+  supabase: any
+): Promise<Record<string, AbsenceApprovalMeta>> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', ABSENCE_APPROVAL_META_SETTINGS_KEY)
+      .maybeSingle();
+    const parsed = safeJsonParse<Record<string, AbsenceApprovalMeta>>(data?.value, {});
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseAbsenceApprovalMetaFromSettings(
+  rawValue: unknown
+): Record<string, AbsenceApprovalMeta> {
+  const parsed = safeJsonParse<Record<string, AbsenceApprovalMeta>>(rawValue, {});
+  return parsed && typeof parsed === 'object' ? parsed : {};
+}
+
+async function saveAbsenceApprovalMetaEntry(
+  supabase: any,
+  reportId: number,
+  meta: AbsenceApprovalMeta
+): Promise<void> {
+  if (!Number.isInteger(reportId) || reportId <= 0) return;
+  try {
+    const current = await loadAbsenceApprovalMetaMap(supabase);
+    current[String(reportId)] = meta;
+    await supabase.from('app_settings').upsert({
+      key: ABSENCE_APPROVAL_META_SETTINGS_KEY,
+      value: JSON.stringify(current),
+    });
+  } catch {
+    // Non-fatal fallback persistence
+  }
+}
+
+function resolveAbsenceApprovalFromRow(
+  row: any,
+  fallbackMeta?: Partial<AbsenceApprovalMeta> | null
+): AbsenceApprovalMeta {
+  const absenceType = String(row?.absence_type || row?.absenceType || '');
+  const needsApproval = requiresAbsenceApproval(absenceType);
+  const validStatuses: AbsenceApprovalStatus[] = [
+    'not_required',
+    'pending',
+    'approved',
+    'rejected',
+  ];
+
+  const rawColStatus = String(row?.approval_status || '').trim() as AbsenceApprovalStatus;
+  const hasExplicitColDecision =
+    rawColStatus === 'approved' || rawColStatus === 'rejected';
+  const rawFallbackStatus = String(
+    fallbackMeta?.approvalStatus || ''
+  ).trim() as AbsenceApprovalStatus;
+  const hasExplicitFallbackDecision =
+    rawFallbackStatus === 'approved' || rawFallbackStatus === 'rejected';
+
+  let approvalStatus: AbsenceApprovalStatus;
+  if (!needsApproval) {
+    approvalStatus = 'not_required';
+  } else if (hasExplicitColDecision) {
+    approvalStatus = rawColStatus;
+  } else if (hasExplicitFallbackDecision) {
+    approvalStatus = rawFallbackStatus;
+  } else if (validStatuses.includes(rawColStatus) && rawColStatus !== 'not_required') {
+    approvalStatus = rawColStatus;
+  } else if (validStatuses.includes(rawFallbackStatus) && rawFallbackStatus !== 'not_required') {
+    approvalStatus = rawFallbackStatus;
+  } else {
+    approvalStatus = 'pending';
+  }
+
+  const useColMeta = hasExplicitColDecision || Boolean(row?.approved_at || row?.approved_by);
+  const approvalNote = String(
+    useColMeta
+      ? row?.approval_note ?? fallbackMeta?.approvalNote ?? ''
+      : fallbackMeta?.approvalNote ?? row?.approval_note ?? ''
+  );
+  const approvedByRaw = useColMeta
+    ? row?.approved_by ?? fallbackMeta?.approvedBy ?? null
+    : fallbackMeta?.approvedBy ?? row?.approved_by ?? null;
+  const approvedBy =
+    approvedByRaw !== null && approvedByRaw !== undefined && Number(approvedByRaw) > 0
+      ? Number(approvedByRaw)
+      : null;
+  const approvedByNameRaw = useColMeta
+    ? row?.approved_by_name || fallbackMeta?.approvedByName || ''
+    : fallbackMeta?.approvedByName || row?.approved_by_name || '';
+  const approvedAtRaw = useColMeta
+    ? row?.approved_at || fallbackMeta?.approvedAt || null
+    : fallbackMeta?.approvedAt || row?.approved_at || null;
+
+  return {
+    approvalStatus,
+    approvalNote,
+    approvedBy,
+    approvedByName: approvedByNameRaw ? String(approvedByNameRaw) : null,
+    approvedAt: approvedAtRaw ? String(approvedAtRaw) : null,
+  };
+}
+
+function canViewerApproveAbsenceReport(
+  viewer: any,
+  targetUserId: number,
+  targetUserRole: string | null | undefined,
+  manageableUserIdSet: Set<number>,
+  absenceType: string | null | undefined
+): boolean {
+  if (!viewer || !requiresAbsenceApproval(absenceType)) return false;
+  const viewerRank = getRoleRank(viewer.role);
+  if (viewerRank < 2) return false;
+  // Block self-approval for non-Super Admin roles
+  if (Number(viewer.id) === Number(targetUserId) && viewerRank < 6) return false;
+  if (viewerRank >= 6) return true;
+  const targetRank = getRoleRank(targetUserRole || 'Karyawan');
+  if (viewerRank <= targetRank) return false;
+  if (viewerRank === 5) return targetRank < 6;
+  return manageableUserIdSet.has(Number(targetUserId));
+}
+
 function resolveNooChecklistFromRow(
   row: any,
   fallbackMeta?: Partial<NooChecklistMeta> | null
@@ -1485,6 +1633,44 @@ export async function handleSupabaseApiRequest<T>(
   const pathname = urlObj.pathname;
   const searchParams = urlObj.searchParams;
 
+  // 0. MODULAR ROUTES (Leader Evaluations, Public/Team Event Module, Announcement Approval)
+  if (
+    pathname.startsWith('/api/leader/evaluations') ||
+    pathname === '/api/admin/evaluations' ||
+    pathname.startsWith('/api/public/event-survey') ||
+    pathname.startsWith('/api/event/') ||
+    /^\/api\/admin\/announcements\/\d+\/approval$/.test(pathname)
+  ) {
+    const modResult = await handleFieldModulesRoute<T>({
+      pathname,
+      searchParams,
+      method,
+      bodyObj,
+      authToken,
+      verifySessionUser,
+      getScopedSubordinateIds: async (viewer) => {
+        const [{ data: rawUsers }, { data: rawAreas }] = await Promise.all([
+          supabase.from('users').select('*'),
+          supabase.from('areas').select('*'),
+        ]);
+        const areaMap = new Map<number, any>((rawAreas || []).map((a: any) => [Number(a.id), a]));
+        const scoped = resolveScopedUsersForTargets(viewer, rawUsers || [], areaMap);
+        return {
+          allUsers: scoped.allUsers as any,
+          manageableSubordinates: scoped.manageableSubordinates as any,
+          scopeDescription:
+            viewer.role === 'Super Admin'
+              ? 'Semua Karyawan (Super Admin)'
+              : viewer.areaName
+              ? `${viewer.role} · Area ${viewer.areaName}`
+              : viewer.role,
+        };
+      },
+      ApiError,
+    });
+    if (modResult.handled) return modResult.data;
+  }
+
   // 1. AUTH ROUTES
   if (pathname === '/api/auth/bootstrap-status' && method === 'GET') {
     const { data, error } = await supabase.rpc('app_bootstrap_status');
@@ -1789,6 +1975,7 @@ export async function handleSupabaseApiRequest<T>(
       };
     });
 
+    const spgSmdChecklistMap = await loadSpgSmdChecklistMap();
     const dailyReports = rawDaily.map((dr: any) => {
       const parsedItems = safeJsonParse<any[]>(dr.sales_items_json, []);
       const parsedExpenses = safeJsonParse<any[]>(dr.expenses_json, []);
@@ -1828,6 +2015,7 @@ export async function handleSupabaseApiRequest<T>(
         salesItems: Array.isArray(parsedItems) ? parsedItems : [],
         photos: photosByDailyId.get(Number(dr.id)) || [],
         adminAttachments: attachmentsByTarget.get(`daily_report:${dr.id}`) || [],
+        spgSmdChecklist: resolveSpgSmdChecklistFromRow(dr, spgSmdChecklistMap),
         reportedAt: dr.reported_at || '',
         isRevised: Boolean(dr.is_revised),
         isLocked: Boolean(dr.is_locked),
@@ -1943,34 +2131,48 @@ export async function handleSupabaseApiRequest<T>(
       updatedAt: c.updated_at || null,
     }));
 
-    const absenceReports = (absRes.data || []).map((a: any) => ({
-      id: Number(a.id),
-      userId: Number(a.user_id),
-      userName: user.fullName,
-      userPhone: user.phone,
-      userRole: user.role,
-      employeeCategory: user.employeeCategory,
-      areaId: a.area_id ? Number(a.area_id) : null,
-      areaName: a.area_name || null,
-      subAreaId: a.sub_area_id ? Number(a.sub_area_id) : null,
-      subAreaName: a.sub_area_name || null,
-      absenceType: a.absence_type || 'Izin',
-      startDate: a.start_date || todayKey,
-      endDate: a.end_date || todayKey,
-      reason: a.reason || '',
-      fieldNotes: a.field_notes || '',
-      lat: a.lat !== null && a.lat !== undefined ? Number(a.lat) : null,
-      lng: a.lng !== null && a.lng !== undefined ? Number(a.lng) : null,
-      accuracy: a.accuracy !== null && a.accuracy !== undefined ? Number(a.accuracy) : null,
-      photoFilename: a.photo_filename || '',
-      photoUrl: a.photo_filename ? resolveStorageUrl(a.photo_filename) : '',
-      adminAttachments: attachmentsByTarget.get(`absence:${a.id}`) || [],
-      dateKey: a.date_key || todayKey,
-      submittedAt: a.submitted_at || '',
-      isRevised: Boolean(a.is_revised),
-      isLocked: Boolean(a.is_locked),
-      updatedAt: a.updated_at || null,
-    }));
+    const absenceApprovalMetaMapToday = parseAbsenceApprovalMetaFromSettings(
+      settingsMap[ABSENCE_APPROVAL_META_SETTINGS_KEY]
+    );
+    const absenceReports = (absRes.data || []).map((a: any) => {
+      const approval = resolveAbsenceApprovalFromRow(
+        a,
+        absenceApprovalMetaMapToday[String(a.id)] || null
+      );
+      return {
+        id: Number(a.id),
+        userId: Number(a.user_id),
+        userName: user.fullName,
+        userPhone: user.phone,
+        userRole: user.role,
+        employeeCategory: user.employeeCategory,
+        areaId: a.area_id ? Number(a.area_id) : null,
+        areaName: a.area_name || null,
+        subAreaId: a.sub_area_id ? Number(a.sub_area_id) : null,
+        subAreaName: a.sub_area_name || null,
+        absenceType: a.absence_type || 'Izin',
+        startDate: a.start_date || todayKey,
+        endDate: a.end_date || todayKey,
+        reason: a.reason || '',
+        fieldNotes: a.field_notes || '',
+        lat: a.lat !== null && a.lat !== undefined ? Number(a.lat) : null,
+        lng: a.lng !== null && a.lng !== undefined ? Number(a.lng) : null,
+        accuracy: a.accuracy !== null && a.accuracy !== undefined ? Number(a.accuracy) : null,
+        photoFilename: a.photo_filename || '',
+        photoUrl: a.photo_filename ? resolveStorageUrl(a.photo_filename) : '',
+        adminAttachments: attachmentsByTarget.get(`absence:${a.id}`) || [],
+        dateKey: a.date_key || todayKey,
+        submittedAt: a.submitted_at || '',
+        isRevised: Boolean(a.is_revised),
+        isLocked: Boolean(a.is_locked),
+        updatedAt: a.updated_at || null,
+        approvalStatus: approval.approvalStatus,
+        approvalNote: approval.approvalNote,
+        approvedBy: approval.approvedBy,
+        approvedByName: approval.approvedByName,
+        approvedAt: approval.approvedAt,
+      };
+    });
 
     let sellInAmount = 0;
     let sellInQty = 0;
@@ -2595,38 +2797,39 @@ export async function handleSupabaseApiRequest<T>(
 
   // 9. ANNOUNCEMENTS
   if (pathname === '/api/announcements' && method === 'GET') {
-    const { data, error } = await supabase.from('announcements').select('*, users(full_name)').eq('is_active', true).order('is_pinned', { ascending: false }).order('created_at', { ascending: false });
+    const [{ data, error }, annMetaMap] = await Promise.all([
+      supabase
+        .from('announcements')
+        .select('*, users(full_name)')
+        .eq('is_active', true)
+        .order('is_pinned', { ascending: false })
+        .order('created_at', { ascending: false }),
+      loadAnnouncementApprovalMetaMap(),
+    ]);
     if (error) throw new ApiError(error.message, 400);
+    const todayKey = getJakartaDateKey();
+    const mapped = (data || [])
+      .map((a: any) => mapAnnouncementWithApproval(a, annMetaMap))
+      .filter((ann) => isAnnouncementVisibleToEmployees(ann, todayKey));
     return {
-      announcements: (data || []).map((a: any) => ({
-        id: a.id,
-        title: a.title,
-        content: a.content,
-        priority: a.priority,
-        isPinned: a.is_pinned,
-        isActive: a.is_active,
-        authorName: a.users?.full_name || 'Super Admin',
-        createdAt: a.created_at,
-      })),
+      announcements: mapped,
     } as T;
   }
 
   if (pathname === '/api/admin/announcements' && method === 'GET') {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
-    const { data, error } = await supabase.from('announcements').select('*, users(full_name)').order('is_pinned', { ascending: false }).order('created_at', { ascending: false });
+    const [{ data, error }, annMetaMap] = await Promise.all([
+      supabase
+        .from('announcements')
+        .select('*, users(full_name)')
+        .order('is_pinned', { ascending: false })
+        .order('created_at', { ascending: false }),
+      loadAnnouncementApprovalMetaMap(),
+    ]);
     if (error) throw new ApiError(error.message, 400);
     return {
-      announcements: (data || []).map((a: any) => ({
-        id: a.id,
-        title: a.title,
-        content: a.content,
-        priority: a.priority,
-        isPinned: a.is_pinned,
-        isActive: a.is_active,
-        authorName: a.users?.full_name || 'Super Admin',
-        createdAt: a.created_at,
-      })),
+      announcements: (data || []).map((a: any) => mapAnnouncementWithApproval(a, annMetaMap)),
     } as T;
   }
 
@@ -3329,6 +3532,7 @@ export async function handleSupabaseApiRequest<T>(
       return true;
     });
 
+    const monitoringChecklistMap = await loadSpgSmdChecklistMap();
     const dailyReports = filteredDaily.map((d: any) => {
       const uid = Number(d.user_id);
       const u = userById.get(uid);
@@ -3378,6 +3582,7 @@ export async function handleSupabaseApiRequest<T>(
         salesItems,
         photos,
         adminAttachments: attachmentsByTarget.get(`daily_report:${d.id}`) || [],
+        spgSmdChecklist: resolveSpgSmdChecklistFromRow(d, monitoringChecklistMap),
         reportedAt: d.reported_at,
         isRevised: Boolean(d.is_revised),
         isLocked: Boolean(d.is_locked),
@@ -3522,9 +3727,29 @@ export async function handleSupabaseApiRequest<T>(
       userMatchesFilters(Number(ab.user_id), ab.area_id, ab.sub_area_id)
     );
 
+    const absenceApprovalMetaMapAdmin = parseAbsenceApprovalMetaFromSettings(
+      settingsMap.get(ABSENCE_APPROVAL_META_SETTINGS_KEY)
+    );
+    const { manageableUserIdSet: approvalScopeUserIds } = resolveScopedUsersForTargets(
+      viewer,
+      rawUsers,
+      areaMap
+    );
+
     const absenceReports = filteredAbsence.map((ab: any) => {
       const uid = Number(ab.user_id);
       const u = userById.get(uid);
+      const approval = resolveAbsenceApprovalFromRow(
+        ab,
+        absenceApprovalMetaMapAdmin[String(ab.id)] || null
+      );
+      const canApprove = canViewerApproveAbsenceReport(
+        viewer,
+        uid,
+        u?.role || 'Karyawan',
+        approvalScopeUserIds,
+        ab.absence_type
+      );
       return {
         id: Number(ab.id),
         userId: uid,
@@ -3553,6 +3778,12 @@ export async function handleSupabaseApiRequest<T>(
         isRevised: Boolean(ab.is_revised),
         isLocked: Boolean(ab.is_locked),
         updatedAt: ab.updated_at || null,
+        approvalStatus: approval.approvalStatus,
+        approvalNote: approval.approvalNote,
+        approvedBy: approval.approvedBy,
+        approvedByName: approval.approvedByName,
+        approvedAt: approval.approvedAt,
+        canApprove,
       };
     });
 
@@ -4143,6 +4374,7 @@ export async function handleSupabaseApiRequest<T>(
       } else {
         const del = await supabase.from('daily_reports').delete().eq('id', targetId);
         if (del.error) throw new ApiError(del.error.message, 400);
+        await removeSpgSmdChecklistMeta(targetId);
       }
     } else if (targetType === 'sales_rep') {
       const { data: sr } = await supabase
@@ -4703,6 +4935,17 @@ export async function handleSupabaseApiRequest<T>(
       .single();
 
     if (reportErr) throw new ApiError(reportErr.message, 400);
+
+    // Persist structured SPG & SMD checklist (dual column + app_settings fallback)
+    if (
+      bodyObj?.spgSmdChecklist &&
+      (reportType === 'spg_stay' || reportType === 'spg_mobile')
+    ) {
+      await persistSpgSmdChecklist(
+        Number(reportData.id),
+        sanitizeSpgSmdChecklist(bodyObj.spgSmdChecklist)
+      );
+    }
 
     // Upload photos from activityPhotos, transactionProofPhoto, and/or legacy photos array
     const photoQueue: Array<{ dataUrl: string; kind: 'activity' | 'transaction_proof'; capturedAt?: string }> = [];
@@ -5294,13 +5537,21 @@ export async function handleSupabaseApiRequest<T>(
       filename = uploaded.dbFilename;
     }
 
-    const { data, error } = await supabase.from('absence_reports').insert({
+    const allowedTypes = ['Libur', 'Sakit', 'Izin', 'Cuti'];
+    const resolvedType = allowedTypes.includes(String(absenceType || ''))
+      ? String(absenceType)
+      : 'Izin';
+    const initialApprovalStatus: AbsenceApprovalStatus = requiresAbsenceApproval(resolvedType)
+      ? 'pending'
+      : 'not_required';
+
+    const baseInsert = {
       user_id: user.id,
-      absence_type: absenceType || 'Izin',
+      absence_type: resolvedType,
       start_date: startDate || dKey,
       end_date: endDate || dKey,
-      reason: reason || '',
-      field_notes: fieldNotes || '',
+      reason: String(reason || '').trim(),
+      field_notes: String(fieldNotes || '').trim(),
       lat: lat !== undefined && lat !== null ? Number(lat) : null,
       lng: lng !== undefined && lng !== null ? Number(lng) : null,
       accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
@@ -5311,15 +5562,60 @@ export async function handleSupabaseApiRequest<T>(
       sub_area_name: user.subAreaName || '',
       date_key: dKey,
       submitted_at: submittedIso,
-    }).select().single();
+    };
 
-    if (error) throw new ApiError(error.message, 400);
+    let insertRes = await supabase
+      .from('absence_reports')
+      .insert({
+        ...baseInsert,
+        approval_status: initialApprovalStatus,
+        approval_note: '',
+        approved_by: null,
+        approved_by_name: '',
+        approved_at: null,
+      })
+      .select()
+      .single();
+
+    if (
+      insertRes.error &&
+      isMissingColumnOrSchemaCacheError(insertRes.error, [
+        'approval_status',
+        'approval_note',
+        'approved_by',
+        'approved_by_name',
+        'approved_at',
+      ])
+    ) {
+      insertRes = await supabase
+        .from('absence_reports')
+        .insert(baseInsert)
+        .select()
+        .single();
+    }
+
+    if (insertRes.error) throw new ApiError(insertRes.error.message, 400);
+
+    if (insertRes.data?.id && requiresAbsenceApproval(resolvedType)) {
+      await saveAbsenceApprovalMetaEntry(supabase, Number(insertRes.data.id), {
+        approvalStatus: 'pending',
+        approvalNote: '',
+        approvedBy: null,
+        approvedByName: null,
+        approvedAt: null,
+      });
+    }
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('pbs:monitoring-updated', { detail: { source: 'absence' } }));
     }
 
-    return { report: data } as T;
+    return {
+      report: {
+        ...insertRes.data,
+        approvalStatus: initialApprovalStatus,
+      },
+    } as T;
   }
 
   // 15B. REVISI / EDIT LAPORAN HARI INI (HANYA PEMILIK LAPORAN & BELUM DIKUNCI)
@@ -5496,6 +5792,17 @@ export async function handleSupabaseApiRequest<T>(
         .single();
     }
     if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    // Update structured SPG & SMD checklist when provided
+    if (
+      bodyObj?.spgSmdChecklist &&
+      (resolvedReportType === 'spg_stay' || resolvedReportType === 'spg_mobile')
+    ) {
+      await persistSpgSmdChecklist(
+        reportId,
+        sanitizeSpgSmdChecklist(bodyObj.spgSmdChecklist)
+      );
+    }
 
     // Sync photos: keep existing retained filenames, upload new dataUrls, remove orphaned deleted ones from storage
     const hasPhotoUpdate =
@@ -6175,6 +6482,18 @@ export async function handleSupabaseApiRequest<T>(
       throw new ApiError('Laporan sudah dikunci/final dan tidak dapat direvisi.', 403);
     }
 
+    const existingApprovalMap = await loadAbsenceApprovalMetaMap(supabase);
+    const existingApproval = resolveAbsenceApprovalFromRow(
+      existing,
+      existingApprovalMap[String(reportId)] || null
+    );
+    if (existingApproval.approvalStatus === 'approved') {
+      throw new ApiError(
+        'Pengajuan Sakit/Izin yang sudah disetujui atasan tidak dapat direvisi.',
+        403
+      );
+    }
+
     const {
       absenceType,
       startDate,
@@ -6218,6 +6537,9 @@ export async function handleSupabaseApiRequest<T>(
     }
 
     const nowIso = new Date().toISOString();
+    const nextApprovalStatus: AbsenceApprovalStatus = requiresAbsenceApproval(resolvedType)
+      ? 'pending'
+      : 'not_required';
     const baseUpdate: Record<string, any> = {
       absence_type: resolvedType,
       start_date: resolvedStart,
@@ -6230,9 +6552,17 @@ export async function handleSupabaseApiRequest<T>(
       accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : existing.accuracy,
     };
 
+    const approvalResetPatch = {
+      approval_status: nextApprovalStatus,
+      approval_note: '',
+      approved_by: null,
+      approved_by_name: '',
+      approved_at: null,
+    };
+
     let updateRes = await supabase
       .from('absence_reports')
-      .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
+      .update({ ...baseUpdate, ...approvalResetPatch, is_revised: true, updated_at: nowIso })
       .eq('id', reportId)
       .eq('user_id', user.id)
       .select()
@@ -6240,17 +6570,46 @@ export async function handleSupabaseApiRequest<T>(
 
     if (
       updateRes.error &&
-      isMissingColumnOrSchemaCacheError(updateRes.error, ['is_revised', 'updated_at', 'is_locked'])
+      isMissingColumnOrSchemaCacheError(updateRes.error, [
+        'is_revised',
+        'updated_at',
+        'is_locked',
+        'approval_status',
+        'approval_note',
+        'approved_by',
+        'approved_by_name',
+        'approved_at',
+      ])
     ) {
       updateRes = await supabase
         .from('absence_reports')
-        .update(baseUpdate)
+        .update({ ...baseUpdate, is_revised: true, updated_at: nowIso })
         .eq('id', reportId)
         .eq('user_id', user.id)
         .select()
         .single();
+      if (
+        updateRes.error &&
+        isMissingColumnOrSchemaCacheError(updateRes.error, ['is_revised', 'updated_at', 'is_locked'])
+      ) {
+        updateRes = await supabase
+          .from('absence_reports')
+          .update(baseUpdate)
+          .eq('id', reportId)
+          .eq('user_id', user.id)
+          .select()
+          .single();
+      }
     }
     if (updateRes.error) throw new ApiError(updateRes.error.message, 400);
+
+    await saveAbsenceApprovalMetaEntry(supabase, reportId, {
+      approvalStatus: nextApprovalStatus,
+      approvalNote: '',
+      approvedBy: null,
+      approvedByName: null,
+      approvedAt: null,
+    });
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
@@ -6258,7 +6617,478 @@ export async function handleSupabaseApiRequest<T>(
       );
     }
 
-    return { report: updateRes.data } as T;
+    return {
+      report: {
+        ...updateRes.data,
+        approvalStatus: nextApprovalStatus,
+      },
+    } as T;
+  }
+
+  // 15C. PERSETUJUAN (APPROVAL) ATASAN UNTUK SAKIT & IZIN
+  const absenceApprovalMatch = pathname.match(/^\/api\/absence-reports\/(\d+)\/approval$/);
+  if (absenceApprovalMatch && (method === 'POST' || method === 'PUT')) {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(absenceApprovalMatch[1]);
+    if (!Number.isInteger(reportId) || reportId <= 0) {
+      throw new ApiError('ID pengajuan tidak valid.', 400);
+    }
+
+    const rawDecision = String(bodyObj?.decision || bodyObj?.status || '').trim().toLowerCase();
+    if (rawDecision !== 'approved' && rawDecision !== 'rejected') {
+      throw new ApiError('Keputusan persetujuan harus berupa "approved" atau "rejected".', 400);
+    }
+    const decision: 'approved' | 'rejected' = rawDecision;
+    const note = String(bodyObj?.note || bodyObj?.approvalNote || '').trim().slice(0, 500);
+    if (decision === 'rejected' && note.length < 3) {
+      throw new ApiError('Alasan penolakan wajib diisi minimal 3 karakter.', 400);
+    }
+
+    const [reportRes, usersRes, areasRes] = await Promise.all([
+      supabase.from('absence_reports').select('*').eq('id', reportId).maybeSingle(),
+      supabase.from('users').select('*'),
+      supabase.from('areas').select('id, code, name, is_active'),
+    ]);
+
+    if (reportRes.error || !reportRes.data) {
+      throw new ApiError('Catatan ketidakhadiran tidak ditemukan.', 404);
+    }
+    const existing = reportRes.data;
+    if (!requiresAbsenceApproval(existing.absence_type)) {
+      throw new ApiError(
+        `Alur persetujuan atasan hanya berlaku untuk pengajuan Sakit dan Izin (bukan ${existing.absence_type}).`,
+        400
+      );
+    }
+
+    const rawUsers = usersRes.data || [];
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const targetUserRow = rawUsers.find((u: any) => Number(u.id) === Number(existing.user_id));
+    const { manageableUserIdSet } = resolveScopedUsersForTargets(viewer, rawUsers, areaMap);
+
+    const authorized = canViewerApproveAbsenceReport(
+      viewer,
+      Number(existing.user_id),
+      targetUserRow?.role || 'Karyawan',
+      manageableUserIdSet,
+      existing.absence_type
+    );
+    if (!authorized) {
+      throw new ApiError(
+        'Akses ditolak. Hanya atasan berwenang / koordinator / HRD / Super Admin yang dapat memproses pengajuan ini.',
+        403
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const approverName = viewer.fullName || viewer.role || 'Atasan';
+    const approvalMeta: AbsenceApprovalMeta = {
+      approvalStatus: decision,
+      approvalNote: note,
+      approvedBy: Number(viewer.id),
+      approvedByName: approverName,
+      approvedAt: nowIso,
+    };
+
+    let usedFallbackOnly = false;
+    const updRes = await supabase
+      .from('absence_reports')
+      .update({
+        approval_status: decision,
+        approval_note: note,
+        approved_by: Number(viewer.id),
+        approved_by_name: approverName,
+        approved_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('id', reportId)
+      .select()
+      .single();
+
+    if (updRes.error) {
+      if (
+        isMissingColumnOrSchemaCacheError(updRes.error, [
+          'approval_status',
+          'approval_note',
+          'approved_by',
+          'approved_by_name',
+          'approved_at',
+          'updated_at',
+        ])
+      ) {
+        usedFallbackOnly = true;
+      } else {
+        throw new ApiError(updRes.error.message, 400);
+      }
+    }
+
+    await saveAbsenceApprovalMetaEntry(supabase, reportId, approvalMeta);
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('pbs:monitoring-updated', {
+          detail: { source: 'absence-approval', id: reportId, decision },
+        })
+      );
+    }
+
+    return {
+      ok: true,
+      reportId,
+      ...approvalMeta,
+      usedFallbackStorage: usedFallbackOnly,
+    } as T;
+  }
+
+  // 15D. LEADER / SPV TEAM OVERVIEW (DOWNLINE + APPROVAL SAKIT/IZIN)
+  if (pathname === '/api/leader/team-overview' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    if (getRoleRank(viewer.role) < 2) {
+      throw new ApiError('Akses ditolak. Khusus Leader/SPV atau manajemen.', 403);
+    }
+
+    const todayKey = getJakartaDateKey();
+    const [
+      usersRes,
+      areasRes,
+      attRes,
+      salesRes,
+      dailyRes,
+      salesRepRes,
+      colRes,
+      absRes,
+      attchRes,
+      settingsRes,
+    ] = await Promise.all([
+      supabase.from('users').select('*'),
+      supabase.from('areas').select('id, code, name, is_active'),
+      supabase
+        .from('attendance_visits')
+        .select('*')
+        .eq('date_key', todayKey)
+        .order('captured_at', { ascending: false }),
+      supabase
+        .from('sales_reports')
+        .select('*')
+        .eq('date_key', todayKey)
+        .order('reported_at', { ascending: false }),
+      supabase
+        .from('daily_reports')
+        .select('*, daily_report_photos(*)')
+        .eq('date_key', todayKey)
+        .order('reported_at', { ascending: false }),
+      supabase
+        .from('sales_rep_reports')
+        .select('*')
+        .eq('date_key', todayKey)
+        .order('reported_at', { ascending: false }),
+      supabase
+        .from('collection_reports')
+        .select('*')
+        .eq('date_key', todayKey)
+        .order('visited_at', { ascending: false }),
+      supabase
+        .from('absence_reports')
+        .select('*')
+        .or(`date_key.eq.${todayKey},and(start_date.lte.${todayKey},end_date.gte.${todayKey})`)
+        .order('submitted_at', { ascending: false }),
+      supabase.from('report_attachments').select('*').order('created_at', { ascending: false }),
+      supabase.from('app_settings').select('key, value'),
+    ]);
+
+    const rawUsers = usersRes.data || [];
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableSubordinates, manageableUserIdSet, leaderAreaMissing } =
+      resolveScopedUsersForTargets(viewer, rawUsers, areaMap);
+
+    const settingsMap = new Map<string, string>(
+      (settingsRes.data || []).map((s: any) => [s.key, s.value])
+    );
+    const absenceApprovalMetaMap = parseAbsenceApprovalMetaFromSettings(
+      settingsMap.get(ABSENCE_APPROVAL_META_SETTINGS_KEY)
+    );
+    const attachmentsByTarget = new Map<string, any[]>();
+    for (const att of attchRes.data || []) {
+      const k = `${att.target_type}:${att.target_id}`;
+      const list = attachmentsByTarget.get(k) || [];
+      list.push({
+        id: Number(att.id),
+        targetType: att.target_type,
+        targetId: Number(att.target_id),
+        photoFilename: att.photo_filename || '',
+        photoUrl: resolveStorageUrl(att.photo_filename || ''),
+        note: att.note || '',
+        uploadedByName: att.uploaded_by_name || 'Admin',
+        createdAt: att.created_at || '',
+      });
+      attachmentsByTarget.set(k, list);
+    }
+
+    const rawUserById = new Map<number, any>(rawUsers.map((u: any) => [Number(u.id), u]));
+    const leaderChecklistMap = await loadSpgSmdChecklistMap();
+
+    const team = manageableSubordinates.map((sub) => {
+      const uid = Number(sub.id);
+      const rawU = rawUserById.get(uid);
+      const userVisits = (attRes.data || [])
+        .filter((v: any) => Number(v.user_id) === uid)
+        .map((v: any) => ({
+          id: Number(v.id),
+          recordType: v.record_type,
+          clientName: v.client_name || '',
+          visitStatus: v.visit_status || '',
+          notes: v.notes || '',
+          lat: Number(v.lat || 0),
+          lng: Number(v.lng || 0),
+          photoUrl: v.photo_url || resolveStorageUrl(v.photo_filename || ''),
+          adminAttachments: attachmentsByTarget.get(`attendance:${v.id}`) || [],
+          capturedAt: v.captured_at,
+        }));
+      const checkInRec = userVisits.find((v: any) => v.recordType === 'check_in');
+      const checkOutRec = userVisits.find((v: any) => v.recordType === 'check_out');
+
+      const userSales = (salesRes.data || [])
+        .filter((s: any) => Number(s.user_id) === uid)
+        .map((s: any) => ({
+          id: Number(s.id),
+          productName: s.product_name || '',
+          productUnit: s.product_unit || 'pack',
+          quantity: Number(s.quantity || 0),
+          orderUnit: s.order_unit || '',
+          orderQty: s.order_qty ?? null,
+          packsPerCarton: s.packs_per_carton ?? null,
+          gramasiGrams: s.gramasi_grams ?? null,
+          totalAmount: Number(s.total_amount || 0),
+          clientName: s.client_name || '',
+          reportedAt: s.reported_at,
+          transactionType: s.transaction_type || 'sell_in',
+        }));
+
+      const userDaily = (dailyRes.data || [])
+        .filter((d: any) => Number(d.user_id) === uid)
+        .map((d: any) => ({
+          id: Number(d.id),
+          userId: uid,
+          userName: sub.fullName,
+          reportType: d.report_type,
+          transactionType: d.transaction_type || 'sell_out',
+          dateKey: d.date_key,
+          lat: d.lat !== null && d.lat !== undefined ? Number(d.lat) : null,
+          lng: d.lng !== null && d.lng !== undefined ? Number(d.lng) : null,
+          accuracy: d.accuracy !== null && d.accuracy !== undefined ? Number(d.accuracy) : null,
+          clientName: d.client_name || '',
+          visitStatus: d.visit_status || '',
+          offerNotes: d.offer_notes || '',
+          notes: d.notes || '',
+          fieldNotes: d.field_notes || '',
+          eventName: d.event_name || '',
+          targetSalesAmount: Number(d.target_sales_amount || 0),
+          realizedSalesAmount: Number(d.realized_sales_amount || 0),
+          targetVisitors: Number(d.target_visitors || 0),
+          realizedVisitors: Number(d.realized_visitors || 0),
+          expenses: safeJsonParse<any[]>(d.expenses_json, []),
+          totalExpense: Number(d.total_expense || 0),
+          obstacles: d.obstacles || '',
+          suggestions: d.suggestions || '',
+          totalQty: Number(d.total_qty || 0),
+          totalSalesAmount: Number(d.total_sales_amount || 0),
+          salesItems: safeJsonParse<any[]>(d.sales_items_json, []),
+          photos: (d.daily_report_photos || []).map((p: any) => ({
+            id: Number(p.id),
+            photoKind: p.photo_kind || 'activity',
+            photoFilename: p.photo_filename || '',
+            photoUrl: resolveStorageUrl(p.photo_filename || ''),
+            capturedAt: p.captured_at || d.reported_at,
+          })),
+          adminAttachments: attachmentsByTarget.get(`daily_report:${d.id}`) || [],
+          spgSmdChecklist: resolveSpgSmdChecklistFromRow(d, leaderChecklistMap),
+          reportedAt: d.reported_at,
+        }));
+
+      const userSalesRep = (salesRepRes.data || [])
+        .filter((sr: any) => Number(sr.user_id) === uid)
+        .map((sr: any) => ({
+          id: Number(sr.id),
+          userId: uid,
+          userName: sub.fullName,
+          subType: sr.sub_type,
+          transactionType: sr.transaction_type || 'sell_in',
+          dateKey: sr.date_key,
+          lat: sr.lat !== null && sr.lat !== undefined ? Number(sr.lat) : null,
+          lng: sr.lng !== null && sr.lng !== undefined ? Number(sr.lng) : null,
+          accuracy: sr.accuracy !== null && sr.accuracy !== undefined ? Number(sr.accuracy) : null,
+          clientName: sr.client_name || '',
+          offerNotes: sr.offer_notes || '',
+          offerStatus: sr.offer_status || '',
+          followUpDate: sr.follow_up_date || '',
+          poItems: safeJsonParse<any[]>(sr.po_items_json, []),
+          poTotalQty: Number(sr.po_total_qty || 0),
+          poTotalAmount: Number(sr.po_total_amount || 0),
+          outletName: sr.outlet_name || '',
+          outletAddress: sr.outlet_address || '',
+          outletOwner: sr.outlet_owner || '',
+          outletPhone: sr.outlet_phone || '',
+          outletType: sr.outlet_type || '',
+          outletPotential: sr.outlet_potential || '',
+          notes: sr.notes || '',
+          fieldNotes: sr.field_notes || '',
+          photos: safeJsonParse<any[]>(sr.photos_json, [])
+            .map((ph: any) => {
+              const fn = typeof ph === 'string' ? ph : ph?.photoFilename || ph?.filename || '';
+              const explicitUrl = typeof ph === 'object' ? String(ph?.photoUrl || '').trim() : '';
+              const resolvedUrl = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : resolveStorageUrl(fn);
+              return { photoFilename: fn, photoUrl: resolvedUrl, capturedAt: sr.reported_at };
+            })
+            .filter((p) => Boolean(p.photoUrl)),
+          adminAttachments: attachmentsByTarget.get(`sales_rep:${sr.id}`) || [],
+          reportedAt: sr.reported_at,
+        }));
+
+      const userCollections = (colRes.data || [])
+        .filter((cr: any) => Number(cr.user_id) === uid)
+        .map((cr: any) => ({
+          id: Number(cr.id),
+          userId: uid,
+          userName: sub.fullName,
+          customerId: Number(cr.customer_id),
+          customerName: cr.customer_name || '',
+          invoiceId: Number(cr.invoice_id),
+          invoiceNumber: cr.invoice_number || '',
+          invoiceTotal: Number(cr.invoice_total || 0),
+          visitStatus: cr.visit_status,
+          collectedAmount: Number(cr.collected_amount || 0),
+          remainingAmount: Number(cr.remaining_amount || 0),
+          paymentMethod: cr.payment_method,
+          promiseDate: cr.promise_date || '',
+          reason: cr.reason || '',
+          notes: cr.notes || '',
+          fieldNotes: cr.field_notes || '',
+          lat: cr.lat !== null && cr.lat !== undefined ? Number(cr.lat) : null,
+          lng: cr.lng !== null && cr.lng !== undefined ? Number(cr.lng) : null,
+          accuracy: cr.accuracy !== null && cr.accuracy !== undefined ? Number(cr.accuracy) : null,
+          photoFilename: cr.photo_filename || '',
+          photoUrl: resolveStorageUrl(cr.photo_filename || ''),
+          adminAttachments: attachmentsByTarget.get(`collection:${cr.id}`) || [],
+          dateKey: cr.date_key,
+          visitedAt: cr.visited_at,
+        }));
+
+      const userAbsences = (absRes.data || [])
+        .filter((ab: any) => Number(ab.user_id) === uid)
+        .map((ab: any) => {
+          const approval = resolveAbsenceApprovalFromRow(
+            ab,
+            absenceApprovalMetaMap[String(ab.id)] || null
+          );
+          const canApprove = canViewerApproveAbsenceReport(
+            viewer,
+            uid,
+            sub.role,
+            manageableUserIdSet,
+            ab.absence_type
+          );
+          return {
+            id: Number(ab.id),
+            userId: uid,
+            userName: sub.fullName,
+            userPhone: sub.phone,
+            userRole: sub.role,
+            employeeCategory: sub.employeeCategory,
+            areaId: ab.area_id ? Number(ab.area_id) : sub.areaId,
+            areaName: ab.area_name || sub.areaName,
+            subAreaId: ab.sub_area_id
+              ? Number(ab.sub_area_id)
+              : rawU?.sub_area_id
+              ? Number(rawU.sub_area_id)
+              : null,
+            subAreaName: ab.sub_area_name || rawU?.sub_area_name || '',
+            absenceType: ab.absence_type,
+            startDate: ab.start_date,
+            endDate: ab.end_date,
+            reason: ab.reason || '',
+            fieldNotes: ab.field_notes || '',
+            lat: ab.lat !== null && ab.lat !== undefined ? Number(ab.lat) : null,
+            lng: ab.lng !== null && ab.lng !== undefined ? Number(ab.lng) : null,
+            accuracy: ab.accuracy !== null && ab.accuracy !== undefined ? Number(ab.accuracy) : null,
+            photoFilename: ab.photo_filename || '',
+            photoUrl: resolveStorageUrl(ab.photo_filename || ''),
+            adminAttachments: attachmentsByTarget.get(`absence:${ab.id}`) || [],
+            dateKey: ab.date_key,
+            submittedAt: ab.submitted_at,
+            isRevised: Boolean(ab.is_revised),
+            isLocked: Boolean(ab.is_locked),
+            updatedAt: ab.updated_at || null,
+            approvalStatus: approval.approvalStatus,
+            approvalNote: approval.approvalNote,
+            approvedBy: approval.approvedBy,
+            approvedByName: approval.approvedByName,
+            approvedAt: approval.approvedAt,
+            canApprove,
+          };
+        });
+
+      const totalSalesAmount = userSales.reduce((s: number, it: any) => s + Number(it.totalAmount || 0), 0);
+      const totalSalesQty = userSales.reduce((s: number, it: any) => s + Number(it.quantity || 0), 0);
+
+      return {
+        id: uid,
+        fullName: sub.fullName,
+        phone: sub.phone,
+        role: sub.role,
+        employeeCategory: sub.employeeCategory,
+        areaId: sub.areaId,
+        areaName: sub.areaName,
+        lastLat: rawU?.last_lat !== null && rawU?.last_lat !== undefined ? Number(rawU.last_lat) : null,
+        lastLng: rawU?.last_lng !== null && rawU?.last_lng !== undefined ? Number(rawU.last_lng) : null,
+        lastAccuracy: rawU?.last_accuracy !== null && rawU?.last_accuracy !== undefined ? Number(rawU.last_accuracy) : null,
+        lastGpsAt: rawU?.last_gps_at || null,
+        lastStatusLabel: rawU?.last_status_label || null,
+        checkInTime: checkInRec?.capturedAt || null,
+        checkOutTime: checkOutRec?.capturedAt || null,
+        visits: userVisits,
+        sales: userSales,
+        dailyReports: userDaily,
+        salesRepReports: userSalesRep,
+        collectionReports: userCollections,
+        absenceReports: userAbsences,
+        totalSalesAmount,
+        totalSalesQty,
+        totalCollectedAmount: userCollections.reduce(
+          (s: number, c: any) => s + Number(c.collectedAmount || 0),
+          0
+        ),
+      };
+    });
+
+    const livePins = team
+      .filter((m) => m.lastLat !== null && m.lastLng !== null)
+      .map((m) => ({
+        userId: m.id,
+        fullName: m.fullName,
+        role: m.role,
+        employeeCategory: m.employeeCategory,
+        phone: m.phone,
+        leaderName: viewer.fullName,
+        areaId: m.areaId,
+        areaName: m.areaName,
+        lat: m.lastLat!,
+        lng: m.lastLng!,
+        accuracy: m.lastAccuracy,
+        lastGpsAt: m.lastGpsAt,
+        lastStatusLabel: m.lastStatusLabel || 'Aktif',
+        lastPhotoUrl: m.visits[0]?.photoUrl || null,
+        lastPhotoCapturedAt: m.visits[0]?.capturedAt || null,
+        checkedInToday: Boolean(m.checkInTime),
+      }));
+
+    return {
+      team,
+      livePins,
+      leaderAreaMissing,
+      globalTarget: null,
+    } as T;
   }
 
   // 16. ADMIN ATTACHMENTS (GET, POST, DELETE)
@@ -7055,7 +7885,17 @@ export async function handleSupabaseApiRequest<T>(
           .filter((n) => Number.isInteger(n) && n > 0)
       : [];
 
-    const [usersRes, areasRes, subAreasRes, visitsRes, absRes] = await Promise.all([
+    const [
+      usersRes,
+      areasRes,
+      subAreasRes,
+      visitsRes,
+      absRes,
+      salesRepRes,
+      dailyRepRes,
+      collectionRes,
+      eventActRes,
+    ] = await Promise.all([
       supabase
         .from('users')
         .select('id, full_name, phone, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, areas(name), sub_areas(name)'),
@@ -7072,6 +7912,32 @@ export async function handleSupabaseApiRequest<T>(
         .select('id, user_id, absence_type, start_date, end_date, date_key, reason, field_notes, submitted_at')
         .lte('start_date', endDate)
         .gte('end_date', startDate),
+      supabase
+        .from('sales_rep_reports')
+        .select('id, user_id, sub_type, date_key, client_name, outlet_name, offer_status, notes, field_notes, reported_at')
+        .gte('date_key', startDate)
+        .lte('date_key', endDate)
+        .order('reported_at', { ascending: true }),
+      supabase
+        .from('daily_reports')
+        .select('id, user_id, report_type, date_key, client_name, event_name, visit_status, notes, field_notes, reported_at')
+        .gte('date_key', startDate)
+        .lte('date_key', endDate)
+        .order('reported_at', { ascending: true }),
+      supabase
+        .from('collection_reports')
+        .select('id, user_id, date_key, customer_name, invoice_number, visit_status, collected_amount, notes, field_notes, visited_at')
+        .gte('date_key', startDate)
+        .lte('date_key', endDate)
+        .order('visited_at', { ascending: true }),
+      Promise.resolve(
+        supabase
+          .from('event_activities')
+          .select('id, user_id, date_key, activity_kind, event_category, custom_event_category, title, location, status, created_at')
+          .gte('date_key', startDate)
+          .lte('date_key', endDate)
+          .order('created_at', { ascending: true })
+      ).catch(() => ({ data: [], error: null })),
     ]);
 
     if (usersRes.error) throw new ApiError(usersRes.error.message, 400);
@@ -7079,6 +7945,8 @@ export async function handleSupabaseApiRequest<T>(
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const subAreaMap = new Map<number, any>((subAreasRes.data || []).map((sa: any) => [Number(sa.id), sa]));
     const rawUserMap = new Map<number, any>((usersRes.data || []).map((u: any) => [Number(u.id), u]));
+    const allRangeDates = enumerateDateKeys(startDate, endDate, 366);
+    const rangeDateSet = new Set(allRangeDates);
 
     const { manageableSubordinates, leaderAreaMissing } = resolveScopedUsersForTargets(
       viewer,
@@ -7126,6 +7994,8 @@ export async function handleSupabaseApiRequest<T>(
           totalSakit: 0,
           totalIzin: 0,
           totalCuti: 0,
+          totalVisits: 0,
+          totalDaysInRange: allRangeDates.length,
         },
       } as T;
     }
@@ -7180,8 +8050,9 @@ export async function handleSupabaseApiRequest<T>(
     }
 
     const targetIdSet = new Set<number>(targetEmployees.map((e) => e.id));
+    const nooHierarchyRecap = resolveNooHierarchyScope(viewer, usersRes.data || []);
 
-    // Group attendance visits by `${userId}:${dateKey}`
+    // Group attendance check-in/out by `${userId}:${dateKey}`
     const visitsByUserDate = new Map<
       string,
       {
@@ -7191,6 +8062,40 @@ export async function handleSupabaseApiRequest<T>(
         hasAnyVisit: boolean;
       }
     >();
+
+    // Collect detailed field visits per `${userId}:${dateKey}` across all field modules
+    const fieldVisitsByUserDate = new Map<
+      string,
+      Array<{
+        id: string;
+        source: 'attendance_visit' | 'sales_rep' | 'daily_report' | 'collection' | 'event_activity';
+        sourceLabel: string;
+        clientName: string;
+        visitStatus: string;
+        notes: string;
+        time: string | null;
+      }>
+    >();
+
+    const pushFieldVisit = (
+      uid: number,
+      dk: string,
+      item: {
+        id: string;
+        source: 'attendance_visit' | 'sales_rep' | 'daily_report' | 'collection' | 'event_activity';
+        sourceLabel: string;
+        clientName: string;
+        visitStatus: string;
+        notes: string;
+        time: string | null;
+      }
+    ) => {
+      if (!targetIdSet.has(uid) || !dk || dk < startDate || dk > endDate) return;
+      const key = `${uid}:${dk}`;
+      const list = fieldVisitsByUserDate.get(key) || [];
+      list.push(item);
+      fieldVisitsByUserDate.set(key, list);
+    };
 
     for (const v of visitsRes.data || []) {
       const uid = Number(v.user_id || 0);
@@ -7214,8 +8119,20 @@ export async function handleSupabaseApiRequest<T>(
         if (cap && (!entry.checkOutTime || cap > entry.checkOutTime)) {
           entry.checkOutTime = cap;
         }
-      } else if (!entry.checkInTime && cap) {
-        entry.checkInTime = cap;
+      } else {
+        if (!entry.checkInTime && cap) {
+          entry.checkInTime = cap;
+        }
+        // Record actual field visits (record_type === 'visit')
+        pushFieldVisit(uid, dk, {
+          id: `att-${v.id}`,
+          source: 'attendance_visit',
+          sourceLabel: 'Visit Lapangan',
+          clientName: String(v.client_name || '').trim() || 'Kunjungan Lapangan',
+          visitStatus: String(v.visit_status || '').trim(),
+          notes: String(v.notes || '').trim(),
+          time: cap,
+        });
       }
       const notePiece = [v.client_name, v.notes].filter((s) => Boolean(String(s || '').trim())).join(' — ');
       if (notePiece && entry.notesList.length < 3 && !entry.notesList.includes(notePiece)) {
@@ -7224,13 +8141,107 @@ export async function handleSupabaseApiRequest<T>(
       visitsByUserDate.set(key, entry);
     }
 
+    // Sales Representatif visits (Visit / Penawaran / PO / NOO)
+    for (const sr of salesRepRes.data || []) {
+      const uid = Number(sr.user_id || 0);
+      if (!targetIdSet.has(uid)) continue;
+      if (sr.sub_type === 'noo' && !nooHierarchyRecap.canViewCreator(uid)) continue;
+      const dk = String(sr.date_key || '').trim();
+      const subLabel =
+        sr.sub_type === 'penawaran'
+          ? 'Penawaran Sales'
+          : sr.sub_type === 'po'
+          ? 'PO Sales'
+          : sr.sub_type === 'noo'
+          ? 'NOO / Outlet Baru'
+          : 'Visit Sales';
+      pushFieldVisit(uid, dk, {
+        id: `sr-${sr.id}`,
+        source: 'sales_rep',
+        sourceLabel: subLabel,
+        clientName: String(sr.client_name || sr.outlet_name || '').trim() || 'Kunjungan Sales',
+        visitStatus: String(sr.offer_status || '').trim(),
+        notes: [sr.notes, sr.field_notes].filter((s) => Boolean(String(s || '').trim())).join(' · '),
+        time: sr.reported_at ? String(sr.reported_at) : null,
+      });
+    }
+
+    // Daily reports (SPG/SPB, SMD, Event legacy)
+    for (const dr of dailyRepRes.data || []) {
+      const uid = Number(dr.user_id || 0);
+      if (!targetIdSet.has(uid)) continue;
+      const dk = String(dr.date_key || '').trim();
+      const rtLabel =
+        dr.report_type === 'spg_stay'
+          ? 'Laporan SPG'
+          : dr.report_type === 'spg_mobile'
+          ? 'Visit SMD'
+          : 'Laporan Event';
+      pushFieldVisit(uid, dk, {
+        id: `dr-${dr.id}`,
+        source: 'daily_report',
+        sourceLabel: rtLabel,
+        clientName: String(dr.client_name || dr.event_name || '').trim() || 'Kunjungan Toko',
+        visitStatus: String(dr.visit_status || '').trim(),
+        notes: [dr.notes, dr.field_notes].filter((s) => Boolean(String(s || '').trim())).join(' · '),
+        time: dr.reported_at ? String(dr.reported_at) : null,
+      });
+    }
+
+    // Collector visits
+    for (const cr of collectionRes.data || []) {
+      const uid = Number(cr.user_id || 0);
+      if (!targetIdSet.has(uid)) continue;
+      const dk = String(cr.date_key || '').trim();
+      const statusText = [
+        cr.visit_status,
+        cr.invoice_number ? `Faktur #${cr.invoice_number}` : '',
+      ]
+        .filter((s) => Boolean(String(s || '').trim()))
+        .join(' · ');
+      pushFieldVisit(uid, dk, {
+        id: `col-${cr.id}`,
+        source: 'collection',
+        sourceLabel: 'Visit Kolektor',
+        clientName: String(cr.customer_name || '').trim() || 'Kunjungan Penagihan',
+        visitStatus: statusText,
+        notes: [cr.notes, cr.field_notes].filter((s) => Boolean(String(s || '').trim())).join(' · '),
+        time: cr.visited_at ? String(cr.visited_at) : null,
+      });
+    }
+
+    // Event activities (when table exists)
+    const eventActRows = Array.isArray((eventActRes as any)?.data) ? (eventActRes as any).data : [];
+    for (const ea of eventActRows) {
+      const uid = Number(ea.user_id || 0);
+      if (!targetIdSet.has(uid)) continue;
+      const dk = String(ea.date_key || '').trim();
+      const catText =
+        ea.event_category === 'Lainnya'
+          ? ea.custom_event_category || 'Lainnya'
+          : ea.event_category || ea.activity_kind || 'Event';
+      pushFieldVisit(uid, dk, {
+        id: `ev-${ea.id}`,
+        source: 'event_activity',
+        sourceLabel: 'Kegiatan Event',
+        clientName: [ea.title, ea.location].filter((s) => Boolean(String(s || '').trim())).join(' — ') || 'Aktivitas Event',
+        visitStatus: String(catText || '').trim(),
+        notes: ea.status === 'completed' ? 'Selesai' : ea.status === 'ongoing' ? 'Berlangsung' : 'Direncanakan',
+        time: ea.created_at ? String(ea.created_at) : null,
+      });
+    }
+
+    // Sort each day's field visits chronologically
+    for (const [k, list] of fieldVisitsByUserDate.entries()) {
+      list.sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));
+      fieldVisitsByUserDate.set(k, list);
+    }
+
     // Map absence reports by `${userId}:${dateKey}` across start_date..end_date
     const absenceByUserDate = new Map<
       string,
       { absenceType: string; reason: string }
     >();
-    const allRangeDates = enumerateDateKeys(startDate, endDate, 366);
-    const rangeDateSet = new Set(allRangeDates);
 
     for (const ab of absRes.data || []) {
       const uid = Number(ab.user_id || 0);
@@ -7262,6 +8273,8 @@ export async function handleSupabaseApiRequest<T>(
       totalSakit: 0,
       totalIzin: 0,
       totalCuti: 0,
+      totalVisits: 0,
+      totalDaysInRange: allRangeDates.length,
     };
 
     targetEmployees.forEach((emp, idx) => {
@@ -7270,11 +8283,19 @@ export async function handleSupabaseApiRequest<T>(
       let sakit = 0;
       let izin = 0;
       let cuti = 0;
+      let empTotalVisits = 0;
+      let empVisitDays = 0;
 
       for (const dk of allRangeDates) {
         const key = `${emp.id}:${dk}`;
         const vInfo = visitsByUserDate.get(key);
         const abInfo = absenceByUserDate.get(key);
+        const dayVisits = fieldVisitsByUserDate.get(key) || [];
+
+        if (dayVisits.length > 0) {
+          empTotalVisits += dayVisits.length;
+          empVisitDays += 1;
+        }
 
         if (vInfo && vInfo.hasAnyVisit) {
           masuk += 1;
@@ -7297,6 +8318,8 @@ export async function handleSupabaseApiRequest<T>(
             checkOutTime: vInfo.checkOutTime,
             statusLabel,
             notes: vInfo.notesList.join('; '),
+            visitCount: dayVisits.length,
+            visits: dayVisits,
           });
         } else if (abInfo) {
           const t = abInfo.absenceType;
@@ -7327,6 +8350,29 @@ export async function handleSupabaseApiRequest<T>(
             checkOutTime: null,
             statusLabel,
             notes: abInfo.reason || statusLabel,
+            visitCount: dayVisits.length,
+            visits: dayVisits,
+          });
+        } else if (dayVisits.length > 0) {
+          // Employee logged field visits without a separate check-in record on this date
+          dailyLogs.push({
+            no: 0,
+            dateKey: dk,
+            userId: emp.id,
+            fullName: emp.fullName,
+            role: emp.role,
+            employeeCategory: emp.employeeCategory,
+            areaName: emp.areaName,
+            subAreaName: emp.subAreaName || '',
+            checkInTime: null,
+            checkOutTime: null,
+            statusLabel: 'Aktivitas Visit (Belum Absen)',
+            notes: dayVisits
+              .slice(0, 3)
+              .map((fv) => fv.clientName)
+              .join('; '),
+            visitCount: dayVisits.length,
+            visits: dayVisits,
           });
         }
       }
@@ -7336,6 +8382,11 @@ export async function handleSupabaseApiRequest<T>(
       totals.totalSakit += sakit;
       totals.totalIzin += izin;
       totals.totalCuti += cuti;
+      totals.totalVisits += empTotalVisits;
+
+      const denomDays = masuk > 0 ? masuk : empVisitDays;
+      const avgVisitsPerWorkday =
+        denomDays > 0 ? Number((empTotalVisits / denomDays).toFixed(1)) : 0;
 
       summaryRows.push({
         no: idx + 1,
@@ -7353,6 +8404,9 @@ export async function handleSupabaseApiRequest<T>(
         totalSakit: sakit,
         totalIzin: izin,
         totalCuti: cuti,
+        totalVisits: empTotalVisits,
+        visitDays: empVisitDays,
+        avgVisitsPerWorkday,
       });
     });
 

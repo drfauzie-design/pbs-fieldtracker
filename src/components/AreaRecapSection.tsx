@@ -49,7 +49,7 @@ export const AreaRecapSection: React.FC<AreaRecapSectionProps> = ({
   collapsed,
   onToggleCollapse,
 }) => {
-  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(true);
   const isCollapsed = collapsed !== undefined ? collapsed : internalCollapsed;
   const handleToggleCollapse = () => {
     if (onToggleCollapse) {

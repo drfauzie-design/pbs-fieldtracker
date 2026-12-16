@@ -331,6 +331,7 @@ export interface DailyReport {
   salesItems: DailyReportSalesItem[];
   photos: DailyReportPhoto[];
   adminAttachments?: AdminAttachment[];
+  spgSmdChecklist?: SpgSmdChecklist | null;
   reportedAt: string;
   isRevised?: boolean;
   isLocked?: boolean;
@@ -395,6 +396,34 @@ export interface SalesRepReport {
   updatedAt?: string | null;
 }
 
+export type AbsenceApprovalStatus = 'not_required' | 'pending' | 'approved' | 'rejected';
+
+export function requiresAbsenceApproval(absenceType?: string | null): boolean {
+  return absenceType === 'Sakit' || absenceType === 'Izin';
+}
+
+export function getAbsenceApprovalLabel(
+  status?: AbsenceApprovalStatus | null,
+  absenceType?: string | null
+): string {
+  const effectiveStatus: AbsenceApprovalStatus =
+    status && status !== 'not_required'
+      ? status
+      : requiresAbsenceApproval(absenceType)
+      ? 'pending'
+      : 'not_required';
+  switch (effectiveStatus) {
+    case 'pending':
+      return 'Menunggu Persetujuan Atasan';
+    case 'approved':
+      return 'Disetujui Atasan';
+    case 'rejected':
+      return 'Ditolak Atasan';
+    default:
+      return 'Tercatat';
+  }
+}
+
 export interface AbsenceReport {
   id: number;
   userId: number;
@@ -423,6 +452,12 @@ export interface AbsenceReport {
   isRevised?: boolean;
   isLocked?: boolean;
   updatedAt?: string | null;
+  approvalStatus?: AbsenceApprovalStatus;
+  approvalNote?: string;
+  approvedBy?: number | null;
+  approvedByName?: string | null;
+  approvedAt?: string | null;
+  canApprove?: boolean;
 }
 
 export interface Customer {
@@ -1046,6 +1081,7 @@ export interface AdminMonitoringResponse {
 
 export interface LightboxPhoto {
   url: string;
+  src?: string;
   title: string;
   subtitle?: string;
   notes?: string;
@@ -1055,6 +1091,8 @@ export interface LightboxPhoto {
 
 export type AnnouncementPriority = 'Normal' | 'Penting' | 'Mendesak';
 
+export type AnnouncementApprovalStatus = 'approved' | 'pending' | 'rejected';
+
 export interface Announcement {
   id: number;
   title: string;
@@ -1063,6 +1101,18 @@ export interface Announcement {
   isPinned: boolean;
   isActive: boolean;
   authorName: string;
+  createdBy?: number | null;
+  sourceType?: 'super_admin' | 'event_team';
+  approvalStatus?: AnnouncementApprovalStatus;
+  approvalNote?: string;
+  rejectionReason?: string;
+  approvedBy?: number | null;
+  approvedByName?: string | null;
+  approvedAt?: string | null;
+  activeFrom?: string;
+  activeUntil?: string;
+  startDate?: string;
+  endDate?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1081,6 +1131,16 @@ export interface AttendanceRecapEmployeeOption {
   subAreaName?: string;
 }
 
+export interface AttendanceDailyVisitItem {
+  id: string;
+  source: 'attendance_visit' | 'sales_rep' | 'daily_report' | 'collection' | 'event_activity';
+  sourceLabel: string;
+  clientName: string;
+  visitStatus: string;
+  notes: string;
+  time: string | null;
+}
+
 export interface AttendanceRecapSummaryRow {
   no: number;
   userId: number;
@@ -1097,6 +1157,9 @@ export interface AttendanceRecapSummaryRow {
   totalSakit: number;
   totalIzin: number;
   totalCuti: number;
+  totalVisits: number;
+  visitDays: number;
+  avgVisitsPerWorkday: number;
 }
 
 export interface AttendanceDailyLogRow {
@@ -1112,6 +1175,8 @@ export interface AttendanceDailyLogRow {
   checkOutTime: string | null;
   statusLabel: string;
   notes: string;
+  visitCount: number;
+  visits: AttendanceDailyVisitItem[];
 }
 
 export interface AttendanceRecapResponse {
@@ -1131,6 +1196,8 @@ export interface AttendanceRecapResponse {
     totalSakit: number;
     totalIzin: number;
     totalCuti: number;
+    totalVisits: number;
+    totalDaysInRange: number;
   };
 }
 
@@ -1740,6 +1807,368 @@ export interface EmployeeTasksResponse {
     jatuhTempoHariIni: number;
   };
 }
+
+// ==================== CEKLIS SPG & SMD ====================
+export type SpgSmdFreezerStatus = 'Tersedia' | 'Tidak Tersedia';
+export type SpgSmdConditionStatus = 'Baik' | 'Kurang Baik';
+export type SpgSmdTempStatus = 'Baik' | 'Tidak Baik';
+export type SpgSmdBannerStatus = 'Sudah Terpasang' | 'Belum Terpasang';
+export type SpgSmdStockStatus = 'Tersedia' | 'Kosong';
+
+export interface SpgSmdChecklist {
+  freezerStatus: SpgSmdFreezerStatus;
+  freezerCondition?: SpgSmdConditionStatus | '';
+  freezerTemp?: SpgSmdTempStatus | '';
+  bannerStatus: SpgSmdBannerStatus;
+  bannerCondition?: SpgSmdConditionStatus | '';
+  stockStatus: SpgSmdStockStatus;
+  notes: string;
+}
+
+export const DEFAULT_SPG_SMD_CHECKLIST: SpgSmdChecklist = {
+  freezerStatus: 'Tersedia',
+  freezerCondition: 'Baik',
+  freezerTemp: 'Baik',
+  bannerStatus: 'Sudah Terpasang',
+  bannerCondition: 'Baik',
+  stockStatus: 'Tersedia',
+  notes: '',
+};
+
+// ==================== CEKLIS EVALUASI BAWAHAN OLEH LEADER ====================
+export type EvalNeatness = 'Rapi' | 'Tidak Rapi';
+export type EvalAttributes = 'Lengkap' | 'Tidak Lengkap';
+export type EvalWorkHours = 'Disiplin' | 'Tidak Disiplin';
+export type EvalServiceBehavior = 'Baik' | 'Kurang';
+
+export interface LeaderSubordinateEvaluation {
+  id: number;
+  dateKey: string;
+  leaderId: number;
+  leaderName: string;
+  subordinateId: number;
+  subordinateName: string;
+  subordinateCategory: EmployeeCategory;
+  subordinateRole?: UserRole;
+  areaId?: number | null;
+  areaName?: string;
+  neatness: EvalNeatness;
+  attributes: EvalAttributes;
+  workHours: EvalWorkHours;
+  serviceBehavior: EvalServiceBehavior;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LeaderEvaluationsResponse {
+  evaluations: LeaderSubordinateEvaluation[];
+  subordinates: Array<{
+    id: number;
+    fullName: string;
+    phone: string;
+    role: UserRole;
+    employeeCategory: EmployeeCategory;
+    areaId: number | null;
+    areaName: string;
+    leaderId: number | null;
+    leaderName?: string | null;
+  }>;
+  scopeDescription: string;
+}
+
+// ==================== MODUL TIM EVENT (KUESIONER QR, KEGIATAN, TARGET, PENGUMUMAN) ====================
+export type EventDailyActivityKind = 'event' | 'prepare' | 'proposal';
+
+export const EVENT_DAILY_ACTIVITY_KIND_OPTIONS: ReadonlyArray<{
+  value: EventDailyActivityKind;
+  label: string;
+  shortDesc: string;
+}> = [
+  { value: 'event', label: 'Event', shortDesc: 'Pelaksanaan acara di lapangan' },
+  { value: 'prepare', label: 'Prepare', shortDesc: 'Persiapan logistik, booth, & materi' },
+  { value: 'proposal', label: 'Pengajuan Proposal', shortDesc: 'Pengajuan kerja sama / izin lokasi' },
+];
+
+export type EventCategoryType =
+  | 'Icip-icip'
+  | 'Sampling'
+  | 'GO'
+  | 'CFD'
+  | 'Grebek Kantin/Pasar/Sekolah'
+  | 'Live Cooking'
+  | 'Kolaborasi'
+  | 'Kreatif Event'
+  | 'Lainnya';
+
+export const EVENT_CATEGORY_OPTIONS: ReadonlyArray<EventCategoryType> = [
+  'Icip-icip',
+  'Sampling',
+  'GO',
+  'CFD',
+  'Grebek Kantin/Pasar/Sekolah',
+  'Live Cooking',
+  'Kolaborasi',
+  'Kreatif Event',
+  'Lainnya',
+];
+
+export type EventScaleType = 'kecil' | 'menengah' | 'besar';
+
+export const EVENT_SCALE_OPTIONS: ReadonlyArray<{
+  value: EventScaleType;
+  label: string;
+  reachHint: string;
+}> = [
+  { value: 'kecil', label: 'Skala Kecil', reachHint: 'Estimasi < 100 pengunjung' },
+  { value: 'menengah', label: 'Skala Menengah', reachHint: 'Estimasi 100 – 500 pengunjung' },
+  { value: 'besar', label: 'Skala Besar', reachHint: 'Estimasi > 500 pengunjung' },
+];
+
+export type EventActivityStatus = 'planned' | 'ongoing' | 'completed';
+
+export interface EventActivityPhoto {
+  photoFilename: string;
+  photoUrl: string;
+  capturedAt: string;
+}
+
+export interface EventActivityRecord {
+  id: number;
+  sessionCode: string;
+  userId: number;
+  userName: string;
+  areaId: number | null;
+  areaName: string;
+  subAreaId: number | null;
+  subAreaName: string;
+  dateKey: string;
+  activityKind: EventDailyActivityKind;
+  eventCategory: EventCategoryType | '';
+  customEventCategory: string;
+  title: string;
+  location: string;
+  eventScale: EventScaleType;
+  estimatedReach: number;
+  status: EventActivityStatus;
+  actualParticipants: number;
+  surveyResponseCount?: number;
+  summary: string;
+  obstacles: string;
+  suggestions: string;
+  notes: string;
+  photos: EventActivityPhoto[];
+  lat: number | null;
+  lng: number | null;
+  accuracy: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EventQuestionType = 'single_choice' | 'rating_scale' | 'short_text';
+
+export interface EventSurveyQuestion {
+  id: string;
+  order: number;
+  question: string;
+  type: EventQuestionType;
+  options: string[];
+  required: boolean;
+  isActive: boolean;
+}
+
+export interface EventQuestionnaireConfig {
+  title: string;
+  subtitle: string;
+  description?: string;
+  questions: EventSurveyQuestion[];
+  updatedAt: string;
+  updatedByName?: string;
+}
+
+export type SurveySubmissionSource = 'visitor_qr' | 'event_team' | 'spg';
+
+export const SURVEY_RESPONDENT_CATEGORIES = [
+  'Pembeli Toko / Konsumen',
+  'Pengunjung Booth / Event',
+  'Ibu Rumah Tangga',
+  'Pelajar / Mahasiswa',
+  'Pemilik Warung / Reseller',
+  'Umum',
+] as const;
+
+export function getSurveySourceLabel(source?: SurveySubmissionSource | string): string {
+  if (source === 'event_team') return 'Diinput Tim Event';
+  if (source === 'spg') return 'Diinput SPG';
+  return 'Mandiri / QR Pengunjung';
+}
+
+export interface EventSurveyResponse {
+  id: number;
+  sessionCode: string;
+  eventActivityId: number | null;
+  eventTitle: string;
+  respondentName: string;
+  respondentPhone: string;
+  respondentCategory?: string;
+  submissionSource?: SurveySubmissionSource;
+  submittedByUserId?: number | null;
+  submittedByName?: string;
+  submittedByRole?: string;
+  submittedByCategory?: string;
+  locationContext?: string;
+  answers: Record<string, string>;
+  submittedAt: string;
+  dateKey: string;
+  userId?: number | null;
+  userName?: string;
+  areaId?: number | null;
+  areaName?: string;
+}
+
+export interface EventMonthlyTarget {
+  monthKey: string;
+  targetTotalEvents: number;
+  targetSmallCount: number;
+  targetMediumCount: number;
+  targetLargeCount: number;
+  notes: string;
+  updatedByName?: string;
+  updatedAt?: string;
+}
+
+export const DEFAULT_FROZEN_FOOD_QUESTIONS: ReadonlyArray<EventSurveyQuestion> = [
+  {
+    id: 'q1',
+    order: 1,
+    question: 'Bagaimana penilaian Anda terhadap rasa produk frozen food yang Anda coba?',
+    type: 'rating_scale',
+    options: ['1 - Kurang Enak', '2 - Cukup', '3 - Enak', '4 - Sangat Enak', '5 - Istimewa'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q2',
+    order: 2,
+    question: 'Bagaimana kualitas tekstur dan kesegaran produk frozen food kami?',
+    type: 'single_choice',
+    options: ['Sangat Baik', 'Baik', 'Cukup', 'Perlu Ditingkatkan'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q3',
+    order: 3,
+    question: 'Bagaimana pendapat Anda tentang desain dan kepraktisan kemasan produk?',
+    type: 'single_choice',
+    options: ['Sangat Menarik & Praktis', 'Cukup Menarik', 'Biasa Saja', 'Perlu Perbaikan'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q4',
+    order: 4,
+    question: 'Bagaimana kesesuaian harga produk dengan kualitas yang Anda rasakan?',
+    type: 'single_choice',
+    options: ['Sangat Terjangkau', 'Sesuai Kualitas', 'Agak Mahal', 'Terlalu Mahal'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q5',
+    order: 5,
+    question: 'Varian frozen food mana yang paling Anda sukai?',
+    type: 'single_choice',
+    options: ['Nugget & Olahan Ayam', 'Sosis & Bakso', 'Dimsum & Siomay', 'Kentang & Camilan Beku', 'Semua Varian'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q6',
+    order: 6,
+    question: 'Seberapa sering Anda membeli produk frozen food untuk keluarga?',
+    type: 'single_choice',
+    options: ['Setiap Minggu', '2–3 Kali Sebulan', 'Sebulan Sekali', 'Jarang / Baru Mencoba'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q7',
+    order: 7,
+    question: 'Di mana Anda paling sering membeli produk frozen food?',
+    type: 'single_choice',
+    options: ['Toko Frozen Food', 'Minimarket / Supermarket', 'Pasar Tradisional', 'Agen / Reseller / Online'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q8',
+    order: 8,
+    question: 'Seberapa besar minat Anda untuk membeli produk kami setelah acara ini?',
+    type: 'single_choice',
+    options: ['Sangat Berminat / Langsung Beli', 'Berminat', 'Masih Mempertimbangkan', 'Belum Berminat'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q9',
+    order: 9,
+    question: 'Apakah Anda bersedia merekomendasikan produk kami kepada keluarga atau teman?',
+    type: 'single_choice',
+    options: ['Sangat Bersedia', 'Bersedia', 'Mungkin', 'Belum Bersedia'],
+    required: true,
+    isActive: true,
+  },
+  {
+    id: 'q10',
+    order: 10,
+    question: 'Tuliskan saran, masukan, atau varian rasa frozen food baru yang Anda harapkan:',
+    type: 'short_text',
+    options: [],
+    required: false,
+    isActive: true,
+  },
+];
+
+export interface EventSubordinateOption {
+  id: number;
+  fullName: string;
+  employeeCategory: EmployeeCategory;
+  role: UserRole;
+  areaId?: number | null;
+  areaName?: string;
+}
+
+export interface EventAreaOption {
+  id: number;
+  name: string;
+}
+
+export interface EventViewerScope {
+  isSuperior: boolean;
+  isSuperAdmin: boolean;
+  role: string;
+  scopeDescription: string;
+  viewerId: number;
+  viewerName: string;
+  canCreateActivity?: boolean;
+  canManageQuestionnaire?: boolean;
+  canManageTarget?: boolean;
+  canSubmitAnnouncement?: boolean;
+}
+
+export interface EventModuleDashboardResponse {
+  activities: EventActivityRecord[];
+  questionnaire: EventQuestionnaireConfig;
+  responses: EventSurveyResponse[];
+  monthlyTarget: EventMonthlyTarget;
+  announcements: Announcement[];
+  monthKey: string;
+  viewerScope?: EventViewerScope;
+  subordinateOptions?: EventSubordinateOption[];
+  areaOptions?: EventAreaOption[];
+}
+
 
 
 

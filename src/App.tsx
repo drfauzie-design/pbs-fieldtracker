@@ -5,6 +5,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { EntityDrilldownProvider } from './components/EntityDrilldownContext';
 import { FieldWorkspace } from './components/FieldWorkspace';
 import { PhotoLightboxModal } from './components/PhotoLightboxModal';
+import { PublicEventSurveyScreen } from './components/PublicEventSurveyScreen';
 import { getRoleRank, LightboxPhoto, User } from './types';
 import { apiFetch, setAuthToken } from './utils/api';
 
@@ -14,6 +15,11 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [customLogoUrl, setCustomLogoUrl] = useState<string | null>(null);
   const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhoto | null>(null);
+  const [isSurveyView, setIsSurveyView] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const p = new URLSearchParams(window.location.search);
+    return p.has('survey') || p.has('code');
+  });
 
   useEffect(() => {
     let active = true;
@@ -57,7 +63,12 @@ export default function App() {
         onLogout={user ? handleLogout : undefined}
       />
 
-      {booting ? (
+      {isSurveyView ? (
+        <PublicEventSurveyScreen
+          logoUrl={customLogoUrl}
+          onGoToLogin={() => setIsSurveyView(false)}
+        />
+      ) : booting ? (
         <div className="flex min-h-[calc(100vh-3.5rem)] items-center justify-center p-6">
           <div className="text-sm font-bold text-slate-600 dark:text-slate-400">Memuat sistem...</div>
         </div>

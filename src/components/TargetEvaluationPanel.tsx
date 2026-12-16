@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   RefreshCw,
   Search,
@@ -30,6 +32,8 @@ interface TargetEvaluationPanelProps {
   viewerAreaName?: string | null;
   areas?: Area[];
   refreshKey?: number;
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
   onFeedback?: (fb: { type: 'ok' | 'err'; text: string }) => void;
 }
 
@@ -40,8 +44,11 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
   viewerAreaName = null,
   areas = [],
   refreshKey = 0,
+  collapsible = true,
+  defaultCollapsed = true,
   onFeedback,
 }) => {
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(collapsible ? defaultCollapsed : false);
   const isLeader = viewerRole === 'Leader/SPV';
 
   const [periodFilter, setPeriodFilter] = useState<'all' | 'harian' | 'mingguan' | 'bulanan'>('all');
@@ -152,48 +159,81 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
   };
 
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white shadow-xs">
+    <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-4 sm:px-6">
-        <div>
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 ${
+          isCollapsed ? 'py-3' : 'border-b border-slate-200 dark:border-slate-800 py-4'
+        }`}
+      >
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <Target className="h-5 w-5 text-orange-600 shrink-0" />
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-950">
+            <Target className="h-4 w-4 sm:h-5 sm:w-5 text-orange-600 shrink-0" />
+            <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
               Evaluasi Target, Peringatan &amp; Pengelompokan Tim
             </h2>
+            {data && (
+              <span className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                {data.counts.achieved} tercapai · {data.counts.notAchieved} belum
+              </span>
+            )}
           </div>
-          <p className="mt-0.5 text-xs text-slate-600">
-            <span>
-              {isLeader
-                ? viewerAreaName
-                  ? `Khusus Downline Area ${viewerAreaName}`
-                  : 'Khusus Tim Downline Anda'
-                : data?.areaLabel || 'Semua Area'}
-            </span>
-            <span aria-hidden="true" className="mx-1.5">·</span>
-            <span>{data?.categoryLabel || 'Semua Jabatan/Peran'}</span>
-            <span aria-hidden="true" className="mx-1.5">·</span>
-            <span>
-              {transactionTypeFilter === 'sell_in'
-                ? 'Filter: Sell In'
-                : transactionTypeFilter === 'sell_out'
-                ? 'Filter: Sell Out'
-                : 'Sell In & Sell Out'}
-            </span>
-          </p>
+          {!isCollapsed && (
+            <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+              <span>
+                {isLeader
+                  ? viewerAreaName
+                    ? `Khusus Downline Area ${viewerAreaName}`
+                    : 'Khusus Tim Downline Anda'
+                  : data?.areaLabel || 'Semua Area'}
+              </span>
+              <span aria-hidden="true" className="mx-1.5">·</span>
+              <span>{data?.categoryLabel || 'Semua Jabatan/Peran'}</span>
+              <span aria-hidden="true" className="mx-1.5">·</span>
+              <span>
+                {transactionTypeFilter === 'sell_in'
+                  ? 'Filter: Sell In'
+                  : transactionTypeFilter === 'sell_out'
+                  ? 'Filter: Sell Out'
+                  : 'Sell In & Sell Out'}
+              </span>
+            </p>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={loadEvaluation}
-          disabled={loading}
-          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>Muat Ulang Evaluasi</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {!isCollapsed && (
+            <button
+              type="button"
+              onClick={loadEvaluation}
+              disabled={loading}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Muat Ulang Evaluasi</span>
+            </button>
+          )}
+
+          {collapsible && (
+            <button
+              type="button"
+              onClick={() => setIsCollapsed((prev) => !prev)}
+              aria-expanded={!isCollapsed}
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 dark:hover:text-amber-300 whitespace-nowrap shrink-0 transition cursor-pointer"
+            >
+              <span>{isCollapsed ? 'Buka' : 'Tutup'}</span>
+              {isCollapsed ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+        </div>
       </div>
 
+      {!isCollapsed && (
+      <>
       {/* Closing End-of-Month Banner & Global Summary */}
       {closing && !data?.leaderAreaMissing && (
         <div
@@ -713,6 +753,8 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
             </table>
           </div>
         </div>
+      )}
+      </>
       )}
     </section>
   );

@@ -16,9 +16,11 @@ import { QueuedAction } from '../hooks/useOfflineQueue';
 import {
   DailyReport,
   DailyReportType,
+  DEFAULT_SPG_SMD_CHECKLIST,
   LightboxPhoto,
   MyTodayResponse,
   Product,
+  SpgSmdChecklist,
   SPREADING_PLACE_TYPES,
   SpreadingPlaceType,
   TransactionType,
@@ -39,6 +41,7 @@ import {
 import { CompressedPhotoResult, countTodayUploadedPhotos } from '../utils/watermark';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { MultiPhotoPicker, StagedPhoto } from './MultiPhotoPicker';
+import { SpgSmdChecklistDisplay, SpgSmdChecklistForm } from './SpgSmdChecklistCard';
 
 interface SalesLineItem {
   key: string;
@@ -137,6 +140,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     },
   ]);
   const [stayPhotos, setStayPhotos] = useState<StagedPhoto[]>([]);
+  const [stayChecklist, setStayChecklist] = useState<SpgSmdChecklist>(() => ({
+    ...DEFAULT_SPG_SMD_CHECKLIST,
+  }));
 
   // ===== 1B. SPREADING CUSTOMER STATE (WARUNG / LAPAK / PEMBAKAR) =====
   const [spPlaceType, setSpPlaceType] = useState<SpreadingPlaceType>('Warung');
@@ -160,6 +166,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
   const [mobFieldNotes, setMobFieldNotes] = useState('');
   const [mobItems, setMobItems] = useState<SalesLineItem[]>([]);
   const [mobPhotos, setMobPhotos] = useState<StagedPhoto[]>([]);
+  const [mobChecklist, setMobChecklist] = useState<SpgSmdChecklist>(() => ({
+    ...DEFAULT_SPG_SMD_CHECKLIST,
+  }));
 
   // ===== 3. EVENT STATE =====
   const [evName, setEvName] = useState('');
@@ -373,6 +382,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       },
     ]);
     setStayPhotos([]);
+    setStayChecklist({ ...DEFAULT_SPG_SMD_CHECKLIST });
     resetSpreadingFields();
     setMobClient('');
     setMobStatus('Selesai');
@@ -381,6 +391,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
     setMobFieldNotes('');
     setMobItems([]);
     setMobPhotos([]);
+    setMobChecklist({ ...DEFAULT_SPG_SMD_CHECKLIST });
     setEvName('');
     setEvTargetSales('');
     setEvRealizedSales('');
@@ -468,6 +479,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
             ]
       );
       setStayPhotos(mappedActivityPhotos);
+      setStayChecklist(
+        dr.spgSmdChecklist
+          ? { ...DEFAULT_SPG_SMD_CHECKLIST, ...dr.spgSmdChecklist }
+          : { ...DEFAULT_SPG_SMD_CHECKLIST }
+      );
     } else if (targetMode === 'spg_mobile') {
       setMobClient(dr.clientName || '');
       const st = dr.visitStatus;
@@ -479,6 +495,11 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
       setMobFieldNotes(dr.fieldNotes || '');
       setMobItems(mappedItems);
       setMobPhotos(mappedActivityPhotos);
+      setMobChecklist(
+        dr.spgSmdChecklist
+          ? { ...DEFAULT_SPG_SMD_CHECKLIST, ...dr.spgSmdChecklist }
+          : { ...DEFAULT_SPG_SMD_CHECKLIST }
+      );
     } else {
       setEvName(dr.eventName || dr.clientName || '');
       setEvTargetSales(dr.targetSalesAmount ? String(dr.targetSalesAmount) : '');
@@ -681,6 +702,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         fieldNotes: stayFieldNotes.trim(),
         items: validItems,
         activityPhotos: stayPhotos,
+        spgSmdChecklist: stayChecklist,
         spreadingCustomer: isSpreading
           ? {
               businessName: spBusinessName.trim(),
@@ -722,6 +744,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
           },
         ]);
         setStayPhotos([]);
+        setStayChecklist({ ...DEFAULT_SPG_SMD_CHECKLIST });
         if (isSpreading) {
           resetSpreadingFields();
         }
@@ -788,6 +811,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         fieldNotes: mobFieldNotes.trim(),
         items: validItems,
         activityPhotos: mobPhotos,
+        spgSmdChecklist: mobChecklist,
         lat: pos?.lat ?? null,
         lng: pos?.lng ?? null,
         accuracy: pos?.accuracy ?? null,
@@ -802,6 +826,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         setMobFieldNotes('');
         setMobItems([]);
         setMobPhotos([]);
+        setMobChecklist({ ...DEFAULT_SPG_SMD_CHECKLIST });
       }
     );
   };
@@ -1649,6 +1674,12 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                 />
               </div>
 
+              <SpgSmdChecklistForm
+                value={stayChecklist}
+                onChange={setStayChecklist}
+                title="Ceklis Outlet SPG/SPB (Freezer, Banner & Stok)"
+              />
+
               <div className="flex flex-col sm:flex-row gap-2.5 w-full max-w-full min-w-0">
                 {editingReport && (
                   <button
@@ -1919,6 +1950,12 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                   className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
                 />
               </div>
+
+              <SpgSmdChecklistForm
+                value={mobChecklist}
+                onChange={setMobChecklist}
+                title="Ceklis Kunjungan SMD (Freezer, Banner & Stok)"
+              />
 
               <div className="flex flex-col sm:flex-row gap-2.5">
                 {editingReport && (
@@ -2437,6 +2474,9 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
                           </div>
                         ))}
                       </div>
+                    )}
+                    {dr.spgSmdChecklist && (
+                      <SpgSmdChecklistDisplay checklist={dr.spgSmdChecklist} compact />
                     )}
                     {dr.fieldNotes && (
                       <div className="text-[11px] text-slate-600 italic">
