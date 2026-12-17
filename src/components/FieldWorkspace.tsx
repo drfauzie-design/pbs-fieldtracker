@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { downloadMonitoringExcel } from '../services/excelExport';
 import {
   AlertTriangle,
@@ -40,6 +40,7 @@ import {
   DateRangePreset,
   EmployeeCategory,
   EmployeeTasksResponse,
+  getRoleRank,
   LeaderEmployeeTarget,
   LeaderTeamMember,
   LightboxPhoto,
@@ -90,6 +91,7 @@ import { WhatsAppReportPanel } from './WhatsAppReportPanel';
 import { EventTeamWorkspacePanel } from './EventTeamWorkspacePanel';
 import { LeaderSubordinateEvaluationPanel } from './LeaderSubordinateEvaluationPanel';
 import { AssistedSurveyInputPanel } from './AssistedSurveyInputPanel';
+import { LeaderSpgReportCard, LeaderSpgReportPanel } from './LeaderSpgReportPanel';
 
 import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
 
@@ -121,14 +123,14 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   onOpenPhoto,
   onAttendanceRecorded,
 }) => {
-  const isLeader = user.role === 'Leader/SPV';
+  const isLeader = getRoleRank(user.role) >= 2;
   const [activeTab, setActiveTab] = useState<FieldTab>('home');
   const [leaderPreviewCategory, setLeaderPreviewCategory] = useState<EmployeeCategory>(
-    () => user.employeeCategory || 'Leader/SPV'
+    () => (user.role === 'Leader SPG' ? 'Leader SPG' : user.employeeCategory || 'Leader/SPV')
   );
 
   const isPersonalTargetOnly =
-    user.role === 'Karyawan' &&
+    getRoleRank(user.role) < 2 &&
     (user.employeeCategory === 'SPG/SPB' ||
       user.employeeCategory === 'SMD' ||
       user.employeeCategory === 'Event');
@@ -147,6 +149,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     daily: boolean;
     collector: boolean;
     absence: boolean;
+    leaderSpgReports: boolean;
   }>({
     visits: false,
     sales: false,
@@ -154,10 +157,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     daily: false,
     collector: false,
     absence: false,
+    leaderSpgReports: false,
   });
 
   const toggleHistorySection = useCallback(
-    (key: 'visits' | 'sales' | 'salesRep' | 'daily' | 'collector' | 'absence') => {
+    (
+      key:
+        | 'visits'
+        | 'sales'
+        | 'salesRep'
+        | 'daily'
+        | 'collector'
+        | 'absence'
+        | 'leaderSpgReports'
+    ) => {
       setCollapsedHistory((prev) => ({ ...prev, [key]: !prev[key] }));
     },
     []
@@ -178,6 +191,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         daily: next,
         collector: next,
         absence: next,
+        leaderSpgReports: next,
       };
     });
   }, []);
@@ -195,9 +209,16 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   const [historyEndDate, setHistoryEndDate] = useState<string>(() => getTodayDateKeyJakarta());
   const [historyAllTime, setHistoryAllTime] = useState<boolean>(false);
   const [historySortOrder, setHistorySortOrder] = useState<TimeSortOrder>('desc');
+  const [historyMemberId, setHistoryMemberId] = useState<string>('all');
   const [historyData, setHistoryData] = useState<MyTodayResponse | null>(null);
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [historyRefreshKey, setHistoryRefreshKey] = useState<number>(0);
+
+  useEffect(() => {
+    setTodayData(null);
+    setHistoryData(null);
+    setHistoryMemberId('all');
+  }, [user.id]);
 
   const [products, setProducts] = useState<Product[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
@@ -298,7 +319,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     const isDefaultToday =
       !historyAllTime &&
       historyStartDate === todayKey &&
-      historyEndDate === todayKey;
+      historyEndDate === todayKey &&
+      (!isLeader || historyMemberId === 'self');
 
     setLoadingHistory(true);
     try {
@@ -308,6 +330,14 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
       } else {
         if (historyStartDate) params.set('startDate', historyStartDate);
         if (historyEndDate) params.set('endDate', historyEndDate);
+      }
+      if (isLeader) {
+        params.set('scope', 'history');
+        if (historyMemberId === 'self') {
+          params.set('memberId', String(user.id));
+        } else if (historyMemberId !== 'all' && /^\d+$/.test(historyMemberId)) {
+          params.set('memberId', historyMemberId);
+        }
       }
       const qs = params.toString();
       const res = await apiFetch<MyTodayResponse>(
@@ -321,13 +351,29 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     } finally {
       setLoadingHistory(false);
     }
-  }, [historyAllTime, historyStartDate, historyEndDate, todayData]);
+  }, [
+    historyAllTime,
+    historyStartDate,
+    historyEndDate,
+    isLeader,
+    historyMemberId,
+    user.id,
+    todayData,
+  ]);
 
   useEffect(() => {
     if (activeTab === 'history') {
       void loadHistoryData();
     }
-  }, [activeTab, historyAllTime, historyStartDate, historyEndDate, historyRefreshKey]);
+  }, [
+    activeTab,
+    historyAllTime,
+    historyStartDate,
+    historyEndDate,
+    historyRefreshKey,
+    isLeader,
+    historyMemberId,
+  ]);
 
   const applyHistoryPreset = useCallback((preset: DateRangePreset) => {
     if (preset === 'custom') return;
@@ -360,8 +406,56 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     [historyIsMultiDay]
   );
 
+  const historyTeamOptions = useMemo(() => {
+    if (!isLeader) return [];
+    const fromApi = historyData?.historyScope?.teamMembers;
+    const base =
+      Array.isArray(fromApi) && fromApi.length > 0
+        ? fromApi
+        : teamMembers.map((m) => ({
+            id: m.id,
+            fullName: m.fullName,
+            role: m.role,
+            employeeCategory: m.employeeCategory,
+          }));
+    return base
+      .filter((m) => Number(m.id) !== Number(user.id))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+  }, [isLeader, historyData?.historyScope?.teamMembers, teamMembers, user.id]);
+
+  const selectedHistoryMember = useMemo(() => {
+    if (!isLeader || !/^\d+$/.test(historyMemberId)) return null;
+    const targetId = Number(historyMemberId);
+    return historyTeamOptions.find((m) => Number(m.id) === targetId) || null;
+  }, [isLeader, historyMemberId, historyTeamOptions]);
+
   const sortedHistory = useMemo(() => {
-    const src = historyData ?? todayData;
+    const src =
+      historyData ??
+      (!isLeader || historyMemberId === 'self' || historyMemberId === 'all' ? todayData : null);
+    const normalizedCurrentName = String(user.fullName || '').trim().toLowerCase();
+    const targetMemberNumeric =
+      isLeader && /^\d+$/.test(historyMemberId) ? Number(historyMemberId) : null;
+
+    const isAllowedHistoryItem = (item: { userId?: number | null; userName?: string | null }) => {
+      if (!isLeader) {
+        if (item.userId != null && Number(item.userId) !== Number(user.id)) return false;
+        const ownerName = String(item.userName || '').trim().toLowerCase();
+        if (ownerName && normalizedCurrentName && ownerName !== normalizedCurrentName) {
+          return false;
+        }
+        return true;
+      }
+      if (historyMemberId === 'self') {
+        if (item.userId != null && Number(item.userId) !== Number(user.id)) return false;
+        return true;
+      }
+      if (targetMemberNumeric !== null && item.userId != null) {
+        return Number(item.userId) === targetMemberNumeric;
+      }
+      return true;
+    };
+
     const dir = historySortOrder === 'asc' ? 1 : -1;
     const byIso = (aIso?: string | null, bIso?: string | null) => {
       const aT = aIso ? new Date(aIso).getTime() : 0;
@@ -369,22 +463,31 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
       return (aT - bT) * dir;
     };
     return {
-      visits: [...(src?.visits || [])].sort((a, b) => byIso(a.capturedAt, b.capturedAt)),
-      sales: [...(src?.sales || [])].sort((a, b) => byIso(a.reportedAt, b.reportedAt)),
-      salesRepReports: [...(src?.salesRepReports || [])].sort((a, b) =>
-        byIso(a.reportedAt, b.reportedAt)
-      ),
-      dailyReports: [...(src?.dailyReports || [])].sort((a, b) =>
-        byIso(a.reportedAt, b.reportedAt)
-      ),
-      collectionReports: [...(src?.collectionReports || [])].sort((a, b) =>
-        byIso(a.visitedAt, b.visitedAt)
-      ),
-      absenceReports: [...(src?.absenceReports || [])].sort((a, b) =>
-        byIso(a.submittedAt, b.submittedAt)
-      ),
+      visits: [...(src?.visits || [])]
+        .filter(isAllowedHistoryItem)
+        .sort((a, b) => byIso(a.capturedAt, b.capturedAt)),
+      sales: [...(src?.sales || [])]
+        .filter(isAllowedHistoryItem)
+        .sort((a, b) => byIso(a.reportedAt, b.reportedAt)),
+      salesRepReports: [...(src?.salesRepReports || [])]
+        .filter(isAllowedHistoryItem)
+        .sort((a, b) => byIso(a.reportedAt, b.reportedAt)),
+      dailyReports: [...(src?.dailyReports || [])]
+        .filter(isAllowedHistoryItem)
+        .sort((a, b) => byIso(a.reportedAt, b.reportedAt)),
+      collectionReports: [...(src?.collectionReports || [])]
+        .filter(isAllowedHistoryItem)
+        .sort((a, b) => byIso(a.visitedAt, b.visitedAt)),
+      absenceReports: [...(src?.absenceReports || [])]
+        .filter(isAllowedHistoryItem)
+        .sort((a, b) => byIso(a.submittedAt, b.submittedAt)),
+      leaderSpgReports: isLeader
+        ? [...(src?.leaderSpgReports || [])]
+            .filter(isAllowedHistoryItem)
+            .sort((a, b) => byIso(a.reportedAt, b.reportedAt))
+        : [],
     };
-  }, [historyData, todayData, historySortOrder]);
+  }, [historyData, todayData, historySortOrder, isLeader, historyMemberId, user.id, user.fullName]);
 
   const sortedTeamMembers = useMemo(
     () => sortLeaderTeamMembers(teamMembers, teamSortBy),
@@ -508,23 +611,39 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     purpose: 'check_in' | 'check_out';
     title: string;
     activityLabel: string;
+    clientName?: string;
   }>({
     open: false,
     purpose: 'check_in',
     title: '',
     activityLabel: '',
   });
+  const [checkInLocation, setCheckInLocation] = useState('');
+  const [checkInLocationError, setCheckInLocationError] = useState('');
+  const checkInLocationInputRef = useRef<HTMLInputElement | null>(null);
   const [submittingAttendance, setSubmittingAttendance] = useState(false);
 
-  const hasCheckedInToday = Boolean(
-    todayData?.visits.some((v) => v.recordType === 'check_in')
+  const latestCheckInVisit = useMemo(
+    () => todayData?.visits.find((v) => v.recordType === 'check_in') || null,
+    [todayData?.visits]
   );
+  const hasCheckedInToday = Boolean(latestCheckInVisit);
   const hasCheckedOutToday = Boolean(
     todayData?.visits.some((v) => v.recordType === 'check_out')
   );
 
   const triggerCheckInOut = async (type: 'check_in' | 'check_out') => {
     setFeedback(null);
+    const trimmedLocation = checkInLocation.trim();
+    if (type === 'check_in' && !trimmedLocation) {
+      const msg = 'Nama Tempat / Lokasi / Klien wajib diisi sebelum Check-In.';
+      setCheckInLocationError(msg);
+      setFeedback({ type: 'err', text: msg });
+      checkInLocationInputRef.current?.focus();
+      return;
+    }
+    setCheckInLocationError('');
+
     try {
       await gps.refreshPosition();
     } catch {
@@ -540,7 +659,9 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
       open: true,
       purpose: type,
       title: type === 'check_in' ? 'Foto Bukti Check-In' : 'Foto Bukti Check-Out',
-      activityLabel: type === 'check_in' ? 'Absen Check-In' : 'Absen Check-Out',
+      activityLabel:
+        type === 'check_in' ? `Check-In · ${trimmedLocation}` : 'Absen Check-Out',
+      clientName: type === 'check_in' ? trimmedLocation : 'Absen Pulang Lapangan',
     });
   };
 
@@ -550,6 +671,10 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     meta?: CompressedPhotoResult
   ) => {
     const purpose = cameraMode.purpose;
+    const capturedClientName =
+      purpose === 'check_in'
+        ? (cameraMode.clientName || checkInLocation).trim() || 'Absen Masuk Lapangan'
+        : 'Absen Pulang Lapangan';
     setCameraMode((prev) => ({ ...prev, open: false }));
 
     const pos = gps.position;
@@ -560,7 +685,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
 
     const payload = {
       recordType: purpose,
-      clientName: purpose === 'check_in' ? 'Absen Masuk Lapangan' : 'Absen Pulang Lapangan',
+      clientName: capturedClientName,
       visitStatus: purpose === 'check_in' ? 'Check-In' : 'Check-Out',
       notes: '',
       lat: pos.lat,
@@ -581,8 +706,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         offline.enqueue({
           kind: 'attendance',
           payload,
-          label: purpose === 'check_in' ? 'Check-In Lapangan' : 'Check-Out Lapangan',
+          label:
+            purpose === 'check_in'
+              ? `Check-In · ${capturedClientName}`
+              : 'Check-Out Lapangan',
         });
+        if (purpose === 'check_in') {
+          setCheckInLocation('');
+          setCheckInLocationError('');
+        }
         setFeedback({
           type: 'ok',
           text: `Sinyal terputus. Data dan foto disimpan di antrean offline dan akan terkirim otomatis.${extraNote}`,
@@ -592,11 +724,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        if (purpose === 'check_in') {
+          setCheckInLocation('');
+          setCheckInLocationError('');
+        }
         setFeedback({
           type: 'ok',
           text:
             (purpose === 'check_in'
-              ? 'Check-In berhasil dicatat dengan foto GPS berstempel!'
+              ? `Check-In di "${capturedClientName}" berhasil dicatat dengan foto GPS berstempel!`
               : 'Check-Out berhasil dicatat dengan foto GPS berstempel!') + extraNote,
         });
         await loadWorkspaceData();
@@ -612,8 +748,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         offline.enqueue({
           kind: 'attendance',
           payload,
-          label: purpose === 'check_in' ? 'Check-In Lapangan' : 'Check-Out Lapangan',
+          label:
+            purpose === 'check_in'
+              ? `Check-In · ${capturedClientName}`
+              : 'Check-Out Lapangan',
         });
+        if (purpose === 'check_in') {
+          setCheckInLocation('');
+          setCheckInLocationError('');
+        }
         setFeedback({
           type: 'ok',
           text: 'Koneksi bermasalah. Disimpan sementara ke antrean offline.',
@@ -1044,19 +1187,25 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                 </div>
 
                 <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
-                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
-                    <div className="text-slate-600 font-medium">Status Check-In</div>
-                    <div className="mt-1 text-sm font-extrabold text-slate-950 font-mono tabular-nums">
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3">
+                    <div className="text-slate-600 dark:text-slate-400 font-medium">Status Check-In</div>
+                    <div className="mt-1 text-sm font-extrabold text-slate-950 dark:text-white font-mono tabular-nums">
                       {hasCheckedInToday
-                        ? formatTimeWIB(
-                            todayData?.visits.find((v) => v.recordType === 'check_in')?.capturedAt
-                          )
+                        ? formatTimeWIB(latestCheckInVisit?.capturedAt)
                         : 'Belum Absen'}
                     </div>
+                    {hasCheckedInToday && (
+                      <div className="mt-1 flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                        <MapPin className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {latestCheckInVisit?.clientName?.trim() || 'Absen Masuk Lapangan'}
+                        </span>
+                      </div>
+                    )}
                   </div>
-                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
-                    <div className="text-slate-600 font-medium">Status Check-Out</div>
-                    <div className="mt-1 text-sm font-extrabold text-slate-950 font-mono tabular-nums">
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3">
+                    <div className="text-slate-600 dark:text-slate-400 font-medium">Status Check-Out</div>
+                    <div className="mt-1 text-sm font-extrabold text-slate-950 dark:text-white font-mono tabular-nums">
                       {hasCheckedOutToday
                         ? formatTimeWIB(
                             todayData?.visits.find((v) => v.recordType === 'check_out')?.capturedAt
@@ -1066,7 +1215,48 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Required Place / Location / Client Input for Check-In */}
+                <div className="mt-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/50 p-3">
+                  <label
+                    htmlFor="checkin-location-input"
+                    className="block text-xs font-extrabold text-slate-900 dark:text-slate-100"
+                  >
+                    Nama Tempat / Lokasi / Klien <span className="text-red-600">*</span>
+                  </label>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Wajib diisi sebelum menekan tombol Check-In (Absen Masuk).
+                  </p>
+                  <div className="relative mt-2">
+                    <MapPin className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-orange-600" />
+                    <input
+                      ref={checkInLocationInputRef}
+                      id="checkin-location-input"
+                      type="text"
+                      required
+                      maxLength={120}
+                      value={checkInLocation}
+                      onChange={(e) => {
+                        setCheckInLocation(e.target.value);
+                        if (checkInLocationError && e.target.value.trim()) {
+                          setCheckInLocationError('');
+                        }
+                      }}
+                      placeholder="Contoh: Toko Sumber Rezeki, Pasar Baru, atau Kantor Cabang"
+                      className={`min-h-[44px] w-full rounded-xl border bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-xs sm:text-sm font-medium text-slate-950 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 ${
+                        checkInLocationError
+                          ? 'border-red-500 focus:border-red-500 focus:ring-red-200 dark:focus:ring-red-900/40'
+                          : 'border-slate-300 dark:border-slate-600 focus:border-orange-500 focus:ring-orange-200 dark:focus:ring-orange-900/40'
+                      }`}
+                    />
+                  </div>
+                  {checkInLocationError && (
+                    <p className="mt-1.5 text-[11px] font-bold text-red-600 dark:text-red-400">
+                      {checkInLocationError}
+                    </p>
+                  )}
+                </div>
+
+                <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
                     type="button"
                     disabled={submittingAttendance}
@@ -1551,32 +1741,23 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
           {isLeader && (
             <div className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="text-xs font-extrabold text-slate-950">
-                  Mode Formulir Leader / SPV
+                <div className="text-xs font-extrabold text-slate-950 dark:text-white">
+                  Mode Formulir {user.role === 'Leader SPG' ? 'Leader SPG' : 'Leader / SPV'}
                 </div>
-                <p className="text-[11px] text-slate-600">
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
                   Pilih form laporan sesuai kategori tugas atau pendampingan tim Anda hari ini.
                 </p>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    'Leader/SPV',
-                    'Sales Representatif',
-                    'SPG/SPB',
-                    'SMD',
-                    'Event',
-                    'Kolektor',
-                  ] as EmployeeCategory[]
-                ).map((cat) => (
+                {(['Leader SPG', 'SPG/SPB'] as EmployeeCategory[]).map((cat) => (
                   <button
                     key={cat}
                     type="button"
                     onClick={() => setLeaderPreviewCategory(cat)}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
+                    className={`rounded-lg border px-4 py-1.5 text-xs font-bold transition ${
                       leaderPreviewCategory === cat
-                        ? 'border-orange-600 bg-orange-600 text-white'
-                        : 'border-slate-300 bg-slate-50 text-slate-800 hover:border-orange-400'
+                        ? 'border-orange-600 bg-orange-600 text-white shadow-xs'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:border-orange-400'
                     }`}
                   >
                     {cat}
@@ -1707,6 +1888,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             />
           )}
 
+          {effectiveReportCategory === 'Leader SPG' && (
+            <LeaderSpgReportPanel
+              user={user}
+              gpsPosition={gps.position}
+              refreshPosition={gps.refreshPosition}
+              isOnline={offline.isOnline}
+              enqueueOffline={offline.enqueue}
+              onSubmitted={loadWorkspaceData}
+              onFeedback={setFeedback}
+              onOpenPhoto={onOpenPhoto}
+              existingPhotoCountToday={countTodayUploadedPhotos(todayData)}
+            />
+          )}
+
           {effectiveReportCategory === 'Leader/SPV' && (
             <DailyReportPanels
               user={user}
@@ -1798,10 +1993,10 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
           {leaderAreaMissing && (
             <div className="rounded-2xl border-2 border-amber-500 bg-amber-50 p-5 text-center space-y-2">
               <div className="text-sm sm:text-base font-extrabold text-amber-950">
-                ⚠️ Akun Leader/SPV Belum Ditugaskan ke Master Area
+                ⚠️ Akun {user.role} Belum Ditugaskan ke Master Area
               </div>
               <p className="text-xs sm:text-sm text-amber-900 max-w-xl mx-auto">
-                Sesuai aturan keamanan wilayah kerja, Leader/SPV hanya dapat memantau aktivitas downline di area kerja masing-masing. Silakan hubungi Super Admin untuk menetapkan Master Area pada akun Anda.
+                Sesuai aturan keamanan wilayah kerja, {user.role} hanya dapat memantau aktivitas downline di area kerja masing-masing. Silakan hubungi Super Admin untuk menetapkan Master Area pada akun Anda.
               </p>
             </div>
           )}
@@ -2877,7 +3072,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                         Absensi &amp; Foto Bukti ({m.visits.length})
                       </div>
                       <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                        {m.visits.map((v) => (
+                        {m.visits.map((v) => {
+                          const visitLocationName =
+                            v.clientName?.trim() ||
+                            (v.recordType === 'check_in'
+                              ? 'Absen Masuk Lapangan'
+                              : v.recordType === 'check_out'
+                              ? 'Absen Pulang Lapangan'
+                              : '-');
+                          return (
                           <div
                             key={v.id}
                             className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2"
@@ -2885,7 +3088,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-xs font-bold text-slate-900">
                                 <ClickableStoreName
-                                  name={v.clientName}
+                                  name={visitLocationName}
                                   startDate={teamExportStart}
                                   endDate={teamExportEnd}
                                   sortOrder={teamSortBy === 'oldest' ? 'asc' : 'desc'}
@@ -2903,7 +3106,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                 onClick={() =>
                                   onOpenPhoto({
                                     url: v.photoUrl,
-                                    title: `${m.fullName} · ${v.clientName}`,
+                                    title: `${m.fullName} · ${visitLocationName}`,
                                     subtitle: `${v.visitStatus} · ${formatDateTimeWIB(v.capturedAt)}`,
                                     notes: v.notes,
                                     lat: v.lat,
@@ -2914,7 +3117,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               >
                                 <img
                                   src={v.photoUrl}
-                                  alt={v.clientName}
+                                  alt={visitLocationName}
                                   className="h-full w-full object-cover"
                                 />
                               </button>
@@ -2937,7 +3140,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               ))}
                             </div>
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -2957,7 +3161,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
           <div className="rounded-2xl border border-slate-200 bg-white px-3.5 py-3 sm:px-4 sm:py-3.5 shadow-xs space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <h2 className="text-sm sm:text-base font-extrabold text-slate-950">
                     Riwayat Aktivitas
                   </h2>
@@ -2971,12 +3175,27 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                       sortedHistory.absenceReports.length}{' '}
                     catatan
                   </span>
+                  <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                    {isLeader
+                      ? selectedHistoryMember
+                        ? `Filter: ${selectedHistoryMember.fullName}`
+                        : historyMemberId === 'self'
+                        ? `Data Saya (${user.fullName})`
+                        : 'Cakupan Saya & Tim'
+                      : `Data Pribadi (${user.fullName})`}
+                  </span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-500">
                   Klik nama toko untuk Detail Toko, atau lihat{' '}
                   <ClickableEmployeeName
-                    userId={user.id}
-                    name="Rekapan Kegiatan Saya"
+                    userId={
+                      isLeader && selectedHistoryMember ? selectedHistoryMember.id : user.id
+                    }
+                    name={
+                      isLeader && selectedHistoryMember
+                        ? `Rekapan Kegiatan ${selectedHistoryMember.fullName}`
+                        : 'Rekapan Kegiatan Saya'
+                    }
                     startDate={historyStartDate}
                     endDate={historyEndDate}
                     allTime={historyAllTime}
@@ -3015,7 +3234,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
               </div>
             </div>
 
-            {/* Quick Presets + Date Range + Time Sort */}
+            {/* Quick Presets + Date Range + Time Sort (+ Team Scope for Leader+) */}
             <div className="space-y-2 border-t border-slate-100 pt-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
@@ -3040,7 +3259,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div
+                className={`grid grid-cols-2 gap-2 ${
+                  isLeader ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
+                }`}
+              >
                 <div className="min-w-0">
                   <label className="mb-0.5 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
                     <Calendar className="h-3 w-3 shrink-0" />
@@ -3073,7 +3296,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-900 focus:border-orange-500 focus:outline-none"
                   />
                 </div>
-                <div className="col-span-2 sm:col-span-1 min-w-0">
+                <div className={isLeader ? 'min-w-0' : 'col-span-2 sm:col-span-1 min-w-0'}>
                   <label className="mb-0.5 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
                     <ArrowUpDown className="h-3 w-3 shrink-0" />
                     <span>Urutkan Waktu</span>
@@ -3087,6 +3310,27 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     <option value="asc">Terlama ke Terbaru</option>
                   </select>
                 </div>
+                {isLeader && (
+                  <div className="min-w-0">
+                    <label className="mb-0.5 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                      <Users className="h-3 w-3 shrink-0" />
+                      <span>Filter Karyawan / Tim</span>
+                    </label>
+                    <select
+                      value={historyMemberId}
+                      onChange={(e) => setHistoryMemberId(e.target.value)}
+                      className="w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-bold text-slate-900 focus:border-orange-500 focus:outline-none"
+                    >
+                      <option value="all">Semua Tim &amp; Saya</option>
+                      <option value="self">Hanya Saya ({user.fullName})</option>
+                      {historyTeamOptions.map((m) => (
+                        <option key={m.id} value={String(m.id)}>
+                          {m.fullName} ({m.employeeCategory})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -3131,14 +3375,22 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-100">
-                    {sortedHistory.visits.map((v) => (
+                    {sortedHistory.visits.map((v) => {
+                      const historyVisitName =
+                        v.clientName?.trim() ||
+                        (v.recordType === 'check_in'
+                          ? 'Absen Masuk Lapangan'
+                          : v.recordType === 'check_out'
+                          ? 'Absen Pulang Lapangan'
+                          : '-');
+                      return (
                       <div key={v.id} className="flex items-start gap-2.5 py-2.5 first:pt-0 last:pb-0">
                         <button
                           type="button"
                           onClick={() =>
                             onOpenPhoto({
                               url: v.photoUrl,
-                              title: `${user.fullName} · ${v.clientName}`,
+                              title: `${v.userName || user.fullName} · ${historyVisitName}`,
                               subtitle: `${v.visitStatus} · ${formatDateTimeWIB(v.capturedAt)}`,
                               notes: v.notes,
                               lat: v.lat,
@@ -3149,7 +3401,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                         >
                           <img
                             src={v.photoUrl}
-                            alt={v.clientName}
+                            alt={historyVisitName}
                             loading="lazy"
                             className="h-full w-full object-cover"
                           />
@@ -3157,7 +3409,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex items-baseline justify-between gap-2">
                             <ClickableStoreName
-                              name={v.clientName}
+                              name={historyVisitName}
                               startDate={historyStartDate}
                               endDate={historyEndDate}
                               allTime={historyAllTime}
@@ -3173,6 +3425,19 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               </span>
                             </div>
                           </div>
+                          {isLeader && v.userName && (
+                            <div className="text-[11px] font-bold text-slate-700">
+                              <ClickableEmployeeName
+                                userId={v.userId}
+                                name={v.userName}
+                                startDate={historyStartDate}
+                                endDate={historyEndDate}
+                                allTime={historyAllTime}
+                                sortOrder={historySortOrder}
+                                className="text-[11px] font-bold"
+                              />
+                            </div>
+                          )}
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
                             <span>
                               {v.lat.toFixed(5)}, {v.lng.toFixed(5)}
@@ -3218,7 +3483,8 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                           )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )
               )}
@@ -3311,6 +3577,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                     />
                                   </>
                                 )}
+                                {isLeader && s.userName && (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-300">·</span>
+                                    <ClickableEmployeeName
+                                      userId={s.userId}
+                                      name={s.userName}
+                                      startDate={historyStartDate}
+                                      endDate={historyEndDate}
+                                      allTime={historyAllTime}
+                                      sortOrder={historySortOrder}
+                                      className="text-[11px] font-bold"
+                                    />
+                                  </>
+                                )}
                               </div>
                               {s.notes && (
                                 <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
@@ -3394,6 +3674,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                             />
                           </h3>
                           <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600">
+                            {isLeader && sr.userName && (
+                              <>
+                                <ClickableEmployeeName
+                                  userId={sr.userId}
+                                  name={sr.userName}
+                                  startDate={historyStartDate}
+                                  endDate={historyEndDate}
+                                  allTime={historyAllTime}
+                                  sortOrder={historySortOrder}
+                                  className="text-[11px] font-bold"
+                                />
+                                <span aria-hidden="true" className="text-slate-300">·</span>
+                              </>
+                            )}
                             <span className="font-extrabold text-slate-900">
                               {sr.subType === 'po'
                                 ? 'PO'
@@ -3526,7 +3820,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                 onClick={() =>
                                   onOpenPhoto({
                                     url: ph.photoUrl,
-                                    title: `${sr.subType.toUpperCase()} · ${sr.outletName || sr.clientName}`,
+                                    title: `${sr.userName ? `${sr.userName} · ` : ''}${sr.subType.toUpperCase()} · ${sr.outletName || sr.clientName}`,
                                     subtitle: formatDateTimeWIB(ph.capturedAt),
                                     notes: sr.fieldNotes || sr.notes,
                                     lat: sr.lat ?? undefined,
@@ -3647,6 +3941,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               />
                             </h3>
                             <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600">
+                              {isLeader && dr.userName && (
+                                <>
+                                  <ClickableEmployeeName
+                                    userId={dr.userId}
+                                    name={dr.userName}
+                                    startDate={historyStartDate}
+                                    endDate={historyEndDate}
+                                    allTime={historyAllTime}
+                                    sortOrder={historySortOrder}
+                                    className="text-[11px] font-bold"
+                                  />
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                </>
+                              )}
                               <span className="font-extrabold text-slate-900">
                                 {reportTypeLabel(dr.reportType)}
                               </span>
@@ -3763,7 +4071,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                   onClick={() =>
                                     onOpenPhoto({
                                       url: ph.photoUrl,
-                                      title: `${reportTypeLabel(dr.reportType)} · ${
+                                      title: `${dr.userName ? `${dr.userName} · ` : ''}${reportTypeLabel(dr.reportType)} · ${
                                         dr.reportType === 'event' ? dr.eventName : dr.clientName
                                       }`,
                                       subtitle: `${
@@ -3880,7 +4188,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                           onClick={() =>
                             onOpenPhoto({
                               url: cr.photoUrl,
-                              title: `${cr.customerName} · ${cr.invoiceNumber}`,
+                              title: `${cr.userName ? `${cr.userName} · ` : ''}${cr.customerName} · ${cr.invoiceNumber}`,
                               subtitle: `${cr.visitStatus} · Tertagih ${formatRupiah(cr.collectedAmount)}`,
                               notes: cr.fieldNotes || cr.notes || cr.reason,
                               lat: cr.lat ?? undefined,
@@ -3912,6 +4220,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                               />
                             </div>
                             <div className="font-mono text-[11px] text-slate-600 truncate">
+                              {isLeader && cr.userName && (
+                                <>
+                                  <ClickableEmployeeName
+                                    userId={cr.userId}
+                                    name={cr.userName}
+                                    startDate={historyStartDate}
+                                    endDate={historyEndDate}
+                                    allTime={historyAllTime}
+                                    sortOrder={historySortOrder}
+                                    className="font-sans text-[11px] font-bold"
+                                  />
+                                  <span className="mx-1 text-slate-300">·</span>
+                                </>
+                              )}
                               {cr.invoiceNumber} · {cr.paymentMethod}
                             </div>
                           </div>
@@ -4045,7 +4367,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                           onClick={() =>
                             onOpenPhoto({
                               url: ab.photoUrl,
-                              title: `${user.fullName} · ${ab.absenceType}`,
+                              title: `${ab.userName || user.fullName} · ${ab.absenceType}`,
                               subtitle: `${formatDateID(ab.startDate)} - ${formatDateID(ab.endDate)}`,
                               notes: ab.fieldNotes || ab.reason,
                             })
@@ -4066,6 +4388,20 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                             <span className="text-xs sm:text-sm font-extrabold text-slate-950 dark:text-white">
                               {ab.absenceType}
                             </span>
+                            {isLeader && ab.userName && (
+                              <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                                ·{' '}
+                                <ClickableEmployeeName
+                                  userId={ab.userId}
+                                  name={ab.userName}
+                                  startDate={historyStartDate}
+                                  endDate={historyEndDate}
+                                  allTime={historyAllTime}
+                                  sortOrder={historySortOrder}
+                                  className="text-[11px] font-bold"
+                                />
+                              </span>
+                            )}
                             <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
                               · {formatDateID(ab.startDate)}
                               {ab.endDate !== ab.startDate ? ` s.d. ${formatDateID(ab.endDate)}` : ''}
@@ -4117,6 +4453,76 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
               )
             )}
           </section>
+
+          {isLeader && (
+            <section
+              className={`lg:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs ${
+                collapsedHistory.leaderSpgReports
+                  ? 'px-3.5 py-2.5 sm:px-4 sm:py-3'
+                  : 'p-3.5 sm:p-4'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('leaderSpgReports')}
+                aria-expanded={!collapsedHistory.leaderSpgReports}
+                className={`flex w-full items-center justify-between gap-2 text-left group ${
+                  collapsedHistory.leaderSpgReports ? '' : 'mb-3'
+                }`}
+              >
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white group-hover:text-orange-700 transition">
+                    Riwayat Laporan Harian Leader SPG
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.leaderSpgReports.length} laporan
+                  </span>
+                </div>
+                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                  <span>{collapsedHistory.leaderSpgReports ? 'Buka' : 'Tutup'}</span>
+                  {collapsedHistory.leaderSpgReports ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  )}
+                </span>
+              </button>
+
+              {!collapsedHistory.leaderSpgReports && (
+                sortedHistory.leaderSpgReports.length === 0 ? (
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    Belum ada Laporan Harian Leader SPG pada rentang waktu ini.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {sortedHistory.leaderSpgReports.map((rep) => (
+                      <LeaderSpgReportCard
+                        key={rep.id}
+                        report={rep}
+                        currentUser={user}
+                        canAsmReview={getRoleRank(user.role) >= 3}
+                        onReviewSubmit={async (reportId, status, note) => {
+                          await apiFetch(`/api/leader-spg/daily-reports/${reportId}/review`, {
+                            method: 'POST',
+                            body: JSON.stringify({ status, note }),
+                          });
+                          setFeedback({
+                            type: 'ok',
+                            text:
+                              status === 'approved'
+                                ? 'Laporan Leader SPG disetujui.'
+                                : 'Status review ASM diperbarui.',
+                          });
+                          await loadHistoryData();
+                        }}
+                        onOpenPhoto={onOpenPhoto}
+                      />
+                    ))}
+                  </div>
+                )
+              )}
+            </section>
+          )}
         </div>
       )}
 

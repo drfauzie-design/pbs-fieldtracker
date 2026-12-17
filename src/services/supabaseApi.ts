@@ -15,6 +15,7 @@ import { buildWhatsAppMonitoringReportText } from '../utils/whatsappReport';
 import {
   handleFieldModulesRoute,
   isAnnouncementVisibleToEmployees,
+  loadAllLeaderSpgDailyReports,
   loadAnnouncementApprovalMetaMap,
   loadSpgSmdChecklistMap,
   mapAnnouncementWithApproval,
@@ -364,13 +365,107 @@ function parseOptionalFloatPositive(rawVal: unknown): number | null | undefined 
   return Math.round(val * 100) / 100;
 }
 
+const USER_ROLE_OVERRIDES_SETTINGS_KEY = 'user_role_overrides_v1';
+
+function parseUserRoleOverrides(rawValue: unknown): Record<string, string> {
+  const parsed = safeJsonParse<Record<string, unknown>>(rawValue, {});
+  if (!parsed || typeof parsed !== 'object') return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    const val = String(v || '').trim();
+    if (val) out[String(k)] = val;
+  }
+  return out;
+}
+
+async function loadUserRoleOverrides(supabase: any): Promise<Record<string, string>> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', USER_ROLE_OVERRIDES_SETTINGS_KEY)
+      .maybeSingle();
+    return parseUserRoleOverrides(data?.value);
+  } catch {
+    return {};
+  }
+}
+
+async function saveUserRoleOverride(
+  supabase: any,
+  userId: number,
+  overrideRole: string | null
+): Promise<void> {
+  if (!Number.isInteger(userId) || userId <= 0) return;
+  try {
+    const current = await loadUserRoleOverrides(supabase);
+    const key = String(userId);
+    if (overrideRole) {
+      if (current[key] === overrideRole) return;
+      current[key] = overrideRole;
+    } else {
+      if (!(key in current)) return;
+      delete current[key];
+    }
+    await supabase.from('app_settings').upsert({
+      key: USER_ROLE_OVERRIDES_SETTINGS_KEY,
+      value: JSON.stringify(current),
+    });
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+function applyRoleOverridesToRawUsers<T extends Record<string, any>>(
+  rawUsers: T[],
+  overrides: Record<string, string>
+): T[] {
+  if (!overrides || Object.keys(overrides).length === 0) return rawUsers;
+  return (rawUsers || []).map((u) => {
+    const ov = overrides[String(u.id)];
+    if (!ov) return u;
+    return {
+      ...u,
+      role: ov,
+      employee_category:
+        ov === 'Leader SPG' && (!u.employee_category || u.employee_category === 'Leader/SPV')
+          ? 'Leader SPG'
+          : u.employee_category,
+    };
+  });
+}
+
+function applyRoleOverrideToUserObj(userObj: any, overrides: Record<string, string>) {
+  if (!userObj || !overrides) return userObj;
+  const ov = overrides[String(userObj.id)];
+  if (!ov) return userObj;
+  return {
+    ...userObj,
+    role: ov,
+    employeeCategory:
+      ov === 'Leader SPG' && (!userObj.employeeCategory || userObj.employeeCategory === 'Leader/SPV')
+        ? 'Leader SPG'
+        : userObj.employeeCategory,
+  };
+}
+
+function isUserRoleCheckConstraintError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('users_role_check') ||
+    msg.includes('users_employee_category_check') ||
+    msg.includes('check constraint')
+  );
+}
+
 // Helper to authenticate user session from token
 async function verifySessionUser(token: string | null) {
   if (!token) return null;
   const supabase = getSupabaseClient();
   const { data, error } = await supabase.rpc('app_verify_session', { p_token: token });
   if (error || !data) return null;
-  return data as any;
+  const overrides = await loadUserRoleOverrides(supabase);
+  return applyRoleOverrideToUserObj(data as any, overrides);
 }
 
 type TargetPeriod = 'harian' | 'mingguan' | 'bulanan';
@@ -508,6 +603,29 @@ function dispatchMonitoringUpdated(source: string) {
   }
 }
 
+const USERS_SAFE_SELECT_WITH_AREAS =
+  'id, full_name, phone, email_alias, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, areas(name), sub_areas(name)';
+const USERS_SAFE_SELECT_CORE =
+  'id, full_name, phone, email_alias, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active';
+
+async function fetchAllSafeUsers(supabase: any): Promise<{ data: any[]; error: any }> {
+  const primary = await supabase
+    .from('users')
+    .select(USERS_SAFE_SELECT_WITH_AREAS)
+    .order('full_name', { ascending: true });
+  if (!primary.error && Array.isArray(primary.data)) {
+    return { data: primary.data, error: null };
+  }
+  const fallback = await supabase
+    .from('users')
+    .select(USERS_SAFE_SELECT_CORE)
+    .order('full_name', { ascending: true });
+  if (!fallback.error && Array.isArray(fallback.data)) {
+    return { data: fallback.data, error: null };
+  }
+  return { data: [], error: fallback.error || primary.error };
+}
+
 interface ScopedTargetUser {
   id: number;
   fullName: string;
@@ -531,40 +649,104 @@ function resolveScopedUsersForTargets(
   manageableSubordinates: ScopedTargetUser[];
   manageableUserIdSet: Set<number>;
   leaderAreaMissing: boolean;
+  viewerAreaIds: number[];
 } {
-  const userNameById = new Map<number, string>(
-    (rawUsers || []).map((u: any) => [Number(u.id), String(u.full_name || '')])
-  );
-  const allUsers: ScopedTargetUser[] = (rawUsers || []).map((u: any) => {
-    const areaIds = parseUserAreaIds(u.area_ids_json, u.area_id);
+  const list = Array.isArray(rawUsers) ? rawUsers : [];
+  const userNameById = new Map<number, string>();
+  const userIdByPhone = new Map<string, number>();
+  const userIdByEmail = new Map<string, number>();
+  const userIdByName = new Map<string, number>();
+
+  for (const u of list) {
+    const uid = Number(u?.id || 0);
+    if (!uid) continue;
+    const fullName = String(u?.full_name || '').trim();
+    const phone = String(u?.phone || '').replace(/\D+/g, '');
+    const email = String(u?.email_alias || u?.email || '').trim().toLowerCase();
+    userNameById.set(uid, fullName);
+    if (phone) userIdByPhone.set(phone, uid);
+    if (email) userIdByEmail.set(email, uid);
+    if (fullName && !userIdByName.has(fullName.toLowerCase())) {
+      userIdByName.set(fullName.toLowerCase(), uid);
+    }
+  }
+
+  const resolveLeaderIdValue = (u: any): number | null => {
+    const rawNumeric =
+      u?.leader_id ??
+      u?.leaderId ??
+      u?.supervisor_id ??
+      u?.parent_id ??
+      u?.manager_id ??
+      u?.assigned_leader_id;
+    if (rawNumeric !== null && rawNumeric !== undefined && rawNumeric !== '') {
+      const parsed = Number(rawNumeric);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    const rawRef = String(
+      u?.assigned_leader ?? u?.leader_name ?? u?.supervisor_name ?? u?.manager_name ?? ''
+    )
+      .trim()
+      .toLowerCase();
+    if (!rawRef) return null;
+    if (userIdByEmail.has(rawRef)) return userIdByEmail.get(rawRef)!;
+    const digits = rawRef.replace(/\D+/g, '');
+    if (digits && userIdByPhone.has(digits)) return userIdByPhone.get(digits)!;
+    if (userIdByName.has(rawRef)) return userIdByName.get(rawRef)!;
+    return null;
+  };
+
+  const allUsers: ScopedTargetUser[] = list.map((u: any) => {
+    const areaIds = parseUserAreaIds(u.area_ids_json ?? u.areaIds, u.area_id ?? u.areaId);
     const primaryAreaId = u.area_id ? Number(u.area_id) : areaIds[0] || null;
     const primaryAreaName =
       u.areas?.name || (primaryAreaId ? areaMap.get(primaryAreaId)?.name : null) || '-';
+    const lid = resolveLeaderIdValue(u);
+    const rawActive = u.is_active ?? u.isActive;
+    const isActive = !(rawActive === false || rawActive === 'false' || rawActive === 0 || rawActive === '0');
     return {
       id: Number(u.id),
       fullName: String(u.full_name || ''),
       phone: String(u.phone || ''),
       role: String(u.role || 'Karyawan'),
-      employeeCategory: String(u.employee_category || 'Sales Representatif'),
-      leaderId: u.leader_id ? Number(u.leader_id) : null,
-      leaderName: u.leader_id ? userNameById.get(Number(u.leader_id)) || null : null,
+      employeeCategory: String(u.employee_category || u.division || 'Sales Representatif'),
+      leaderId: lid,
+      leaderName: lid ? userNameById.get(lid) || null : null,
       areaId: primaryAreaId,
       areaName: String(primaryAreaName || '-'),
       areaIds,
-      isActive: Boolean(u.is_active),
+      isActive,
     };
   });
 
-  const viewerId = Number(viewer.id);
-  const viewerRank = getRoleRank(viewer.role);
-  const viewerRow = allUsers.find((u) => u.id === viewerId);
-  const viewerAreaIds = parseUserAreaIds(
-    viewerRow ? viewerRow.areaIds : viewer.areaIds,
-    viewerRow ? viewerRow.areaId : viewer.areaId
+  const rawViewerId = Number(viewer?.id || viewer?.user_id || viewer?.employee_id || 0);
+  const viewerPhone = String(viewer?.phone || '').replace(/\D+/g, '');
+  const viewerEmail = String(viewer?.emailAlias || viewer?.email || '').trim().toLowerCase();
+  const viewerNameLower = String(viewer?.fullName || viewer?.name || '').trim().toLowerCase();
+
+  const viewerRow =
+    allUsers.find((u) => u.id === rawViewerId) ||
+    (viewerEmail && userIdByEmail.has(viewerEmail)
+      ? allUsers.find((u) => u.id === userIdByEmail.get(viewerEmail))
+      : undefined) ||
+    (viewerPhone && userIdByPhone.has(viewerPhone)
+      ? allUsers.find((u) => u.id === userIdByPhone.get(viewerPhone))
+      : undefined) ||
+    (viewerNameLower && userIdByName.has(viewerNameLower)
+      ? allUsers.find((u) => u.id === userIdByName.get(viewerNameLower))
+      : undefined);
+
+  const viewerId = viewerRow ? viewerRow.id : rawViewerId;
+  const viewerRank = getRoleRank(viewerRow?.role || viewer.role);
+  const viewerAreaIds = Array.from(
+    new Set([
+      ...parseUserAreaIds(viewerRow?.areaIds, viewerRow?.areaId),
+      ...parseUserAreaIds(viewer?.areaIds, viewer?.areaId),
+    ])
   );
 
   // Recursive downline tree (excluding viewer itself)
-  const treeVisited = new Set<number>([viewerId]);
+  const treeVisited = new Set<number>(viewerId ? [viewerId] : []);
   const strictDownlineSet = new Set<number>();
   let added = true;
   while (added) {
@@ -579,7 +761,9 @@ function resolveScopedUsersForTargets(
   }
 
   const leaderAreaMissing =
-    (viewer.role === 'Leader/SPV' || viewer.role === 'Area Sales Manager') &&
+    (viewer.role === 'Leader/SPV' ||
+      viewer.role === 'Leader SPG' ||
+      viewer.role === 'Area Sales Manager') &&
     viewerAreaIds.length === 0 &&
     strictDownlineSet.size === 0;
 
@@ -596,7 +780,7 @@ function resolveScopedUsersForTargets(
       return u.areaIds.some((aid) => viewerAreaIds.includes(aid));
     });
   } else if (viewerRank >= 2) {
-    // Leader/SPV (2), Area Sales Manager (3), Regional Sales Manager (4)
+    // Leader/SPV (2), Leader SPG (2), Area Sales Manager (3), Regional Sales Manager (4)
     manageableSubordinates = allUsers.filter((u) => {
       if (u.id === viewerId || getRoleRank(u.role) >= viewerRank) return false;
       if (strictDownlineSet.has(u.id)) return true;
@@ -613,6 +797,7 @@ function resolveScopedUsersForTargets(
     manageableSubordinates,
     manageableUserIdSet,
     leaderAreaMissing,
+    viewerAreaIds,
   };
 }
 
@@ -1633,12 +1818,13 @@ export async function handleSupabaseApiRequest<T>(
   const pathname = urlObj.pathname;
   const searchParams = urlObj.searchParams;
 
-  // 0. MODULAR ROUTES (Leader Evaluations, Public/Team Event Module, Announcement Approval)
+  // 0. MODULAR ROUTES (Leader Evaluations, Public/Team Event Module, Announcement Approval, Leader SPG)
   if (
     pathname.startsWith('/api/leader/evaluations') ||
     pathname === '/api/admin/evaluations' ||
     pathname.startsWith('/api/public/event-survey') ||
     pathname.startsWith('/api/event/') ||
+    pathname.startsWith('/api/leader-spg/') ||
     /^\/api\/admin\/announcements\/\d+\/approval$/.test(pathname)
   ) {
     const modResult = await handleFieldModulesRoute<T>({
@@ -1649,15 +1835,22 @@ export async function handleSupabaseApiRequest<T>(
       authToken,
       verifySessionUser,
       getScopedSubordinateIds: async (viewer) => {
-        const [{ data: rawUsers }, { data: rawAreas }] = await Promise.all([
-          supabase.from('users').select('*'),
+        const [usersRes, { data: rawAreas }, roleOverrides] = await Promise.all([
+          fetchAllSafeUsers(supabase),
           supabase.from('areas').select('*'),
+          loadUserRoleOverrides(supabase),
         ]);
+        const rawUsers = usersRes.data || [];
         const areaMap = new Map<number, any>((rawAreas || []).map((a: any) => [Number(a.id), a]));
-        const scoped = resolveScopedUsersForTargets(viewer, rawUsers || [], areaMap);
+        const scoped = resolveScopedUsersForTargets(
+          viewer,
+          applyRoleOverridesToRawUsers(rawUsers, roleOverrides),
+          areaMap
+        );
         return {
           allUsers: scoped.allUsers as any,
           manageableSubordinates: scoped.manageableSubordinates as any,
+          viewerAreaIds: scoped.viewerAreaIds,
           scopeDescription:
             viewer.role === 'Super Admin'
               ? 'Semua Karyawan (Super Admin)'
@@ -1696,7 +1889,12 @@ export async function handleSupabaseApiRequest<T>(
       p_password: password,
     });
     if (error) throw new ApiError(error.message, 401);
-    return data as T;
+    const loginData = data as any;
+    if (loginData?.user) {
+      const overrides = await loadUserRoleOverrides(supabase);
+      loginData.user = applyRoleOverrideToUserObj(loginData.user, overrides);
+    }
+    return loginData as T;
   }
 
   if (pathname === '/api/auth/me' && method === 'GET') {
@@ -1817,17 +2015,94 @@ export async function handleSupabaseApiRequest<T>(
     const rawStartParam = String(searchParams.get('startDate') || '').trim();
     const rawEndParam = String(searchParams.get('endDate') || '').trim();
     const allTimeParam = searchParams.get('allTime') === '1' || searchParams.get('allTime') === 'true';
+    const scopeParam = String(searchParams.get('scope') || '').trim();
+    const requestedMemberId = searchParams.get('memberId') ? Number(searchParams.get('memberId')) : null;
     const validStart = /^\d{4}-\d{2}-\d{2}$/.test(rawStartParam) ? rawStartParam : '';
     const validEnd = /^\d{4}-\d{2}-\d{2}$/.test(rawEndParam) ? rawEndParam : '';
     const rangeStart = allTimeParam ? '' : validStart || todayKey;
     const rangeEnd = allTimeParam ? '' : validEnd || rangeStart;
 
-    let visitsQ = supabase.from('attendance_visits').select('*').eq('user_id', user.id);
-    let salesQ = supabase.from('sales_reports').select('*').eq('user_id', user.id);
-    let dailyQ = supabase.from('daily_reports').select('*').eq('user_id', user.id);
-    let salesRepQ = supabase.from('sales_rep_reports').select('*').eq('user_id', user.id);
-    let colQ = supabase.from('collection_reports').select('*').eq('user_id', user.id);
-    let absQ = supabase.from('absence_reports').select('*').eq('user_id', user.id);
+    const viewerRank = getRoleRank(user.role);
+    const isHistoryTeamMode = scopeParam === 'history' && viewerRank >= 2;
+
+    let queryUserIds: number[] = [Number(user.id)];
+    let nooHierarchyHistory: ReturnType<typeof resolveNooHierarchyScope> | null = null;
+    const scopeUserMap = new Map<
+      number,
+      { id: number; fullName: string; phone: string; role: string; employeeCategory: string }
+    >();
+    scopeUserMap.set(Number(user.id), {
+      id: Number(user.id),
+      fullName: user.fullName,
+      phone: user.phone,
+      role: user.role,
+      employeeCategory: user.employeeCategory,
+    });
+    let historyTeamMembers: Array<{
+      id: number;
+      fullName: string;
+      role: string;
+      employeeCategory: string;
+    }> = [];
+
+    if (isHistoryTeamMode) {
+      const [usersScopeRes, areasScopeRes, roleOverrides] = await Promise.all([
+        supabase
+          .from('users')
+          .select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
+        supabase.from('areas').select('id, name, code'),
+        loadUserRoleOverrides(supabase),
+      ]);
+      const rawScopeUsers = applyRoleOverridesToRawUsers(usersScopeRes.data || [], roleOverrides);
+      const areaMap = new Map<number, any>(
+        (areasScopeRes.data || []).map((a: any) => [Number(a.id), a])
+      );
+      const { allUsers, manageableSubordinates, manageableUserIdSet } =
+        resolveScopedUsersForTargets(user, rawScopeUsers, areaMap);
+      nooHierarchyHistory = resolveNooHierarchyScope(user, rawScopeUsers);
+
+      for (const u of allUsers) {
+        scopeUserMap.set(u.id, {
+          id: u.id,
+          fullName: u.fullName,
+          phone: u.phone,
+          role: u.role,
+          employeeCategory: u.employeeCategory,
+        });
+      }
+
+      const allowedIds = Array.from(new Set([Number(user.id), ...manageableUserIdSet]));
+      if (requestedMemberId && Number.isInteger(requestedMemberId) && requestedMemberId > 0) {
+        if (!allowedIds.includes(requestedMemberId)) {
+          throw new ApiError(
+            'Akses ditolak. Karyawan ini berada di luar cakupan hierarki atau cabang Anda.',
+            403
+          );
+        }
+        queryUserIds = [requestedMemberId];
+      } else {
+        queryUserIds = allowedIds;
+      }
+
+      historyTeamMembers = manageableSubordinates.map((m) => ({
+        id: m.id,
+        fullName: m.fullName,
+        role: m.role,
+        employeeCategory: m.employeeCategory,
+      }));
+    }
+
+    const applyUserScopeFilter = (q: any) =>
+      queryUserIds.length === 1
+        ? q.eq('user_id', queryUserIds[0])
+        : q.in('user_id', queryUserIds);
+
+    let visitsQ = applyUserScopeFilter(supabase.from('attendance_visits').select('*'));
+    let salesQ = applyUserScopeFilter(supabase.from('sales_reports').select('*'));
+    let dailyQ = applyUserScopeFilter(supabase.from('daily_reports').select('*'));
+    let salesRepQ = applyUserScopeFilter(supabase.from('sales_rep_reports').select('*'));
+    let colQ = applyUserScopeFilter(supabase.from('collection_reports').select('*'));
+    let absQ = applyUserScopeFilter(supabase.from('absence_reports').select('*'));
 
     if (!allTimeParam) {
       if (rangeStart === rangeEnd) {
@@ -1849,6 +2124,7 @@ export async function handleSupabaseApiRequest<T>(
       }
     }
 
+    const rowLimit = isHistoryTeamMode ? 1000 : 500;
     const [
       visitsRes,
       salesRes,
@@ -1860,13 +2136,14 @@ export async function handleSupabaseApiRequest<T>(
       settingsRes,
       myTargetsRes,
       windowSalesRes,
+      leaderSpgAllRes,
     ] = await Promise.all([
-      visitsQ.order('captured_at', { ascending: false }).limit(500),
-      salesQ.order('reported_at', { ascending: false }).limit(1000),
-      dailyQ.order('reported_at', { ascending: false }).limit(500),
-      salesRepQ.order('reported_at', { ascending: false }).limit(500),
-      colQ.order('visited_at', { ascending: false }).limit(500),
-      absQ.order('submitted_at', { ascending: false }).limit(500),
+      visitsQ.order('captured_at', { ascending: false }).limit(rowLimit),
+      salesQ.order('reported_at', { ascending: false }).limit(isHistoryTeamMode ? 1500 : 1000),
+      dailyQ.order('reported_at', { ascending: false }).limit(rowLimit),
+      salesRepQ.order('reported_at', { ascending: false }).limit(rowLimit),
+      colQ.order('visited_at', { ascending: false }).limit(rowLimit),
+      absQ.order('submitted_at', { ascending: false }).limit(rowLimit),
       supabase.from('products').select('id, sku, name, category, unit, gramasi_grams, packs_per_carton'),
       supabase.from('app_settings').select('key, value'),
       supabase.from('employee_targets').select('*').eq('user_id', user.id).order('id', { ascending: false }),
@@ -1875,6 +2152,9 @@ export async function handleSupabaseApiRequest<T>(
         .select('user_id, product_id, product_category, quantity, total_amount, date_key, transaction_type')
         .gte('date_key', targetWindow.startDate)
         .lte('date_key', targetWindow.endDate),
+      viewerRank >= 2
+        ? loadAllLeaderSpgDailyReports()
+        : Promise.resolve({ rows: [] as any[], usingFallback: false }),
     ]);
 
     const rawDaily = dailyRes.data || [];
@@ -1928,31 +2208,60 @@ export async function handleSupabaseApiRequest<T>(
       settingsMap[s.key] = s.value;
     }
 
-    const visits = (visitsRes.data || []).map((v: any) => ({
-      id: Number(v.id),
-      userId: Number(v.user_id),
-      recordType: v.record_type,
-      dateKey: v.date_key,
-      clientName: v.client_name || '',
-      visitStatus: v.visit_status || '',
-      notes: v.notes || '',
-      lat: Number(v.lat || 0),
-      lng: Number(v.lng || 0),
-      accuracy: v.accuracy !== null && v.accuracy !== undefined ? Number(v.accuracy) : null,
-      photoFilename: v.photo_filename || '',
-      photoUrl: v.photo_url || resolveStorageUrl(v.photo_filename),
-      areaId: v.area_id ? Number(v.area_id) : null,
-      areaName: v.area_name || null,
-      subAreaId: v.sub_area_id ? Number(v.sub_area_id) : null,
-      subAreaName: v.sub_area_name || null,
-      adminAttachments: attachmentsByTarget.get(`attendance:${v.id}`) || [],
-      capturedAt: v.captured_at,
-    }));
+    const resolveOwner = (uid: unknown) => {
+      const ownerId = Number(uid);
+      return (
+        scopeUserMap.get(ownerId) || {
+          id: ownerId,
+          fullName: ownerId === Number(user.id) ? user.fullName : `Karyawan #${ownerId}`,
+          phone: ownerId === Number(user.id) ? user.phone : '',
+          role: ownerId === Number(user.id) ? user.role : 'Karyawan',
+          employeeCategory:
+            ownerId === Number(user.id) ? user.employeeCategory : 'Sales Representatif',
+        }
+      );
+    };
+
+    const visits = (visitsRes.data || []).map((v: any) => {
+      const owner = resolveOwner(v.user_id);
+      const rawClientName = String(v.client_name || '').trim();
+      const resolvedClientName =
+        rawClientName ||
+        (v.record_type === 'check_in'
+          ? 'Absen Masuk Lapangan'
+          : v.record_type === 'check_out'
+          ? 'Absen Pulang Lapangan'
+          : '');
+      return {
+        id: Number(v.id),
+        userId: Number(v.user_id),
+        userName: owner.fullName,
+        recordType: v.record_type,
+        dateKey: v.date_key,
+        clientName: resolvedClientName,
+        visitStatus: v.visit_status || '',
+        notes: v.notes || '',
+        lat: Number(v.lat || 0),
+        lng: Number(v.lng || 0),
+        accuracy: v.accuracy !== null && v.accuracy !== undefined ? Number(v.accuracy) : null,
+        photoFilename: v.photo_filename || '',
+        photoUrl: v.photo_url || resolveStorageUrl(v.photo_filename),
+        areaId: v.area_id ? Number(v.area_id) : null,
+        areaName: v.area_name || null,
+        subAreaId: v.sub_area_id ? Number(v.sub_area_id) : null,
+        subAreaName: v.sub_area_name || null,
+        adminAttachments: attachmentsByTarget.get(`attendance:${v.id}`) || [],
+        capturedAt: v.captured_at,
+      };
+    });
 
     const sales = (salesRes.data || []).map((s: any) => {
       const prod = prodLookup.get(Number(s.product_id));
+      const owner = resolveOwner(s.user_id);
       return {
         id: Number(s.id),
+        userId: Number(s.user_id),
+        userName: owner.fullName,
         productId: Number(s.product_id),
         productSku: s.product_sku || '',
         productName: s.product_name || '',
@@ -1977,15 +2286,16 @@ export async function handleSupabaseApiRequest<T>(
 
     const spgSmdChecklistMap = await loadSpgSmdChecklistMap();
     const dailyReports = rawDaily.map((dr: any) => {
+      const owner = resolveOwner(dr.user_id);
       const parsedItems = safeJsonParse<any[]>(dr.sales_items_json, []);
       const parsedExpenses = safeJsonParse<any[]>(dr.expenses_json, []);
       return {
         id: Number(dr.id),
         userId: Number(dr.user_id),
-        userName: user.fullName,
-        userPhone: user.phone,
-        userRole: user.role,
-        employeeCategory: user.employeeCategory,
+        userName: owner.fullName,
+        userPhone: owner.phone,
+        userRole: owner.role,
+        employeeCategory: owner.employeeCategory,
         areaId: dr.area_id ? Number(dr.area_id) : null,
         areaName: dr.area_name || null,
         subAreaId: dr.sub_area_id ? Number(dr.sub_area_id) : null,
@@ -2023,7 +2333,15 @@ export async function handleSupabaseApiRequest<T>(
       };
     });
 
-    const salesRepReports = (salesRepRes.data || []).map((sr: any) => {
+    const salesRepReports = (salesRepRes.data || [])
+      .filter((sr: any) => {
+        if (sr.sub_type === 'noo' && nooHierarchyHistory) {
+          return nooHierarchyHistory.canViewCreator(Number(sr.user_id));
+        }
+        return true;
+      })
+      .map((sr: any) => {
+      const owner = resolveOwner(sr.user_id);
       const parsedPoItems = safeJsonParse<any[]>(sr.po_items_json, []);
       const parsedPhotos = safeJsonParse<any[]>(sr.photos_json, []);
       const photos = (Array.isArray(parsedPhotos) ? parsedPhotos : [])
@@ -2042,10 +2360,10 @@ export async function handleSupabaseApiRequest<T>(
       return {
         id: Number(sr.id),
         userId: Number(sr.user_id),
-        userName: user.fullName,
-        userPhone: user.phone,
-        userRole: user.role,
-        employeeCategory: user.employeeCategory,
+        userName: owner.fullName,
+        userPhone: owner.phone,
+        userRole: owner.role,
+        employeeCategory: owner.employeeCategory,
         areaId: sr.area_id ? Number(sr.area_id) : null,
         areaName: sr.area_name || null,
         subAreaId: sr.sub_area_id ? Number(sr.sub_area_id) : null,
@@ -2094,47 +2412,51 @@ export async function handleSupabaseApiRequest<T>(
       };
     });
 
-    const collectionReports = (colRes.data || []).map((c: any) => ({
-      id: Number(c.id),
-      userId: Number(c.user_id),
-      userName: user.fullName,
-      userPhone: user.phone,
-      userRole: user.role,
-      employeeCategory: user.employeeCategory,
-      areaId: c.area_id ? Number(c.area_id) : null,
-      areaName: c.area_name || null,
-      subAreaId: c.sub_area_id ? Number(c.sub_area_id) : null,
-      subAreaName: c.sub_area_name || null,
-      customerId: Number(c.customer_id || 0),
-      customerName: c.customer_name || '',
-      invoiceId: Number(c.invoice_id || 0),
-      invoiceNumber: c.invoice_number || '',
-      invoiceTotal: Number(c.invoice_total || 0),
-      visitStatus: c.visit_status || 'Bayar Lunas',
-      collectedAmount: Number(c.collected_amount || 0),
-      remainingAmount: Number(c.remaining_amount || 0),
-      paymentMethod: c.payment_method || 'Tunai',
-      promiseDate: c.promise_date || '',
-      reason: c.reason || '',
-      notes: c.notes || '',
-      fieldNotes: c.field_notes || '',
-      lat: c.lat !== null && c.lat !== undefined ? Number(c.lat) : null,
-      lng: c.lng !== null && c.lng !== undefined ? Number(c.lng) : null,
-      accuracy: c.accuracy !== null && c.accuracy !== undefined ? Number(c.accuracy) : null,
-      photoFilename: c.photo_filename || '',
-      photoUrl: c.photo_filename ? resolveStorageUrl(c.photo_filename) : '',
-      adminAttachments: attachmentsByTarget.get(`collection:${c.id}`) || [],
-      dateKey: c.date_key || todayKey,
-      visitedAt: c.visited_at || '',
-      isRevised: Boolean(c.is_revised),
-      isLocked: Boolean(c.is_locked),
-      updatedAt: c.updated_at || null,
-    }));
+    const collectionReports = (colRes.data || []).map((c: any) => {
+      const owner = resolveOwner(c.user_id);
+      return {
+        id: Number(c.id),
+        userId: Number(c.user_id),
+        userName: owner.fullName,
+        userPhone: owner.phone,
+        userRole: owner.role,
+        employeeCategory: owner.employeeCategory,
+        areaId: c.area_id ? Number(c.area_id) : null,
+        areaName: c.area_name || null,
+        subAreaId: c.sub_area_id ? Number(c.sub_area_id) : null,
+        subAreaName: c.sub_area_name || null,
+        customerId: Number(c.customer_id || 0),
+        customerName: c.customer_name || '',
+        invoiceId: Number(c.invoice_id || 0),
+        invoiceNumber: c.invoice_number || '',
+        invoiceTotal: Number(c.invoice_total || 0),
+        visitStatus: c.visit_status || 'Bayar Lunas',
+        collectedAmount: Number(c.collected_amount || 0),
+        remainingAmount: Number(c.remaining_amount || 0),
+        paymentMethod: c.payment_method || 'Tunai',
+        promiseDate: c.promise_date || '',
+        reason: c.reason || '',
+        notes: c.notes || '',
+        fieldNotes: c.field_notes || '',
+        lat: c.lat !== null && c.lat !== undefined ? Number(c.lat) : null,
+        lng: c.lng !== null && c.lng !== undefined ? Number(c.lng) : null,
+        accuracy: c.accuracy !== null && c.accuracy !== undefined ? Number(c.accuracy) : null,
+        photoFilename: c.photo_filename || '',
+        photoUrl: c.photo_filename ? resolveStorageUrl(c.photo_filename) : '',
+        adminAttachments: attachmentsByTarget.get(`collection:${c.id}`) || [],
+        dateKey: c.date_key || todayKey,
+        visitedAt: c.visited_at || '',
+        isRevised: Boolean(c.is_revised),
+        isLocked: Boolean(c.is_locked),
+        updatedAt: c.updated_at || null,
+      };
+    });
 
     const absenceApprovalMetaMapToday = parseAbsenceApprovalMetaFromSettings(
       settingsMap[ABSENCE_APPROVAL_META_SETTINGS_KEY]
     );
     const absenceReports = (absRes.data || []).map((a: any) => {
+      const owner = resolveOwner(a.user_id);
       const approval = resolveAbsenceApprovalFromRow(
         a,
         absenceApprovalMetaMapToday[String(a.id)] || null
@@ -2142,10 +2464,10 @@ export async function handleSupabaseApiRequest<T>(
       return {
         id: Number(a.id),
         userId: Number(a.user_id),
-        userName: user.fullName,
-        userPhone: user.phone,
-        userRole: user.role,
-        employeeCategory: user.employeeCategory,
+        userName: owner.fullName,
+        userPhone: owner.phone,
+        userRole: owner.role,
+        employeeCategory: owner.employeeCategory,
         areaId: a.area_id ? Number(a.area_id) : null,
         areaName: a.area_name || null,
         subAreaId: a.sub_area_id ? Number(a.sub_area_id) : null,
@@ -2302,6 +2624,18 @@ export async function handleSupabaseApiRequest<T>(
       todayUploadedPhotoCount = await countUserTodayUploadedPhotos(supabase, Number(user.id), todayKey);
     }
 
+    const queryUserIdSet = new Set<number>(queryUserIds);
+    const leaderSpgReports =
+      viewerRank >= 2
+        ? (leaderSpgAllRes.rows || []).filter((r: any) => {
+            if (!queryUserIdSet.has(Number(r.userId))) return false;
+            if (!allTimeParam) {
+              if (r.dateKey < rangeStart || r.dateKey > rangeEnd) return false;
+            }
+            return true;
+          })
+        : [];
+
     return {
       dateKey: todayKey,
       visits,
@@ -2310,6 +2644,7 @@ export async function handleSupabaseApiRequest<T>(
       salesRepReports,
       collectionReports,
       absenceReports,
+      leaderSpgReports,
       salesSummary: {
         totalQty,
         totalAmount,
@@ -2339,6 +2674,11 @@ export async function handleSupabaseApiRequest<T>(
         specificTargets,
       },
       todayUploadedPhotoCount,
+      historyScope: {
+        isTeamScope: isHistoryTeamMode,
+        selectedMemberId: isHistoryTeamMode ? requestedMemberId || null : Number(user.id),
+        teamMembers: historyTeamMembers,
+      },
     } as T;
   }
 
@@ -2355,11 +2695,20 @@ export async function handleSupabaseApiRequest<T>(
     const capturedIso = capturedAt ? new Date(capturedAt).toISOString() : new Date().toISOString();
     const dateKey = getJakartaDateKey(capturedIso);
 
+    const trimmedClientName = typeof clientName === 'string' ? clientName.trim() : '';
+    const resolvedClientName =
+      trimmedClientName ||
+      (recordType === 'check_in'
+        ? 'Absen Masuk Lapangan'
+        : recordType === 'check_out'
+        ? 'Absen Pulang Lapangan'
+        : 'Kunjungan');
+
     const baseRow = {
       user_id: user.id,
       record_type: recordType,
       date_key: dateKey,
-      client_name: clientName || 'Kunjungan',
+      client_name: resolvedClientName,
       visit_status: visitStatus || 'Selesai',
       notes: notes || '',
       lat: Number(lat),
@@ -2732,30 +3081,49 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/admin/users' && method === 'GET') {
     const user = await verifySessionUser(authToken);
     if (!user || user.role !== 'Super Admin') throw new ApiError('Akses ditolak.', 403);
-    const { data, error } = await supabase.from('users').select('id, full_name, phone, email_alias, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, created_at, areas(name), sub_areas(name)').order('full_name', { ascending: true });
+    const [{ data, error }, roleOverrides] = await Promise.all([
+      supabase
+        .from('users')
+        .select('id, full_name, phone, email_alias, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active, created_at, areas(name), sub_areas(name)')
+        .order('full_name', { ascending: true }),
+      loadUserRoleOverrides(supabase),
+    ]);
     if (error) throw new ApiError(error.message, 400);
+    const rawUserRows = data || [];
+    const userNameById = new Map<number, string>(
+      rawUserRows.map((row: any) => [Number(row.id), String(row.full_name || '')])
+    );
     return {
-      users: (data || []).map((u: any) => ({
-        id: u.id,
-        fullName: u.full_name,
-        phone: u.phone,
-        emailAlias: u.email_alias,
-        role: u.role,
-        employeeCategory: u.employee_category,
-        leaderId: u.leader_id,
-        areaId: u.area_id,
-        areaName: u.areas?.name || null,
-        areaIds: JSON.parse(u.area_ids_json || '[]'),
-        subAreaId: u.sub_area_id,
-        subAreaName: u.sub_areas?.name || null,
-        isActive: u.is_active,
-      })),
+      users: rawUserRows.map((u: any) => {
+        const ovRole = roleOverrides[String(u.id)] || u.role;
+        const ovCategory =
+          ovRole === 'Leader SPG' && (!u.employee_category || u.employee_category === 'Leader/SPV')
+            ? 'Leader SPG'
+            : u.employee_category;
+        const parsedLeaderId = u.leader_id ? Number(u.leader_id) : null;
+        return {
+          id: u.id,
+          fullName: u.full_name,
+          phone: u.phone,
+          emailAlias: u.email_alias,
+          role: ovRole,
+          employeeCategory: ovCategory,
+          leaderId: parsedLeaderId,
+          leaderName: parsedLeaderId ? userNameById.get(parsedLeaderId) || null : null,
+          areaId: u.area_id,
+          areaName: u.areas?.name || null,
+          areaIds: JSON.parse(u.area_ids_json || '[]'),
+          subAreaId: u.sub_area_id,
+          subAreaName: u.sub_areas?.name || null,
+          isActive: u.is_active,
+        };
+      }),
     } as T;
   }
 
   if (pathname === '/api/admin/users' && method === 'POST') {
     const { fullName, phone, password, role, employeeCategory, leaderId, areaId, subAreaId, areaIds } = bodyObj || {};
-    const { data, error } = await supabase.rpc('app_create_user', {
+    const rpcPayload = {
       p_session_token: authToken,
       p_full_name: fullName,
       p_phone: phone,
@@ -2766,15 +3134,36 @@ export async function handleSupabaseApiRequest<T>(
       p_area_id: areaId ? Number(areaId) : (Array.isArray(areaIds) && areaIds[0] ? Number(areaIds[0]) : null),
       p_sub_area_id: subAreaId ? Number(subAreaId) : null,
       p_area_ids_json: JSON.stringify(areaIds || (areaId ? [Number(areaId)] : [])),
-    });
-    if (error) throw new ApiError(error.message, 400);
+    };
+    const { data, error } = await supabase.rpc('app_create_user', rpcPayload);
+    if (error) {
+      if (role === 'Leader SPG' && isUserRoleCheckConstraintError(error)) {
+        const { data: retryData, error: retryErr } = await supabase.rpc('app_create_user', {
+          ...rpcPayload,
+          p_role: 'Leader/SPV',
+          p_employee_category:
+            employeeCategory === 'Leader SPG' ? 'Leader/SPV' : employeeCategory,
+        });
+        if (retryErr) throw new ApiError(retryErr.message, 400);
+        const createdId = Number((retryData as any)?.id || (retryData as any)?.user?.id || 0);
+        if (createdId > 0) {
+          await saveUserRoleOverride(supabase, createdId, 'Leader SPG');
+        }
+        return retryData as T;
+      }
+      throw new ApiError(error.message, 400);
+    }
+    const createdId = Number((data as any)?.id || (data as any)?.user?.id || 0);
+    if (createdId > 0) {
+      await saveUserRoleOverride(supabase, createdId, role === 'Leader SPG' ? 'Leader SPG' : null);
+    }
     return data as T;
   }
 
   if (pathname.startsWith('/api/admin/users/') && method === 'PUT') {
     const targetUserId = Number(pathname.split('/').pop());
     const { fullName, phone, password, role, employeeCategory, leaderId, areaId, subAreaId, isActive, areaIds } = bodyObj || {};
-    const { data, error } = await supabase.rpc('app_update_user', {
+    const rpcPayload = {
       p_session_token: authToken,
       p_target_user_id: targetUserId,
       p_full_name: fullName,
@@ -2790,8 +3179,29 @@ export async function handleSupabaseApiRequest<T>(
       p_clear_sub_area: subAreaId === null,
       p_is_active: isActive,
       p_area_ids_json: areaIds !== undefined ? JSON.stringify(areaIds) : undefined,
-    });
-    if (error) throw new ApiError(error.message, 400);
+    };
+    const { data, error } = await supabase.rpc('app_update_user', rpcPayload);
+    if (error) {
+      if (role === 'Leader SPG' && isUserRoleCheckConstraintError(error)) {
+        const { data: retryData, error: retryErr } = await supabase.rpc('app_update_user', {
+          ...rpcPayload,
+          p_role: 'Leader/SPV',
+          p_employee_category:
+            employeeCategory === 'Leader SPG' ? 'Leader/SPV' : employeeCategory,
+        });
+        if (retryErr) throw new ApiError(retryErr.message, 400);
+        await saveUserRoleOverride(supabase, targetUserId, 'Leader SPG');
+        return retryData as T;
+      }
+      throw new ApiError(error.message, 400);
+    }
+    if (role !== undefined) {
+      await saveUserRoleOverride(
+        supabase,
+        targetUserId,
+        role === 'Leader SPG' ? 'Leader SPG' : null
+      );
+    }
     return data as T;
   }
 
@@ -2950,7 +3360,9 @@ export async function handleSupabaseApiRequest<T>(
     const viewerRank = getRoleRank(viewer.role);
     const viewerAreaIds = parseUserAreaIds(viewer.areaIds, viewer.areaId);
     let scopedUsers = allUsers;
-    if (viewerRank < 5) {
+    if (viewerRank < 2) {
+      scopedUsers = allUsers.filter((u) => u.id === Number(viewer.id));
+    } else if (viewerRank < 5) {
       const downlineSet = new Set<number>([Number(viewer.id)]);
       let added = true;
       while (added) {
@@ -3069,7 +3481,9 @@ export async function handleSupabaseApiRequest<T>(
         latestStatusLabel: latestAtt?.visit_status || (daysHadir > 0 ? 'Hadir' : daysIzin > 0 ? 'Izin' : 'Belum Absen'),
         firstCheckInTime: latestAtt?.captured_at || null,
         lastActivityTime: latestAtt?.captured_at || null,
-        lastLocation: latestAtt?.client_name || '-',
+        lastLocation:
+          String(latestAtt?.client_name || '').trim() ||
+          (latestAtt?.record_type === 'check_in' ? 'Absen Masuk Lapangan' : '-'),
         lastNote: latestAtt?.notes || '-',
         sellIn: {
           amount: sellInAmt,
@@ -3213,6 +3627,9 @@ export async function handleSupabaseApiRequest<T>(
   if (pathname === '/api/admin/monitoring' && method === 'GET') {
     const viewer = await verifySessionUser(authToken);
     if (!viewer) throw new ApiError('Unauthorized', 401);
+    if (getRoleRank(viewer.role) < 2) {
+      throw new ApiError('Akses ditolak. Monitoring tim hanya tersedia untuk atasan atau admin.', 403);
+    }
 
     const todayKey = getJakartaDateKey();
     const startDate = searchParams.get('startDate') || todayKey;
@@ -3241,6 +3658,7 @@ export async function handleSupabaseApiRequest<T>(
       attachmentsRes,
       settingsRes,
       nooLookupAdmin,
+      leaderSpgRes,
     ] = await Promise.all([
       supabase
         .from('users')
@@ -3292,9 +3710,14 @@ export async function handleSupabaseApiRequest<T>(
       supabase.from('report_attachments').select('*').order('created_at', { ascending: false }),
       supabase.from('app_settings').select('*'),
       loadNooOutletsAndMetaSafe(supabase),
+      loadAllLeaderSpgDailyReports(),
     ]);
 
-    const rawUsers = usersRes.data || [];
+    const settingsMap = new Map((settingsRes.data || []).map((s: any) => [s.key, s.value]));
+    const roleOverridesAdmin = parseUserRoleOverrides(
+      settingsMap.get(USER_ROLE_OVERRIDES_SETTINGS_KEY)
+    );
+    const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesAdmin);
     const rawAreas = areasRes.data || [];
     const rawSubAreas = subAreasRes.data || [];
     const rawProducts = productsRes.data || [];
@@ -3306,7 +3729,6 @@ export async function handleSupabaseApiRequest<T>(
     const rawCollection = collectionRes.data || [];
     const rawAbsence = absenceRes.data || [];
     const rawAttachments = attachmentsRes.data || [];
-    const settingsMap = new Map((settingsRes.data || []).map((s: any) => [s.key, s.value]));
 
     const areaMap = new Map<number, any>();
     for (const a of rawAreas) areaMap.set(Number(a.id), a);
@@ -3444,12 +3866,13 @@ export async function handleSupabaseApiRequest<T>(
       userMatchesFilters(Number(v.user_id), v.area_id, v.sub_area_id)
     );
 
-    // Precompute check-in & check-out times + photo URLs per (userId, dateKey)
+    // Precompute check-in & check-out times + photo URLs + check-in location per (userId, dateKey)
     const checkInOutByUserDate = new Map<
       string,
       {
         checkInTime: string | null;
         checkOutTime: string | null;
+        checkInClientName: string | null;
         checkInPhotoUrl: string | null;
         checkOutPhotoUrl: string | null;
       }
@@ -3461,13 +3884,22 @@ export async function handleSupabaseApiRequest<T>(
       const cur = checkInOutByUserDate.get(k) || {
         checkInTime: null,
         checkOutTime: null,
+        checkInClientName: null,
         checkInPhotoUrl: null,
         checkOutPhotoUrl: null,
       };
       const resolvedUrl = v.photo_url || resolveStorageUrl(v.photo_filename);
-      if (v.record_type === 'check_in' && !cur.checkInTime) {
-        cur.checkInTime = v.captured_at;
-        cur.checkInPhotoUrl = resolvedUrl || null;
+      if (v.record_type === 'check_in') {
+        if (!cur.checkInTime) {
+          cur.checkInTime = v.captured_at;
+          cur.checkInPhotoUrl = resolvedUrl || null;
+        }
+        const rawInName = String(v.client_name || '').trim();
+        if (rawInName) {
+          cur.checkInClientName = rawInName;
+        } else if (!cur.checkInClientName) {
+          cur.checkInClientName = 'Absen Masuk Lapangan';
+        }
       }
       if (v.record_type === 'check_out') {
         cur.checkOutTime = v.captured_at;
@@ -3488,6 +3920,14 @@ export async function handleSupabaseApiRequest<T>(
       const cio = checkInOutByUserDate.get(k);
       const salesMeta = salesByUserDate.get(k);
       const photoUrl = v.photo_url || resolveStorageUrl(v.photo_filename);
+      const rawClientName = String(v.client_name || '').trim();
+      const resolvedClientName =
+        rawClientName ||
+        (v.record_type === 'check_in'
+          ? 'Absen Masuk Lapangan'
+          : v.record_type === 'check_out'
+          ? 'Absen Pulang Lapangan'
+          : '');
       return {
         id: Number(v.id),
         userId: uid,
@@ -3502,7 +3942,8 @@ export async function handleSupabaseApiRequest<T>(
         subAreaName: v.sub_area_name || u?.subAreaName || null,
         recordType: v.record_type,
         dateKey: v.date_key,
-        clientName: v.client_name || '',
+        clientName: resolvedClientName,
+        checkInClientName: cio?.checkInClientName || null,
         visitStatus: v.visit_status || '',
         notes: v.notes || '',
         lat: Number(v.lat || 0),
@@ -4036,6 +4477,11 @@ export async function handleSupabaseApiRequest<T>(
     const scopeLeaders = scopedUsers.filter((u) => getRoleRank(u.role) >= 2 && u.role !== 'Super Admin');
     const storageStatus = await computeStorageUsageStatus(supabase, settingsMap.get('storage_quota_mb'));
 
+    const leaderSpgReports = (leaderSpgRes.rows || []).filter((r) => {
+      if (r.dateKey < startDate || r.dateKey > endDate) return false;
+      return userMatchesFilters(r.userId, r.areaId, null);
+    });
+
     return {
       scopeDescription,
       sortBy,
@@ -4096,6 +4542,7 @@ export async function handleSupabaseApiRequest<T>(
       salesRepReports,
       collectionReports,
       absenceReports,
+      leaderSpgReports,
       salesRows,
       scopeAreas: viewerRank >= 5 ? mappedAreas : mappedAreas.filter((a) => viewerAreaIds.includes(a.id)),
       scopeSubAreas: viewerRank >= 5 ? mappedSubAreas : mappedSubAreas.filter((sa) => viewerAreaIds.includes(sa.areaId)),
@@ -4478,11 +4925,18 @@ export async function handleSupabaseApiRequest<T>(
 
     const settingsMap = new Map((settingsRes.data || []).map((s: any) => [s.key, s.value]));
     const closingStatus = buildClosingStatus(todayKey, settingsMap.get('closing_reminder_days'));
+    const roleOverridesLt = parseUserRoleOverrides(
+      settingsMap.get(USER_ROLE_OVERRIDES_SETTINGS_KEY)
+    );
 
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const productMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
     const { allUsers, manageableSubordinates, manageableUserIdSet, leaderAreaMissing } =
-      resolveScopedUsersForTargets(viewer, usersRes.data || [], areaMap);
+      resolveScopedUsersForTargets(
+        viewer,
+        applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesLt),
+        areaMap
+      );
     const userById = new Map<number, ScopedTargetUser>(allUsers.map((u) => [u.id, u]));
 
     const salesRows = salesRes.data || [];
@@ -6647,7 +7101,7 @@ export async function handleSupabaseApiRequest<T>(
 
     const [reportRes, usersRes, areasRes] = await Promise.all([
       supabase.from('absence_reports').select('*').eq('id', reportId).maybeSingle(),
-      supabase.from('users').select('*'),
+      fetchAllSafeUsers(supabase),
       supabase.from('areas').select('id, code, name, is_active'),
     ]);
 
@@ -6662,7 +7116,8 @@ export async function handleSupabaseApiRequest<T>(
       );
     }
 
-    const rawUsers = usersRes.data || [];
+    const roleOverridesAbs = await loadUserRoleOverrides(supabase);
+    const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesAbs);
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const targetUserRow = rawUsers.find((u: any) => Number(u.id) === Number(existing.user_id));
     const { manageableUserIdSet } = resolveScopedUsersForTargets(viewer, rawUsers, areaMap);
@@ -6762,7 +7217,7 @@ export async function handleSupabaseApiRequest<T>(
       attchRes,
       settingsRes,
     ] = await Promise.all([
-      supabase.from('users').select('*'),
+      fetchAllSafeUsers(supabase),
       supabase.from('areas').select('id, code, name, is_active'),
       supabase
         .from('attendance_visits')
@@ -6798,14 +7253,16 @@ export async function handleSupabaseApiRequest<T>(
       supabase.from('app_settings').select('key, value'),
     ]);
 
-    const rawUsers = usersRes.data || [];
-    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
-    const { manageableSubordinates, manageableUserIdSet, leaderAreaMissing } =
-      resolveScopedUsersForTargets(viewer, rawUsers, areaMap);
-
     const settingsMap = new Map<string, string>(
       (settingsRes.data || []).map((s: any) => [s.key, s.value])
     );
+    const roleOverridesTeam = parseUserRoleOverrides(
+      settingsMap.get(USER_ROLE_OVERRIDES_SETTINGS_KEY)
+    );
+    const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesTeam);
+    const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
+    const { manageableSubordinates, manageableUserIdSet, leaderAreaMissing } =
+      resolveScopedUsersForTargets(viewer, rawUsers, areaMap);
     const absenceApprovalMetaMap = parseAbsenceApprovalMetaFromSettings(
       settingsMap.get(ABSENCE_APPROVAL_META_SETTINGS_KEY)
     );
@@ -6834,18 +7291,27 @@ export async function handleSupabaseApiRequest<T>(
       const rawU = rawUserById.get(uid);
       const userVisits = (attRes.data || [])
         .filter((v: any) => Number(v.user_id) === uid)
-        .map((v: any) => ({
-          id: Number(v.id),
-          recordType: v.record_type,
-          clientName: v.client_name || '',
-          visitStatus: v.visit_status || '',
+        .map((v: any) => {
+          const rawClientName = String(v.client_name || '').trim();
+          return {
+            id: Number(v.id),
+            recordType: v.record_type,
+            clientName:
+              rawClientName ||
+              (v.record_type === 'check_in'
+                ? 'Absen Masuk Lapangan'
+                : v.record_type === 'check_out'
+                ? 'Absen Pulang Lapangan'
+                : ''),
+            visitStatus: v.visit_status || '',
           notes: v.notes || '',
           lat: Number(v.lat || 0),
           lng: Number(v.lng || 0),
           photoUrl: v.photo_url || resolveStorageUrl(v.photo_filename || ''),
           adminAttachments: attachmentsByTarget.get(`attendance:${v.id}`) || [],
           capturedAt: v.captured_at,
-        }));
+        };
+        });
       const checkInRec = userVisits.find((v: any) => v.recordType === 'check_in');
       const checkOutRec = userVisits.find((v: any) => v.recordType === 'check_out');
 
@@ -7204,13 +7670,16 @@ export async function handleSupabaseApiRequest<T>(
 
     const settingsMap = new Map((settingsRes.data || []).map((s: any) => [s.key, s.value]));
     const closingStatus = buildClosingStatus(todayKey, settingsMap.get('closing_reminder_days'));
+    const evalRoleOverrides = parseUserRoleOverrides(
+      settingsMap.get(USER_ROLE_OVERRIDES_SETTINGS_KEY)
+    );
 
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const productMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
 
     const { allUsers, manageableSubordinates, leaderAreaMissing } = resolveScopedUsersForTargets(
       viewer,
-      usersRes.data || [],
+      applyRoleOverridesToRawUsers(usersRes.data || [], evalRoleOverrides),
       areaMap
     );
 
@@ -7492,11 +7961,12 @@ export async function handleSupabaseApiRequest<T>(
     ]);
     if (targetsRes.error) throw new ApiError(targetsRes.error.message, 400);
 
+    const roleOverridesTgt = await loadUserRoleOverrides(supabase);
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const productMap = new Map<number, any>((productsRes.data || []).map((p: any) => [Number(p.id), p]));
     const { allUsers, manageableUserIdSet, leaderAreaMissing } = resolveScopedUsersForTargets(
       viewer,
-      usersRes.data || [],
+      applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesTgt),
       areaMap
     );
     const userById = new Map<number, ScopedTargetUser>(allUsers.map((u) => [u.id, u]));
@@ -7557,14 +8027,15 @@ export async function handleSupabaseApiRequest<T>(
       throw new ApiError('Isi minimal salah satu target: Nominal (Rp), Quantity (Unit), atau Tonase (Ton) lebih dari 0.', 400);
     }
 
-    const [usersRes, areasRes] = await Promise.all([
+    const [usersRes, areasRes, roleOverridesPostTgt] = await Promise.all([
       supabase.from('users').select('id, full_name, phone, role, employee_category, leader_id, area_id, area_ids_json, is_active, areas(name)'),
       supabase.from('areas').select('id, name, is_active'),
+      loadUserRoleOverrides(supabase),
     ]);
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const { allUsers, manageableUserIdSet } = resolveScopedUsersForTargets(
       viewer,
-      usersRes.data || [],
+      applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesPostTgt),
       areaMap
     );
 
@@ -7942,19 +8413,21 @@ export async function handleSupabaseApiRequest<T>(
 
     if (usersRes.error) throw new ApiError(usersRes.error.message, 400);
 
+    const recapRoleOverrides = await loadUserRoleOverrides(supabase);
+    const overriddenRecapUsers = applyRoleOverridesToRawUsers(usersRes.data || [], recapRoleOverrides);
     const areaMap = new Map<number, any>((areasRes.data || []).map((a: any) => [Number(a.id), a]));
     const subAreaMap = new Map<number, any>((subAreasRes.data || []).map((sa: any) => [Number(sa.id), sa]));
-    const rawUserMap = new Map<number, any>((usersRes.data || []).map((u: any) => [Number(u.id), u]));
+    const rawUserMap = new Map<number, any>(overriddenRecapUsers.map((u: any) => [Number(u.id), u]));
     const allRangeDates = enumerateDateKeys(startDate, endDate, 366);
     const rangeDateSet = new Set(allRangeDates);
 
     const { manageableSubordinates, leaderAreaMissing } = resolveScopedUsersForTargets(
       viewer,
-      usersRes.data || [],
+      overriddenRecapUsers,
       areaMap
     );
 
-    const isLeader = viewer.role === 'Leader/SPV';
+    const isLeader = viewerRank === 2;
     const areaFilterNum = !isLeader && areaIdParam ? Number(areaIdParam) : null;
     const areaLabel = isLeader
       ? viewer.areaName
@@ -7974,7 +8447,7 @@ export async function handleSupabaseApiRequest<T>(
         ? 'Seluruh tim di bawah Regional Sales Manager'
         : viewerRank === 3
         ? `Tim area & bawahan ${viewer.fullName}`
-        : `Tim downline Leader/SPV ${viewer.fullName}`;
+        : `Tim downline ${viewer.role} ${viewer.fullName}`;
 
     if (leaderAreaMissing) {
       return {
@@ -9980,12 +10453,27 @@ export async function handleSupabaseApiRequest<T>(
       return n === targetNorm;
     };
 
-    // Fetch scoped activities within date window
+    // Fetch scoped activities within date window (enforced at Supabase query level too)
     let attQ = supabase.from('attendance_visits').select('*');
     let dailyQ = supabase.from('daily_reports').select('*, daily_report_photos(*)');
     let srQ = supabase.from('sales_rep_reports').select('*');
     let colQ = supabase.from('collection_reports').select('*');
     let salesQ = supabase.from('sales_reports').select('*');
+
+    if (viewerRank < 5) {
+      const allowedIdsArr = Array.from(allowedGeneralUserIds);
+      const applyStoreUserFilter = (q: any) =>
+        allowedIdsArr.length === 0
+          ? q.eq('user_id', -1)
+          : allowedIdsArr.length === 1
+          ? q.eq('user_id', allowedIdsArr[0])
+          : q.in('user_id', allowedIdsArr);
+      attQ = applyStoreUserFilter(attQ);
+      dailyQ = applyStoreUserFilter(dailyQ);
+      srQ = applyStoreUserFilter(srQ);
+      colQ = applyStoreUserFilter(colQ);
+      salesQ = applyStoreUserFilter(salesQ);
+    }
 
     if (!allTime && startDate) {
       const endBound = endDate || startDate;
@@ -10632,8 +11120,15 @@ export async function handleSupabaseApiRequest<T>(
           ? `Cakupan Wilayah: ${viewerAreaIds.map((id) => areaMap.get(id)?.name).filter(Boolean).join(', ')}`
           : `Cakupan Tim ${viewer.fullName}`;
     } else if (viewerRank === 2) {
-      canAccessEmployee = nooHierarchy.allowedCreatorUserIds.has(targetUserId);
-      scopeDescription = `Cakupan Tim Leader (${nooHierarchy.subordinateUserIds.size} bawahan)`;
+      const { manageableUserIdSet, manageableSubordinates } = resolveScopedUsersForTargets(
+        viewer,
+        rawUsers,
+        areaMap
+      );
+      canAccessEmployee =
+        nooHierarchy.allowedCreatorUserIds.has(targetUserId) ||
+        manageableUserIdSet.has(targetUserId);
+      scopeDescription = `Cakupan Tim Leader (${manageableSubordinates.length} bawahan)`;
     } else {
       canAccessEmployee = targetUserId === viewerId;
       scopeDescription = `Aktivitas pribadi ${viewer.fullName}`;

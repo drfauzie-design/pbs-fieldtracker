@@ -28,7 +28,24 @@ import {
   EventSurveyQuestion,
   EventSurveyResponse,
   getRoleRank,
+  LeaderSpgAsmReviewStatus,
+  LeaderSpgCompetitorInfo,
+  LeaderSpgDailyReport,
+  LeaderSpgEvaluationItem,
+  LeaderSpgEventSummary,
+  LeaderSpgFollowUpPriority,
+  LeaderSpgFreezerIssueStatus,
+  LeaderSpgPhotoItem,
+  LeaderSpgRatingLevel,
+  LeaderSpgStockIssueStatus,
+  LeaderSpgStoreAvailStatus,
+  LeaderSpgStoreCheckItem,
+  LeaderSpgStorePlacement,
+  LeaderSpgSubordinateAttendanceSnapshot,
+  LeaderSpgSubordinateInfo,
+  LeaderSpgSubordinateTarget,
   LeaderSubordinateEvaluation,
+  SpgDailyAttendanceState,
   SpgSmdChecklist,
   SurveySubmissionSource,
   User,
@@ -50,9 +67,11 @@ export interface FieldModulesRouteContext {
       role: UserRole;
       employeeCategory: EmployeeCategory;
       areaId: number | null;
+      areaIds?: number[];
       areaName: string;
       leaderId: number | null;
       leaderName: string | null;
+      isActive?: boolean;
     }>;
     manageableSubordinates: Array<{
       id: number;
@@ -61,10 +80,13 @@ export interface FieldModulesRouteContext {
       role: UserRole;
       employeeCategory: EmployeeCategory;
       areaId: number | null;
+      areaIds?: number[];
       areaName: string;
       leaderId: number | null;
       leaderName: string | null;
+      isActive?: boolean;
     }>;
+    viewerAreaIds?: number[];
     scopeDescription: string;
   }>;
   ApiError: new (message: string, status: number) => Error & { status: number };
@@ -78,17 +100,18 @@ const EVENT_QUESTIONNAIRE_KEY = 'event_questionnaire_config_v1';
 const EVENT_ACTIVITIES_FALLBACK_KEY = 'event_activities_v1';
 const EVENT_SURVEY_RESPONSES_FALLBACK_KEY = 'event_survey_responses_v1';
 const EVENT_MONTHLY_TARGETS_KEY = 'event_monthly_targets_v1';
+const LEADER_SPG_REPORTS_FALLBACK_KEY = 'leader_spg_daily_reports_v1';
 
 async function readAppSettingJson<T>(key: string, fallback: T): Promise<T> {
   try {
     const supabase = getSupabaseClient();
     const { data, error } = await supabase
       .from('app_settings')
-      .select('setting_value')
-      .eq('setting_key', key)
+      .select('value')
+      .eq('key', key)
       .maybeSingle();
-    if (error || !data?.setting_value) return fallback;
-    const parsed = JSON.parse(String(data.setting_value));
+    if (error || !data?.value) return fallback;
+    const parsed = JSON.parse(String(data.value));
     return parsed ?? fallback;
   } catch {
     return fallback;
@@ -100,11 +123,10 @@ async function writeAppSettingJson(key: string, value: unknown): Promise<void> {
   const payload = JSON.stringify(value);
   const { error } = await supabase.from('app_settings').upsert(
     {
-      setting_key: key,
-      setting_value: payload,
-      updated_at: new Date().toISOString(),
+      key,
+      value: payload,
     },
-    { onConflict: 'setting_key' }
+    { onConflict: 'key' }
   );
   if (error) {
     throw new Error(error.message || `Gagal menyimpan pengaturan ${key}.`);
@@ -2342,5 +2364,976 @@ export async function handleFieldModulesRoute<T>(
     };
   }
 
+  // ===== F. LEADER SPG DAILY REPORTS & ASM REVIEW =====
+  if (pathname === '/api/leader-spg/workspace' && method === 'GET') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const viewerRank = getRoleRank(viewer.role);
+    if (viewerRank < 2) {
+      throw new ApiError('Akses ditolak. Fitur ini khusus Leader SPG, Leader/SPV, atau Manajemen.', 403);
+    }
+
+    const todayKey = getJakartaDateKey();
+    const rawDateKey = String(searchParams.get('dateKey') || '').trim();
+    const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawDateKey) ? rawDateKey : todayKey;
+    const startDate = String(searchParams.get('startDate') || '').trim();
+    const endDate = String(searchParams.get('endDate') || '').trim();
+    const allTime = searchParams.get('allTime') === '1' || searchParams.get('allTime') === 'true';
+
+    const isSpgOrSmdMember = (u: { role?: string; employeeCategory?: string }): boolean => {
+      const roleL = String(u.role || '').trim().toLowerCase();
+      const catL = String(u.employeeCategory || '').trim().toLowerCase();
+      return (
+        catL === 'spg/spb' ||
+        catL === 'spg' ||
+        catL === 'spb' ||
+        catL === 'smd' ||
+        catL.startsWith('spg') ||
+        catL.startsWith('spb') ||
+        roleL === 'spg' ||
+        roleL === 'spb' ||
+        roleL === 'spg/spb' ||
+        roleL === 'smd'
+      );
+    };
+
+    const scope = await getScopedSubordinateIds(viewer);
+    const isSuperAdmin = viewer.role === 'Super Admin';
+    const spgLeaderIds = new Set<number>(
+      scope.manageableSubordinates
+        .filter((u) => String(u.role || '').trim() === 'Leader SPG')
+        .map((u) => Number(u.id))
+    );
+    const rawSubordinates = scope.manageableSubordinates.filter((u) => {
+      if (Number(u.id) === Number(viewer.id)) return false;
+      if (u.isActive === false) return false;
+      const isDirectChild = Number(u.leaderId || 0) === Number(viewer.id);
+      const isUnderSpgLeader = Boolean(u.leaderId && spgLeaderIds.has(Number(u.leaderId)));
+      const spgCategoryMatch = isSpgOrSmdMember(u);
+      if (viewer.role === 'Leader SPG') {
+        return spgCategoryMatch || isDirectChild || isUnderSpgLeader;
+      }
+      return spgCategoryMatch || isDirectChild || isUnderSpgLeader;
+    });
+
+    const viewerAreaIds = Array.isArray(scope.viewerAreaIds)
+      ? scope.viewerAreaIds
+      : viewer.areaId
+      ? [Number(viewer.areaId)]
+      : [];
+    const directLeaderMatchCount = scope.allUsers.filter(
+      (u) => Number(u.leaderId || 0) === Number(viewer.id) && Number(u.id) !== Number(viewer.id)
+    ).length;
+    const areaMatchCount = scope.allUsers.filter((u) => {
+      if (Number(u.id) === Number(viewer.id)) return false;
+      const uAreas = Array.isArray(u.areaIds) ? u.areaIds : u.areaId ? [Number(u.areaId)] : [];
+      return viewerAreaIds.some((aid) => uAreas.includes(aid));
+    }).length;
+
+    let diagnosticHint = '';
+    if (rawSubordinates.length === 0) {
+      if (scope.allUsers.length === 0) {
+        diagnosticHint =
+          'Daftar akun pengguna dari server kosong atau belum termuat. Periksa koneksi / izin baca tabel pengguna.';
+      } else if (directLeaderMatchCount === 0 && areaMatchCount === 0) {
+        diagnosticHint =
+          'Belum ada akun SPG/SPB atau SMD yang ditautkan ke "Atasan Langsung" akun Leader SPG ini maupun pada area kerja yang sama.';
+      } else if (scope.manageableSubordinates.length > 0) {
+        diagnosticHint =
+          'Ada bawahan di cakupan Anda, namun kategorinya bukan SPG/SPB atau SMD (atau akun sedang nonaktif).';
+      } else {
+        diagnosticHint =
+          'Pastikan akun SPG/SPB memiliki kolom "Atasan Langsung" mengarah ke akun Leader SPG ini pada menu Kelola Karyawan.';
+      }
+    }
+
+    const subIds = rawSubordinates.map((s) => s.id);
+    const queryIds = Array.from(new Set([viewer.id, ...subIds]));
+
+    const [attRes, absRes, targetsRes, allReportsRes] = await Promise.all([
+      subIds.length > 0
+        ? supabase
+            .from('attendance_visits')
+            .select('id, user_id, record_type, client_name, captured_at, date_key')
+            .in('user_id', subIds)
+            .eq('date_key', dateKey)
+            .order('captured_at', { ascending: false })
+        : Promise.resolve({ data: [] as any[], error: null }),
+      subIds.length > 0
+        ? supabase
+            .from('absence_reports')
+            .select('id, user_id, absence_type, start_date, end_date, date_key')
+            .in('user_id', subIds)
+            .or(`date_key.eq.${dateKey},and(start_date.lte.${dateKey},end_date.gte.${dateKey})`)
+        : Promise.resolve({ data: [] as any[], error: null }),
+      queryIds.length > 0
+        ? supabase
+            .from('employee_targets')
+            .select('user_id, period, target_amount, target_qty')
+            .in('user_id', queryIds)
+            .order('id', { ascending: false })
+        : Promise.resolve({ data: [] as any[], error: null }),
+      loadAllLeaderSpgDailyReports(),
+    ]);
+
+    const checkInByUser = new Map<number, { capturedAt: string; storeName: string }>();
+    for (const row of attRes.data || []) {
+      const uid = Number(row.user_id);
+      if (row.record_type === 'check_in' && !checkInByUser.has(uid)) {
+        checkInByUser.set(uid, {
+          capturedAt: String(row.captured_at || ''),
+          storeName: String(row.client_name || '').trim() || 'Absen Masuk Lapangan',
+        });
+      }
+    }
+
+    const absenceByUser = new Map<number, SpgDailyAttendanceState>();
+    for (const row of absRes.data || []) {
+      const uid = Number(row.user_id);
+      const t = String(row.absence_type || '');
+      if (t === 'Sakit' || t === 'Izin' || t === 'Libur' || t === 'Cuti') {
+        if (!absenceByUser.has(uid)) absenceByUser.set(uid, t);
+      }
+    }
+
+    const targetByUser = new Map<number, { amount: number; qty: number; period: string }>();
+    for (const t of targetsRes.data || []) {
+      const uid = Number(t.user_id);
+      if (!targetByUser.has(uid)) {
+        targetByUser.set(uid, {
+          amount: Math.max(0, Number(t.target_amount || 0)),
+          qty: Math.max(0, Number(t.target_qty || 0)),
+          period: String(t.period || 'bulanan'),
+        });
+      }
+    }
+
+    const attendanceCounts = {
+      hadir: 0,
+      izin: 0,
+      sakit: 0,
+      libur: 0,
+      cuti: 0,
+      belumAbsen: 0,
+    };
+
+    const subordinates: LeaderSpgSubordinateInfo[] = rawSubordinates
+      .map((s) => {
+        const ci = checkInByUser.get(s.id);
+        const abs = absenceByUser.get(s.id);
+        const status: SpgDailyAttendanceState = ci
+          ? 'Hadir'
+          : abs
+          ? abs
+          : 'Belum Absen';
+        if (status === 'Hadir') attendanceCounts.hadir += 1;
+        else if (status === 'Izin') attendanceCounts.izin += 1;
+        else if (status === 'Sakit') attendanceCounts.sakit += 1;
+        else if (status === 'Libur') attendanceCounts.libur += 1;
+        else if (status === 'Cuti') attendanceCounts.cuti += 1;
+        else attendanceCounts.belumAbsen += 1;
+
+        const tgt = targetByUser.get(s.id);
+        return {
+          id: s.id,
+          fullName: s.fullName,
+          phone: s.phone,
+          role: s.role,
+          employeeCategory: s.employeeCategory,
+          areaId: s.areaId,
+          areaName: s.areaName,
+          leaderId: s.leaderId,
+          attendanceStatus: status,
+          checkInTime: ci?.capturedAt || null,
+          checkInStoreName: ci?.storeName || null,
+          activeTargetAmount: tgt?.amount || 0,
+          activeTargetQty: tgt?.qty || 0,
+          activeTargetPeriod: tgt?.period || 'bulanan',
+        };
+      })
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+
+    const allowedReportUserIds = new Set<number>([
+      viewer.id,
+      ...scope.manageableSubordinates.map((u) => u.id),
+    ]);
+
+    const filteredReports = allReportsRes.rows.filter((r) => {
+      if (!isSuperAdmin && !allowedReportUserIds.has(r.userId)) return false;
+      if (!allTime) {
+        if (startDate && r.dateKey < startDate) return false;
+        if (endDate && r.dateKey > endDate) return false;
+      }
+      return true;
+    });
+
+    const myTgt = targetByUser.get(viewer.id);
+    return {
+      handled: true,
+      data: {
+        dateKey,
+        leaderSalesTargetAmount: myTgt?.amount || 0,
+        leaderSalesTargetPeriod: myTgt?.period || 'harian',
+        subordinates,
+        attendanceCounts,
+        reports: filteredReports,
+        canSubmit: viewerRank >= 2,
+        canAsmReview: viewerRank >= 3,
+        scopeDescription: scope.scopeDescription,
+        diagnostics: {
+          viewerId: Number(viewer.id),
+          viewerName: String(viewer.fullName || ''),
+          viewerRole: String(viewer.role || ''),
+          viewerAreaIds,
+          totalUsersCount: scope.allUsers.length,
+          scopedUsersCount: scope.manageableSubordinates.length,
+          directLeaderMatchCount,
+          areaMatchCount,
+          hint: diagnosticHint,
+        },
+      } as T,
+    };
+  }
+
+  if (pathname === '/api/leader-spg/daily-reports' && method === 'POST') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    if (getRoleRank(viewer.role) < 2) {
+      throw new ApiError('Hanya Leader SPG atau atasan berwenang yang dapat membuat laporan ini.', 403);
+    }
+
+    const scope = await getScopedSubordinateIds(viewer);
+    const allowedSubMap = new Map(scope.manageableSubordinates.map((s) => [s.id, s]));
+
+    const sanitized = sanitizeLeaderSpgReportPayload(
+      bodyObj,
+      viewer,
+      allowedSubMap,
+      getJakartaDateKey()
+    );
+
+    if (
+      sanitized.callPlanTargetCount === 0 &&
+      sanitized.callPlanRealizedCount === 0 &&
+      sanitized.storeChecks.length === 0 &&
+      sanitized.placements.length === 0 &&
+      sanitized.evaluations.length === 0 &&
+      !sanitized.coachingNotes
+    ) {
+      throw new ApiError(
+        'Isi minimal Call Plan, Penempatan SPG, Cek Kondisi Toko, Penilaian, atau Catatan Coaching sebelum menyimpan.',
+        400
+      );
+    }
+
+    const uploadedPhotos = await uploadLeaderSpgPhotos(
+      Array.isArray(bodyObj?.photos) ? bodyObj.photos : []
+    );
+
+    const nowIso = new Date().toISOString();
+    let savedReport: LeaderSpgDailyReport | null = null;
+
+    try {
+      const insertRow = {
+        user_id: viewer.id,
+        user_name: viewer.fullName,
+        user_role: viewer.role,
+        area_id: viewer.areaId ?? null,
+        area_name: viewer.areaName || '',
+        date_key: sanitized.dateKey,
+        reported_at: bodyObj?.reportedAt || nowIso,
+        updated_at: nowIso,
+        call_plan_target_count: sanitized.callPlanTargetCount,
+        call_plan_realized_count: sanitized.callPlanRealizedCount,
+        call_plan_stores_json: sanitized.callPlanStores,
+        call_plan_notes: sanitized.callPlanNotes,
+        sales_target_amount: sanitized.salesTargetAmount,
+        sales_realized_amount: sanitized.salesRealizedAmount,
+        sales_target_period_label: sanitized.salesTargetPeriodLabel,
+        coaching_subordinate_ids_json: sanitized.coachingSubordinateIds,
+        coaching_subordinate_names_json: sanitized.coachingSubordinateNames,
+        coaching_notes: sanitized.coachingNotes,
+        spg_attendance_snapshot_json: sanitized.spgAttendanceSnapshot,
+        placements_json: sanitized.placements,
+        subordinate_targets_json: sanitized.subordinateTargets,
+        evaluations_json: sanitized.evaluations,
+        competitor_info_json: sanitized.competitorInfo,
+        event_summary_json: sanitized.eventSummary,
+        store_checks_json: sanitized.storeChecks,
+        photos_json: uploadedPhotos,
+        follow_up_action_plan: sanitized.followUpActionPlan,
+        follow_up_priority: sanitized.followUpPriority,
+        asm_review_status: 'pending_review',
+        asm_review_note: '',
+        asm_reviewed_by: null,
+        asm_reviewed_by_name: '',
+        asm_reviewed_at: null,
+        lat: sanitized.lat,
+        lng: sanitized.lng,
+        accuracy: sanitized.accuracy,
+      };
+      const { data, error } = await supabase
+        .from('leader_spg_daily_reports')
+        .insert(insertRow)
+        .select()
+        .single();
+      if (error) {
+        if (!isMissingTableOrColumnError(error)) {
+          throw new ApiError(error.message, 400);
+        }
+      } else if (data) {
+        savedReport = mapLeaderSpgDailyReportRow(data);
+      }
+    } catch (err: any) {
+      if (!isMissingTableOrColumnError(err)) throw err;
+    }
+
+    if (!savedReport) {
+      const existing = await readAppSettingJson<LeaderSpgDailyReport[]>(
+        LEADER_SPG_REPORTS_FALLBACK_KEY,
+        []
+      );
+      const nextId = existing.reduce((mx, r) => Math.max(mx, Number(r.id || 0)), 0) + 1;
+      savedReport = {
+        id: nextId,
+        userId: viewer.id,
+        userName: viewer.fullName,
+        userRole: viewer.role,
+        areaId: viewer.areaId ?? null,
+        areaName: viewer.areaName || '',
+        dateKey: sanitized.dateKey,
+        reportedAt: String(bodyObj?.reportedAt || nowIso),
+        updatedAt: nowIso,
+        callPlanTargetCount: sanitized.callPlanTargetCount,
+        callPlanRealizedCount: sanitized.callPlanRealizedCount,
+        callPlanStores: sanitized.callPlanStores,
+        callPlanNotes: sanitized.callPlanNotes,
+        salesTargetAmount: sanitized.salesTargetAmount,
+        salesRealizedAmount: sanitized.salesRealizedAmount,
+        salesTargetPeriodLabel: sanitized.salesTargetPeriodLabel,
+        coachingSubordinateIds: sanitized.coachingSubordinateIds,
+        coachingSubordinateNames: sanitized.coachingSubordinateNames,
+        coachingNotes: sanitized.coachingNotes,
+        spgAttendanceSnapshot: sanitized.spgAttendanceSnapshot,
+        placements: sanitized.placements,
+        subordinateTargets: sanitized.subordinateTargets,
+        evaluations: sanitized.evaluations,
+        competitorInfo: sanitized.competitorInfo,
+        eventSummary: sanitized.eventSummary,
+        storeChecks: sanitized.storeChecks,
+        photos: uploadedPhotos,
+        followUpActionPlan: sanitized.followUpActionPlan,
+        followUpPriority: sanitized.followUpPriority,
+        asmReviewStatus: 'pending_review',
+        asmReviewNote: '',
+        asmReviewedBy: null,
+        asmReviewedByName: '',
+        asmReviewedAt: null,
+        lat: sanitized.lat,
+        lng: sanitized.lng,
+        accuracy: sanitized.accuracy,
+      };
+      await writeAppSettingJson(
+        LEADER_SPG_REPORTS_FALLBACK_KEY,
+        [savedReport, ...existing].slice(0, 1000)
+      );
+    }
+
+    return {
+      handled: true,
+      data: {
+        ok: true,
+        report: savedReport,
+      } as T,
+    };
+  }
+
+  const leaderSpgUpdateMatch = pathname.match(/^\/api\/leader-spg\/daily-reports\/(\d+)$/);
+  if (leaderSpgUpdateMatch && method === 'PUT') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(leaderSpgUpdateMatch[1]);
+    const { rows, usingFallback } = await loadAllLeaderSpgDailyReports();
+    const existing = rows.find((r) => r.id === reportId);
+    if (!existing) throw new ApiError('Laporan Harian Leader SPG tidak ditemukan.', 404);
+
+    if (viewer.role !== 'Super Admin' && existing.userId !== viewer.id) {
+      throw new ApiError('Anda hanya dapat mengubah laporan milik Anda sendiri.', 403);
+    }
+    if (viewer.role !== 'Super Admin' && existing.asmReviewStatus === 'approved') {
+      throw new ApiError('Laporan yang sudah disetujui ASM tidak dapat diubah.', 400);
+    }
+
+    const scope = await getScopedSubordinateIds(viewer);
+    const allowedSubMap = new Map(scope.manageableSubordinates.map((s) => [s.id, s]));
+    const sanitized = sanitizeLeaderSpgReportPayload(
+      bodyObj,
+      viewer,
+      allowedSubMap,
+      existing.dateKey
+    );
+
+    const nextPhotos = await uploadLeaderSpgPhotos(
+      Array.isArray(bodyObj?.photos) ? bodyObj.photos : existing.photos
+    );
+    const keptFilenames = new Set(nextPhotos.map((p) => p.photoFilename));
+    const removedPaths = existing.photos
+      .filter((p) => !keptFilenames.has(p.photoFilename))
+      .flatMap((p) => [p.photoFilename, p.photoUrl]);
+    if (removedPaths.length > 0) {
+      await deletePhotoObjectsFromStorage(supabase, removedPaths);
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextStatus: LeaderSpgAsmReviewStatus =
+      existing.asmReviewStatus === 'revision_needed' ? 'pending_review' : existing.asmReviewStatus;
+
+    let updatedReport: LeaderSpgDailyReport | null = null;
+    if (usingFallback) {
+      updatedReport = {
+        ...existing,
+        ...sanitized,
+        photos: nextPhotos,
+        asmReviewStatus: nextStatus,
+        updatedAt: nowIso,
+      };
+      const nextList = rows.map((r) => (r.id === reportId ? updatedReport! : r));
+      await writeAppSettingJson(LEADER_SPG_REPORTS_FALLBACK_KEY, nextList);
+    } else {
+      const { data, error } = await supabase
+        .from('leader_spg_daily_reports')
+        .update({
+          date_key: sanitized.dateKey,
+          updated_at: nowIso,
+          call_plan_target_count: sanitized.callPlanTargetCount,
+          call_plan_realized_count: sanitized.callPlanRealizedCount,
+          call_plan_stores_json: sanitized.callPlanStores,
+          call_plan_notes: sanitized.callPlanNotes,
+          sales_target_amount: sanitized.salesTargetAmount,
+          sales_realized_amount: sanitized.salesRealizedAmount,
+          sales_target_period_label: sanitized.salesTargetPeriodLabel,
+          coaching_subordinate_ids_json: sanitized.coachingSubordinateIds,
+          coaching_subordinate_names_json: sanitized.coachingSubordinateNames,
+          coaching_notes: sanitized.coachingNotes,
+          spg_attendance_snapshot_json: sanitized.spgAttendanceSnapshot,
+          placements_json: sanitized.placements,
+          subordinate_targets_json: sanitized.subordinateTargets,
+          evaluations_json: sanitized.evaluations,
+          competitor_info_json: sanitized.competitorInfo,
+          event_summary_json: sanitized.eventSummary,
+          store_checks_json: sanitized.storeChecks,
+          photos_json: nextPhotos,
+          follow_up_action_plan: sanitized.followUpActionPlan,
+          follow_up_priority: sanitized.followUpPriority,
+          asm_review_status: nextStatus,
+        })
+        .eq('id', reportId)
+        .select()
+        .single();
+      if (error) throw new ApiError(error.message, 400);
+      updatedReport = mapLeaderSpgDailyReportRow(data);
+    }
+
+    return {
+      handled: true,
+      data: {
+        ok: true,
+        report: updatedReport,
+      } as T,
+    };
+  }
+
+  if (leaderSpgUpdateMatch && method === 'DELETE') {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    const reportId = Number(leaderSpgUpdateMatch[1]);
+    const { rows, usingFallback } = await loadAllLeaderSpgDailyReports();
+    const existing = rows.find((r) => r.id === reportId);
+    if (!existing) throw new ApiError('Laporan Harian Leader SPG tidak ditemukan.', 404);
+    if (viewer.role !== 'Super Admin' && existing.userId !== viewer.id) {
+      throw new ApiError('Anda hanya dapat menghapus laporan milik Anda sendiri.', 403);
+    }
+
+    const photoPaths = existing.photos.flatMap((p) => [p.photoFilename, p.photoUrl]);
+    if (photoPaths.length > 0) {
+      await deletePhotoObjectsFromStorage(supabase, photoPaths);
+    }
+
+    if (usingFallback) {
+      const nextList = rows.filter((r) => r.id !== reportId);
+      await writeAppSettingJson(LEADER_SPG_REPORTS_FALLBACK_KEY, nextList);
+    } else {
+      const { error } = await supabase
+        .from('leader_spg_daily_reports')
+        .delete()
+        .eq('id', reportId);
+      if (error) throw new ApiError(error.message, 400);
+    }
+
+    return { handled: true, data: { ok: true } as T };
+  }
+
+  const leaderSpgReviewMatch = pathname.match(
+    /^\/api\/leader-spg\/daily-reports\/(\d+)\/review$/
+  );
+  if (leaderSpgReviewMatch && (method === 'POST' || method === 'PUT')) {
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+    if (getRoleRank(viewer.role) < 3) {
+      throw new ApiError(
+        'Hanya Area Sales Manager (ASM) atau level di atasnya yang berwenang mereview laporan Leader SPG.',
+        403
+      );
+    }
+    const reportId = Number(leaderSpgReviewMatch[1]);
+    const { rows, usingFallback } = await loadAllLeaderSpgDailyReports();
+    const existing = rows.find((r) => r.id === reportId);
+    if (!existing) throw new ApiError('Laporan Harian Leader SPG tidak ditemukan.', 404);
+
+    if (viewer.role !== 'Super Admin') {
+      const scope = await getScopedSubordinateIds(viewer);
+      const allowedSet = new Set(scope.manageableSubordinates.map((s) => s.id));
+      if (!allowedSet.has(existing.userId) && existing.userId !== viewer.id) {
+        throw new ApiError('Laporan ini berada di luar cakupan wilayah atau tim Anda.', 403);
+      }
+    }
+
+    const decisionRaw = String(bodyObj?.decision ?? bodyObj?.status ?? '').trim();
+    const decision: LeaderSpgAsmReviewStatus =
+      decisionRaw === 'approved'
+        ? 'approved'
+        : decisionRaw === 'revision_needed'
+        ? 'revision_needed'
+        : 'pending_review';
+    const reviewNote = clampText(bodyObj?.reviewNote ?? bodyObj?.note, 1000);
+    if (decision === 'revision_needed' && reviewNote.length < 3) {
+      throw new ApiError('Catatan perbaikan wajib diisi minimal 3 karakter.', 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedReport: LeaderSpgDailyReport | null = null;
+    if (usingFallback) {
+      updatedReport = {
+        ...existing,
+        asmReviewStatus: decision,
+        asmReviewNote: reviewNote,
+        asmReviewedBy: viewer.id,
+        asmReviewedByName: viewer.fullName,
+        asmReviewedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const nextList = rows.map((r) => (r.id === reportId ? updatedReport! : r));
+      await writeAppSettingJson(LEADER_SPG_REPORTS_FALLBACK_KEY, nextList);
+    } else {
+      const { data, error } = await supabase
+        .from('leader_spg_daily_reports')
+        .update({
+          asm_review_status: decision,
+          asm_review_note: reviewNote,
+          asm_reviewed_by: viewer.id,
+          asm_reviewed_by_name: viewer.fullName,
+          asm_reviewed_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('id', reportId)
+        .select()
+        .single();
+      if (error) throw new ApiError(error.message, 400);
+      updatedReport = mapLeaderSpgDailyReportRow(data);
+    }
+
+    return {
+      handled: true,
+      data: {
+        ok: true,
+        report: updatedReport,
+      } as T,
+    };
+  }
+
   return { handled: false };
 }
+
+// ==================== LEADER SPG DAILY REPORT HELPERS ====================
+function sanitizeRatingLevel(val: unknown): LeaderSpgRatingLevel {
+  const s = String(val || '').trim();
+  if (s === 'Kurang' || s === 'Cukup' || s === 'Baik') return s;
+  return 'Baik';
+}
+
+function sanitizeStoreAvail(val: unknown): LeaderSpgStoreAvailStatus {
+  return String(val || '').trim() === 'Tidak Tersedia' ? 'Tidak Tersedia' : 'Tersedia';
+}
+
+function sanitizeFreezerIssue(val: unknown, avail: LeaderSpgStoreAvailStatus): LeaderSpgFreezerIssueStatus {
+  const s = String(val || '').trim();
+  if (s === 'Freezer Rusak/Mati') return 'Freezer Rusak/Mati';
+  if (s === 'Tidak Ada Freezer' || avail === 'Tidak Tersedia') return 'Tidak Ada Freezer';
+  return 'Normal';
+}
+
+function sanitizeStockIssue(val: unknown, avail: LeaderSpgStoreAvailStatus): LeaderSpgStockIssueStatus {
+  const s = String(val || '').trim();
+  if (s === 'Stok Habis' || avail === 'Tidak Tersedia') return 'Stok Habis';
+  if (s === 'Stok Menipis') return 'Stok Menipis';
+  return 'Aman';
+}
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw !== 'string') return raw as T;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapLeaderSpgDailyReportRow(row: any): LeaderSpgDailyReport {
+  const rawPhotos = parseJsonSafe<any[]>(row.photos_json, []);
+  const photos: LeaderSpgPhotoItem[] = (Array.isArray(rawPhotos) ? rawPhotos : [])
+    .map((p: any): LeaderSpgPhotoItem | null => {
+      const fn = String(p?.photoFilename || p?.filename || '').trim();
+      const url = p?.photoUrl ? String(p.photoUrl) : fn ? resolveStorageUrl(fn) : '';
+      if (!url) return null;
+      return {
+        photoFilename: fn || url,
+        photoUrl: url,
+        caption: clampText(p?.caption, 200),
+        capturedAt: String(p?.capturedAt || row.reported_at || ''),
+      };
+    })
+    .filter((x: LeaderSpgPhotoItem | null): x is LeaderSpgPhotoItem => x !== null);
+
+  const compRaw = parseJsonSafe<any>(row.competitor_info_json, {});
+  const evRaw = parseJsonSafe<any>(row.event_summary_json, {});
+
+  return {
+    id: Number(row.id),
+    userId: Number(row.user_id),
+    userName: String(row.user_name || ''),
+    userRole: (row.user_role || 'Leader SPG') as UserRole,
+    areaId: row.area_id ? Number(row.area_id) : null,
+    areaName: String(row.area_name || ''),
+    dateKey: String(row.date_key || ''),
+    reportedAt: String(row.reported_at || ''),
+    updatedAt: row.updated_at ? String(row.updated_at) : null,
+    callPlanTargetCount: Math.max(0, Number(row.call_plan_target_count || 0)),
+    callPlanRealizedCount: Math.max(0, Number(row.call_plan_realized_count || 0)),
+    callPlanStores: Array.isArray(parseJsonSafe(row.call_plan_stores_json, []))
+      ? parseJsonSafe(row.call_plan_stores_json, [])
+      : [],
+    callPlanNotes: String(row.call_plan_notes || ''),
+    salesTargetAmount: Math.max(0, Number(row.sales_target_amount || 0)),
+    salesRealizedAmount: Math.max(0, Number(row.sales_realized_amount || 0)),
+    salesTargetPeriodLabel: String(row.sales_target_period_label || ''),
+    coachingSubordinateIds: Array.isArray(parseJsonSafe(row.coaching_subordinate_ids_json, []))
+      ? parseJsonSafe(row.coaching_subordinate_ids_json, [])
+      : [],
+    coachingSubordinateNames: Array.isArray(parseJsonSafe(row.coaching_subordinate_names_json, []))
+      ? parseJsonSafe(row.coaching_subordinate_names_json, [])
+      : [],
+    coachingNotes: String(row.coaching_notes || ''),
+    spgAttendanceSnapshot: Array.isArray(parseJsonSafe(row.spg_attendance_snapshot_json, []))
+      ? parseJsonSafe(row.spg_attendance_snapshot_json, [])
+      : [],
+    placements: Array.isArray(parseJsonSafe(row.placements_json, []))
+      ? parseJsonSafe(row.placements_json, [])
+      : [],
+    subordinateTargets: Array.isArray(parseJsonSafe(row.subordinate_targets_json, []))
+      ? parseJsonSafe(row.subordinate_targets_json, [])
+      : [],
+    evaluations: Array.isArray(parseJsonSafe(row.evaluations_json, []))
+      ? parseJsonSafe(row.evaluations_json, [])
+      : [],
+    competitorInfo: {
+      hasCompetitorActivity: Boolean(compRaw?.hasCompetitorActivity),
+      brandName: String(compRaw?.brandName || ''),
+      priceInfo: String(compRaw?.priceInfo || ''),
+      promoInfo: String(compRaw?.promoInfo || ''),
+      displayAndStockInfo: String(compRaw?.displayAndStockInfo || ''),
+      notes: String(compRaw?.notes || ''),
+    },
+    eventSummary: {
+      hasEvent: Boolean(evRaw?.hasEvent),
+      eventName: String(evRaw?.eventName || ''),
+      participatingSpgNames: Array.isArray(evRaw?.participatingSpgNames) ? evRaw.participatingSpgNames : [],
+      activitiesSummary: String(evRaw?.activitiesSummary || ''),
+      samplingAndSalesResult: String(evRaw?.samplingAndSalesResult || ''),
+      obstacles: String(evRaw?.obstacles || ''),
+    },
+    storeChecks: Array.isArray(parseJsonSafe(row.store_checks_json, []))
+      ? parseJsonSafe(row.store_checks_json, [])
+      : [],
+    photos,
+    followUpActionPlan: String(row.follow_up_action_plan || ''),
+    followUpPriority:
+      row.follow_up_priority === 'Mendesak' || row.follow_up_priority === 'Penting'
+        ? row.follow_up_priority
+        : 'Normal',
+    asmReviewStatus:
+      row.asm_review_status === 'approved' || row.asm_review_status === 'revision_needed'
+        ? row.asm_review_status
+        : 'pending_review',
+    asmReviewNote: String(row.asm_review_note || ''),
+    asmReviewedBy: row.asm_reviewed_by ? Number(row.asm_reviewed_by) : null,
+    asmReviewedByName: String(row.asm_reviewed_by_name || ''),
+    asmReviewedAt: row.asm_reviewed_at ? String(row.asm_reviewed_at) : null,
+    lat: row.lat !== null && row.lat !== undefined ? Number(row.lat) : null,
+    lng: row.lng !== null && row.lng !== undefined ? Number(row.lng) : null,
+    accuracy: row.accuracy !== null && row.accuracy !== undefined ? Number(row.accuracy) : null,
+  };
+}
+
+export async function loadAllLeaderSpgDailyReports(): Promise<{
+  rows: LeaderSpgDailyReport[];
+  usingFallback: boolean;
+}> {
+  const supabase = getSupabaseClient();
+  try {
+    const { data, error } = await supabase
+      .from('leader_spg_daily_reports')
+      .select('*')
+      .order('reported_at', { ascending: false })
+      .limit(1000);
+    if (!error && Array.isArray(data)) {
+      return {
+        rows: data.map(mapLeaderSpgDailyReportRow),
+        usingFallback: false,
+      };
+    }
+    if (error && !isMissingTableOrColumnError(error)) {
+      throw error;
+    }
+  } catch (err: any) {
+    if (!isMissingTableOrColumnError(err)) throw err;
+  }
+
+  const fb = await readAppSettingJson<LeaderSpgDailyReport[]>(LEADER_SPG_REPORTS_FALLBACK_KEY, []);
+  return {
+    rows: (Array.isArray(fb) ? fb : []).sort((a, b) =>
+      String(b.reportedAt || '').localeCompare(String(a.reportedAt || ''))
+    ),
+    usingFallback: true,
+  };
+}
+
+async function uploadLeaderSpgPhotos(
+  rawPhotos: any[]
+): Promise<LeaderSpgPhotoItem[]> {
+  const out: LeaderSpgPhotoItem[] = [];
+  for (let i = 0; i < Math.min(rawPhotos.length, 10); i++) {
+    const item = rawPhotos[i];
+    if (!item) continue;
+    const rawDataUrl = String(item.dataUrl || item.photoBase64 || '').trim();
+    const existingFn = String(item.existingFilename || item.photoFilename || '').trim();
+    const existingUrl = String(item.photoUrl || '').trim();
+    const capturedAt = String(item.capturedAt || new Date().toISOString());
+    const caption = clampText(item.caption, 200);
+
+    if (rawDataUrl.startsWith('data:image/')) {
+      const uploaded = await uploadDataUrlWithPublicUrl(rawDataUrl, 'leader-spg-photos');
+      out.push({
+        photoFilename: uploaded.dbFilename || uploaded.storagePath,
+        photoUrl: uploaded.publicUrl,
+        caption,
+        capturedAt,
+      });
+    } else if (existingFn || /^https?:\/\//i.test(existingUrl)) {
+      out.push({
+        photoFilename: existingFn || existingUrl,
+        photoUrl: existingUrl || resolveStorageUrl(existingFn),
+        caption,
+        capturedAt,
+      });
+    }
+  }
+  return out;
+}
+
+function sanitizeLeaderSpgReportPayload(
+  bodyObj: any,
+  viewer: User,
+  allowedSubMap: Map<number, { id: number; fullName: string; employeeCategory: EmployeeCategory }>,
+  defaultDateKey: string
+) {
+  const rawDate = String(bodyObj?.dateKey || '').trim();
+  const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : defaultDateKey;
+  const resolveSubName = (subId: number, fallbackName: unknown) => {
+    const found = allowedSubMap.get(subId);
+    if (found) return found.fullName;
+    if (viewer.role === 'Super Admin') return clampText(fallbackName, 120);
+    return '';
+  };
+
+  const placements: LeaderSpgStorePlacement[] = (Array.isArray(bodyObj?.placements) ? bodyObj.placements : [])
+    .slice(0, 60)
+    .map((p: any, idx: number): LeaderSpgStorePlacement | null => {
+      const subId = Number(p?.subordinateId || 0);
+      const storeName = clampText(p?.storeName, 180);
+      if (!subId || !storeName) return null;
+      const subName = resolveSubName(subId, p?.subordinateName);
+      if (!subName) return null;
+      return {
+        id: clampText(p?.id, 60) || `pl_${subId}_${idx}`,
+        subordinateId: subId,
+        subordinateName: subName,
+        storeName,
+        customerId: p?.customerId ? Number(p.customerId) : null,
+        durationDays: Math.max(1, Math.min(365, Math.round(Number(p?.durationDays || 1) || 1))),
+        startDate: /^\d{4}-\d{2}-\d{2}$/.test(String(p?.startDate || '')) ? String(p.startDate) : dateKey,
+        endDate: /^\d{4}-\d{2}-\d{2}$/.test(String(p?.endDate || '')) ? String(p.endDate) : dateKey,
+        schedulePattern: clampText(p?.schedulePattern, 100) || 'Harian',
+        scheduleNotes: clampText(p?.scheduleNotes, 300),
+      };
+    })
+    .filter((x: LeaderSpgStorePlacement | null): x is LeaderSpgStorePlacement => x !== null);
+
+  const subordinateTargets: LeaderSpgSubordinateTarget[] = (
+    Array.isArray(bodyObj?.subordinateTargets) ? bodyObj.subordinateTargets : []
+  )
+    .slice(0, 50)
+    .map((t: any): LeaderSpgSubordinateTarget | null => {
+      const subId = Number(t?.subordinateId || 0);
+      if (!subId) return null;
+      const subName = resolveSubName(subId, t?.subordinateName);
+      if (!subName) return null;
+      return {
+        subordinateId: subId,
+        subordinateName: subName,
+        subordinateCategory: (allowedSubMap.get(subId)?.employeeCategory || t?.subordinateCategory || 'SPG/SPB') as EmployeeCategory,
+        targetSalesAmount: Math.max(0, Math.round(Number(t?.targetSalesAmount || 0) || 0)),
+        targetVisits: Math.max(0, Math.round(Number(t?.targetVisits || 0) || 0)),
+        targetWorkNote: clampText(t?.targetWorkNote, 300),
+      };
+    })
+    .filter((x: LeaderSpgSubordinateTarget | null): x is LeaderSpgSubordinateTarget => x !== null);
+
+  const evaluations: LeaderSpgEvaluationItem[] = (
+    Array.isArray(bodyObj?.evaluations) ? bodyObj.evaluations : []
+  )
+    .slice(0, 50)
+    .map((ev: any): LeaderSpgEvaluationItem | null => {
+      const subId = Number(ev?.subordinateId || 0);
+      if (!subId) return null;
+      const subName = resolveSubName(subId, ev?.subordinateName);
+      if (!subName) return null;
+      return {
+        subordinateId: subId,
+        subordinateName: subName,
+        discipline: sanitizeRatingLevel(ev?.discipline),
+        neatness: sanitizeRatingLevel(ev?.neatness),
+        attitude: sanitizeRatingLevel(ev?.attitude),
+        notes: clampText(ev?.notes, 400),
+      };
+    })
+    .filter((x: LeaderSpgEvaluationItem | null): x is LeaderSpgEvaluationItem => x !== null);
+
+  const storeChecks: LeaderSpgStoreCheckItem[] = (
+    Array.isArray(bodyObj?.storeChecks) ? bodyObj.storeChecks : []
+  )
+    .slice(0, 40)
+    .map((sc: any, idx: number): LeaderSpgStoreCheckItem | null => {
+      const storeName = clampText(sc?.storeName, 180);
+      if (!storeName) return null;
+      const freezerStatus = sanitizeStoreAvail(sc?.freezerStatus);
+      const bannerStatus = sanitizeStoreAvail(sc?.bannerStatus);
+      const stockStatus = sanitizeStoreAvail(sc?.stockStatus);
+      return {
+        id: clampText(sc?.id, 60) || `sc_${idx}`,
+        storeName,
+        customerId: sc?.customerId ? Number(sc.customerId) : null,
+        freezerStatus,
+        freezerIssueStatus: sanitizeFreezerIssue(sc?.freezerIssueStatus, freezerStatus),
+        freezerNote: clampText(sc?.freezerNote, 400),
+        bannerStatus,
+        bannerNote: clampText(sc?.bannerNote, 400),
+        stockStatus,
+        stockIssueStatus: sanitizeStockIssue(sc?.stockIssueStatus, stockStatus),
+        stockNote: clampText(sc?.stockNote, 400),
+      };
+    })
+    .filter((x: LeaderSpgStoreCheckItem | null): x is LeaderSpgStoreCheckItem => x !== null);
+
+  const coachingSubordinateIds: number[] = [];
+  const coachingSubordinateNames: string[] = [];
+  for (const rawId of Array.isArray(bodyObj?.coachingSubordinateIds) ? bodyObj.coachingSubordinateIds : []) {
+    const subId = Number(rawId);
+    const subName = resolveSubName(subId, '');
+    if (subId && subName && !coachingSubordinateIds.includes(subId)) {
+      coachingSubordinateIds.push(subId);
+      coachingSubordinateNames.push(subName);
+    }
+  }
+
+  const spgAttendanceSnapshot: LeaderSpgSubordinateAttendanceSnapshot[] = (
+    Array.isArray(bodyObj?.spgAttendanceSnapshot) ? bodyObj.spgAttendanceSnapshot : []
+  )
+    .slice(0, 60)
+    .map((a: any) => ({
+      userId: Number(a?.userId || 0),
+      fullName: clampText(a?.fullName, 120),
+      employeeCategory: (a?.employeeCategory || 'SPG/SPB') as EmployeeCategory,
+      attendanceStatus: (a?.attendanceStatus || 'Belum Absen') as SpgDailyAttendanceState,
+      checkInTime: a?.checkInTime ? String(a.checkInTime) : null,
+      storeName: a?.storeName ? clampText(a.storeName, 160) : null,
+    }))
+    .filter((a: LeaderSpgSubordinateAttendanceSnapshot) => a.userId > 0 && Boolean(a.fullName));
+
+  const comp = bodyObj?.competitorInfo || {};
+  const competitorInfo: LeaderSpgCompetitorInfo = {
+    hasCompetitorActivity: Boolean(comp?.hasCompetitorActivity),
+    brandName: clampText(comp?.brandName, 150),
+    priceInfo: clampText(comp?.priceInfo, 300),
+    promoInfo: clampText(comp?.promoInfo, 300),
+    displayAndStockInfo: clampText(comp?.displayAndStockInfo, 300),
+    notes: clampText(comp?.notes, 500),
+  };
+
+  const evSum = bodyObj?.eventSummary || {};
+  const eventSummary: LeaderSpgEventSummary = {
+    hasEvent: Boolean(evSum?.hasEvent),
+    eventName: clampText(evSum?.eventName, 180),
+    participatingSpgNames: (Array.isArray(evSum?.participatingSpgNames) ? evSum.participatingSpgNames : [])
+      .map((s: any) => clampText(s, 100))
+      .filter(Boolean)
+      .slice(0, 20),
+    activitiesSummary: clampText(evSum?.activitiesSummary, 600),
+    samplingAndSalesResult: clampText(evSum?.samplingAndSalesResult, 500),
+    obstacles: clampText(evSum?.obstacles, 500),
+  };
+
+  const priorityRaw = String(bodyObj?.followUpPriority || '').trim();
+  const followUpPriority: LeaderSpgFollowUpPriority =
+    priorityRaw === 'Mendesak' || priorityRaw === 'Penting' ? priorityRaw : 'Normal';
+
+  return {
+    dateKey,
+    callPlanTargetCount: Math.max(0, Math.round(Number(bodyObj?.callPlanTargetCount || 0) || 0)),
+    callPlanRealizedCount: Math.max(0, Math.round(Number(bodyObj?.callPlanRealizedCount || 0) || 0)),
+    callPlanStores: (Array.isArray(bodyObj?.callPlanStores) ? bodyObj.callPlanStores : [])
+      .map((s: any) => clampText(s, 160))
+      .filter(Boolean)
+      .slice(0, 40),
+    callPlanNotes: clampText(bodyObj?.callPlanNotes, 600),
+    salesTargetAmount: Math.max(0, Math.round(Number(bodyObj?.salesTargetAmount || 0) || 0)),
+    salesRealizedAmount: Math.max(0, Math.round(Number(bodyObj?.salesRealizedAmount || 0) || 0)),
+    salesTargetPeriodLabel: clampText(bodyObj?.salesTargetPeriodLabel, 80) || 'Harian',
+    coachingSubordinateIds,
+    coachingSubordinateNames,
+    coachingNotes: clampText(bodyObj?.coachingNotes, 1200),
+    spgAttendanceSnapshot,
+    placements,
+    subordinateTargets,
+    evaluations,
+    competitorInfo,
+    eventSummary,
+    storeChecks,
+    followUpActionPlan: clampText(bodyObj?.followUpActionPlan, 1200),
+    followUpPriority,
+    lat: bodyObj?.lat !== null && bodyObj?.lat !== undefined && Number.isFinite(Number(bodyObj.lat)) ? Number(bodyObj.lat) : null,
+    lng: bodyObj?.lng !== null && bodyObj?.lng !== undefined && Number.isFinite(Number(bodyObj.lng)) ? Number(bodyObj.lng) : null,
+    accuracy: bodyObj?.accuracy !== null && bodyObj?.accuracy !== undefined && Number.isFinite(Number(bodyObj.accuracy)) ? Number(bodyObj.accuracy) : null,
+  };
+}
+

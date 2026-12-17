@@ -1,5 +1,5 @@
-import React from 'react';
-import { ExternalLink, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ExternalLink, ImageOff, X } from 'lucide-react';
 import { LightboxPhoto } from '../types';
 
 interface PhotoLightboxModalProps {
@@ -8,6 +8,12 @@ interface PhotoLightboxModalProps {
 }
 
 export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, onClose }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [photo?.url]);
+
   if (!photo) return null;
 
   return (
@@ -38,12 +44,22 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({ photo, o
           </button>
         </div>
 
-        <div className="bg-slate-950 flex items-center justify-center max-h-[65vh]">
-          <img
-            src={photo.url}
-            alt={photo.title}
-            className="max-h-[65vh] w-full object-contain"
-          />
+        <div className="bg-slate-950 flex items-center justify-center min-h-[200px] max-h-[65vh]">
+          {imgFailed || !photo.url ? (
+            <div className="flex flex-col items-center justify-center gap-2 p-8 text-center text-slate-400">
+              <ImageOff className="h-10 w-10 text-slate-500" />
+              <p className="text-xs sm:text-sm font-semibold text-slate-300">
+                Foto tidak dapat dimuat atau sudah dihapus dari penyimpanan.
+              </p>
+            </div>
+          ) : (
+            <img
+              src={photo.url}
+              alt={photo.title}
+              onError={() => setImgFailed(true)}
+              className="max-h-[65vh] w-full object-contain"
+            />
+          )}
         </div>
 
         {(photo.notes || (photo.lat !== undefined && photo.lng !== undefined)) && (

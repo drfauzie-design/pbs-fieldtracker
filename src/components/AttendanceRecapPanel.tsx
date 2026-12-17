@@ -97,7 +97,7 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
   onFeedback,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState<boolean>(collapsible ? defaultCollapsed : false);
-  const isLeader = viewerRole === 'Leader/SPV';
+  const isLeader = viewerRole === 'Leader/SPV' || viewerRole === 'Leader SPG';
   const todayKey = getTodayDateKeyJakarta();
   const yesterdayKey = useMemo(() => shiftDateKey(todayKey, -1), [todayKey]);
   const defaultMonthStart = `${todayKey.slice(0, 7)}-01`;
@@ -389,7 +389,7 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
       'Event',
       'Kolektor',
     ];
-    if (viewerRank >= 3) opts.push('Leader/SPV');
+    if (viewerRank >= 3) opts.push('Leader SPG', 'Leader/SPV');
     if (viewerRank >= 4) opts.push('Area Sales Manager');
     if (viewerRank >= 5) opts.push('Regional Sales Manager');
     if (viewerRank >= 6) opts.push('Nasional Sales Manager');
@@ -749,7 +749,7 @@ export const AttendanceRecapPanel: React.FC<AttendanceRecapPanelProps> = ({
       {/* Leader missing area notice */}
       {recap?.leaderAreaMissing && (
         <div className="mx-4 my-4 sm:mx-6 rounded-xl border border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 px-4 py-4 text-xs sm:text-sm font-semibold text-amber-950 dark:text-amber-200">
-          Area kerja akun Leader/SPV Anda belum ditetapkan oleh Super Admin. Rekap absensi downline akan tersedia setelah Super Admin menetapkan area kerja.
+          Area kerja akun {viewerRole} Anda belum ditetapkan oleh Super Admin. Rekap absensi downline akan tersedia setelah Super Admin menetapkan area kerja.
         </div>
       )}
 

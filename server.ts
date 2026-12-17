@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -12,11 +13,46 @@ const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 
+const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|json|webmanifest)$/i;
+
 async function startServer() {
   const app = express();
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+  // Normalize /upload/<applet-or-session-id>/... subpath requests so assets & SPA routes resolve cleanly
+  app.use((req, _res, next) => {
+    const qIdx = req.url.indexOf('?');
+    const reqPath = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+    const reqQuery = qIdx >= 0 ? req.url.slice(qIdx) : '';
+    const uploadPrefixMatch = /^\/upload\/[^/]+(\/.*)?$/i.exec(reqPath);
+    if (uploadPrefixMatch) {
+      const remainder = uploadPrefixMatch[1] || '/';
+      req.url = `${remainder}${reqQuery}`;
+    }
+    next();
+  });
+
+  // Serve /favicon.ico cleanly from public assets so browsers never hit a 404 on /favicon.ico
+  app.get('/favicon.ico', (_req, res) => {
+    const publicDir = path.resolve(__dirname, 'public');
+    const distDir = path.resolve(__dirname, 'dist');
+    const candidates = [
+      path.join(publicDir, 'pwa-192x192.png'),
+      path.join(distDir, 'pwa-192x192.png'),
+      path.join(publicDir, 'icon.svg'),
+      path.join(distDir, 'icon.svg'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.sendFile(candidate);
+        return;
+      }
+    }
+    res.status(204).end();
+  });
 
   if (!isProduction) {
     // Prevent Vite 8's /@vite/client from opening a doomed WebSocket when HMR is disabled,
@@ -78,9 +114,24 @@ export class ErrorOverlay extends HTMLElement {}
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const publicPath = path.resolve(__dirname, 'public');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+    }
+    if (fs.existsSync(publicPath)) {
+      app.use(express.static(publicPath));
+    }
+    app.get('*', (req, res) => {
+      if (STATIC_ASSET_EXT_RE.test(req.path)) {
+        res.status(404).type('text/plain').send('Asset not found');
+        return;
+      }
+      const indexFile = path.join(distPath, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+        return;
+      }
+      res.status(503).type('text/plain').send('Application build not found.');
     });
   }
 

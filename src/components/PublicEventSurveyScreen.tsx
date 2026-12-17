@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { DEFAULT_FROZEN_FOOD_QUESTIONS, EventQuestionnaireConfig, EventSurveyQuestion } from '../types';
 import { apiFetch } from '../utils/api';
+import { CompanyLogo } from './CompanyLogo';
 
 interface PublicSurveyData {
   sessionCode: string;
@@ -144,13 +145,7 @@ export const PublicEventSurveyScreen: React.FC<PublicEventSurveyScreenProps> = (
         <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-orange-200/80 dark:border-slate-800 p-5 mb-5 relative overflow-hidden">
           <div className="absolute -right-8 -top-8 w-28 h-28 bg-orange-500/10 rounded-full blur-2xl pointer-events-none" />
           <div className="flex items-center gap-3.5 mb-3">
-            {logoUrl ? (
-              <img src={logoUrl} alt="Logo" className="h-12 w-12 rounded-xl object-contain bg-slate-100 p-1 border border-slate-200 dark:border-slate-800" />
-            ) : (
-              <div className="h-12 w-12 rounded-xl bg-orange-600 flex items-center justify-center text-white font-bold text-lg shadow-sm">
-                PBS
-              </div>
-            )}
+            <CompanyLogo size="md" logoUrl={logoUrl} />
             <div>
               <div className="text-[11px] font-bold tracking-wider uppercase text-orange-600 dark:text-orange-400">
                 CV. Pangan Berkah Sentosa

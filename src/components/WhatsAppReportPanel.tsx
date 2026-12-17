@@ -85,7 +85,7 @@ export const WhatsAppReportPanel: React.FC<WhatsAppReportPanelProps> = ({
   const todayKey = getTodayDateKeyJakarta();
   const viewerRank = getRoleRank(viewerRole);
   const isKaryawan = viewerRole === 'Karyawan';
-  const isLeader = viewerRole === 'Leader/SPV';
+  const isLeader = viewerRank === 2;
   const canSelectArea = viewerRank >= 3; // ASM, RSM, NSM, Super Admin
 
   const [isPending, startTransition] = useTransition();
@@ -172,7 +172,7 @@ export const WhatsAppReportPanel: React.FC<WhatsAppReportPanelProps> = ({
       'Event',
       'Kolektor',
     ];
-    if (viewerRank >= 3) opts.push('Leader/SPV');
+    if (viewerRank >= 3) opts.push('Leader SPG', 'Leader/SPV');
     if (viewerRank >= 4) opts.push('Area Sales Manager');
     if (viewerRank >= 5) opts.push('Regional Sales Manager');
     if (viewerRank >= 6) opts.push('Nasional Sales Manager');

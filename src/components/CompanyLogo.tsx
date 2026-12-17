@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
+import defaultLogoImg from '../assets/images/logo_pangan_berkah_1795567493935.jpg';
 
 interface CompanyLogoProps {
   size?: 'sm' | 'md' | 'lg';
@@ -7,20 +8,26 @@ interface CompanyLogoProps {
   className?: string;
 }
 
-const DEFAULT_LOGO_PATH = '/src/assets/images/logo_pangan_berkah_1795567493935.jpg';
-
 export const CompanyLogo: React.FC<CompanyLogoProps> = ({
   size = 'sm',
   logoUrl,
   className = '',
 }) => {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [customFailed, setCustomFailed] = useState(false);
+  const [defaultFailed, setDefaultFailed] = useState(false);
 
-  const src = logoUrl || DEFAULT_LOGO_PATH;
+  const normalizedCustomUrl = typeof logoUrl === 'string' && logoUrl.trim() ? logoUrl.trim() : null;
+  const activeSrc =
+    normalizedCustomUrl && !customFailed
+      ? normalizedCustomUrl
+      : !defaultFailed
+      ? defaultLogoImg
+      : null;
 
   useEffect(() => {
-    setImgFailed(false);
-  }, [src]);
+    setCustomFailed(false);
+    setDefaultFailed(false);
+  }, [normalizedCustomUrl]);
 
   const sizeClass =
     size === 'lg'
@@ -36,7 +43,7 @@ export const CompanyLogo: React.FC<CompanyLogoProps> = ({
       ? 'h-11 w-11 rounded-xl'
       : 'h-8 w-8 rounded-lg';
 
-  if (imgFailed) {
+  if (!activeSrc) {
     return (
       <span
         className={`inline-flex shrink-0 items-center justify-center border border-amber-400 bg-slate-900 text-orange-500 ${fallbackSizeClass} ${className}`}
@@ -51,10 +58,16 @@ export const CompanyLogo: React.FC<CompanyLogoProps> = ({
 
   return (
     <img
-      src={src}
+      src={activeSrc}
       alt="Logo CV. Pangan Berkah Sentosa"
       referrerPolicy="no-referrer"
-      onError={() => setImgFailed(true)}
+      onError={() => {
+        if (normalizedCustomUrl && !customFailed) {
+          setCustomFailed(true);
+        } else {
+          setDefaultFailed(true);
+        }
+      }}
       className={`shrink-0 border border-amber-400/80 bg-white dark:bg-slate-900/90 object-contain shadow-xs ${sizeClass} ${className}`}
     />
   );

@@ -49,7 +49,7 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
   onFeedback,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState<boolean>(collapsible ? defaultCollapsed : false);
-  const isLeader = viewerRole === 'Leader/SPV';
+  const isLeader = viewerRole === 'Leader/SPV' || viewerRole === 'Leader SPG';
 
   const [periodFilter, setPeriodFilter] = useState<'all' | 'harian' | 'mingguan' | 'bulanan'>('all');
   const [transactionTypeFilter, setTransactionTypeFilter] = useState<'all' | 'sell_in' | 'sell_out'>('all');
@@ -108,7 +108,7 @@ export const TargetEvaluationPanel: React.FC<TargetEvaluationPanelProps> = ({
       'Event',
       'Kolektor',
     ];
-    if (viewerRank >= 3) opts.push('Leader/SPV');
+    if (viewerRank >= 3) opts.push('Leader SPG', 'Leader/SPV');
     if (viewerRank >= 4) opts.push('Area Sales Manager');
     if (viewerRank >= 5) opts.push('Regional Sales Manager');
     if (viewerRank >= 6) opts.push('Nasional Sales Manager');

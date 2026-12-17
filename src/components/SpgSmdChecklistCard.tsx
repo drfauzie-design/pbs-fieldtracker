@@ -25,7 +25,7 @@ interface SpgSmdChecklistFormProps {
 export const SpgSmdChecklistForm: React.FC<SpgSmdChecklistFormProps> = ({
   value,
   onChange,
-  title = 'Ceklis Outlet & Display (SPG / SMD)',
+  title = 'Ceklist Outlet & Display (SPG / SMD)',
 }) => {
   const setFreezerStatus = (status: SpgSmdFreezerStatus) => {
     onChange({
@@ -46,73 +46,134 @@ export const SpgSmdChecklistForm: React.FC<SpgSmdChecklistFormProps> = ({
     });
   };
 
-  const optionBtnClass = (
+  const chipBtnClass = (
     active: boolean,
     tone: 'positive' | 'warning' | 'negative' = 'positive'
   ) => {
     if (!active) {
-      return 'min-h-[40px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 hover:border-orange-500 transition';
+      return 'rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:border-orange-500 transition';
     }
     if (tone === 'negative') {
-      return 'min-h-[40px] rounded-xl border border-red-600 bg-red-600 px-3 py-2 text-xs sm:text-sm font-extrabold text-white shadow-xs transition';
+      return 'rounded-lg border border-red-600 bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-xs transition';
     }
     if (tone === 'warning') {
-      return 'min-h-[40px] rounded-xl border border-amber-600 bg-amber-600 px-3 py-2 text-xs sm:text-sm font-extrabold text-white shadow-xs transition';
+      return 'rounded-lg border border-amber-600 bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-xs transition';
     }
-    return 'min-h-[40px] rounded-xl border border-emerald-600 bg-emerald-600 px-3 py-2 text-xs sm:text-sm font-extrabold text-white shadow-xs transition';
+    return 'rounded-lg border border-emerald-600 bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-xs transition';
   };
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-4 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2.5">
-        <div className="flex items-center gap-2 min-w-0">
+    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-3 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+        <div className="flex items-center gap-1.5 min-w-0">
           <ClipboardCheck className="h-4 w-4 text-orange-600 shrink-0" />
-          <h4 className="text-sm font-extrabold text-slate-950 dark:text-white">
+          <h4 className="text-xs font-extrabold text-slate-950 dark:text-white">
             {title}
           </h4>
         </div>
-        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-          Freezer · Banner · Cek Stok · Catatan
+        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+          Compact Outlet Checklist
         </span>
       </div>
 
-      {/* 1. Freezer */}
-      <div className="space-y-2.5">
-        <div className="flex items-center gap-1.5 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100">
-          <Snowflake className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
-          <span>a. Freezer</span>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => setFreezerStatus('Tersedia')}
-            className={optionBtnClass(value.freezerStatus === 'Tersedia', 'positive')}
-          >
-            Tersedia
-          </button>
-          <button
-            type="button"
-            onClick={() => setFreezerStatus('Tidak Tersedia')}
-            className={optionBtnClass(value.freezerStatus === 'Tidak Tersedia', 'negative')}
-          >
-            Tidak Tersedia
-          </button>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        {/* 1. Freezer */}
+        <div className="space-y-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-2">
+          <div className="flex items-center gap-1 text-[11px] font-bold text-slate-900 dark:text-slate-100">
+            <Snowflake className="h-3.5 w-3.5 text-blue-600 shrink-0" />
+            <span>Freezer</span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            <button
+              type="button"
+              onClick={() => setFreezerStatus('Tersedia')}
+              className={chipBtnClass(value.freezerStatus === 'Tersedia', 'positive')}
+            >
+              Tersedia
+            </button>
+            <button
+              type="button"
+              onClick={() => setFreezerStatus('Tidak Tersedia')}
+              className={chipBtnClass(value.freezerStatus === 'Tidak Tersedia', 'negative')}
+            >
+              Tidak
+            </button>
+          </div>
+          {value.freezerStatus === 'Tersedia' && (
+            <div className="grid grid-cols-2 gap-1 pt-1 border-t border-slate-100 dark:border-slate-800 text-[10px]">
+              <div>
+                <span className="text-slate-500">Kondisi:</span>
+                <div className="flex gap-1 pt-0.5">
+                  {(['Baik', 'Kurang Baik'] as SpgSmdConditionStatus[]).map((cond) => (
+                    <button
+                      key={cond}
+                      type="button"
+                      onClick={() => onChange({ ...value, freezerCondition: cond })}
+                      className={chipBtnClass(
+                        value.freezerCondition === cond,
+                        cond === 'Baik' ? 'positive' : 'warning'
+                      )}
+                    >
+                      {cond}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <span className="text-slate-500">Suhu:</span>
+                <div className="flex gap-1 pt-0.5">
+                  {(['Baik', 'Tidak Baik'] as SpgSmdTempStatus[]).map((temp) => (
+                    <button
+                      key={temp}
+                      type="button"
+                      onClick={() => onChange({ ...value, freezerTemp: temp })}
+                      className={chipBtnClass(
+                        value.freezerTemp === temp,
+                        temp === 'Baik' ? 'positive' : 'negative'
+                      )}
+                    >
+                      {temp}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
-        {value.freezerStatus === 'Tersedia' && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 pl-2 sm:pl-3 border-t border-slate-200/80 dark:border-slate-800">
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                Kondisi Freezer
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
+        {/* 2. Banner */}
+        <div className="space-y-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-2">
+          <div className="flex items-center gap-1 text-[11px] font-bold text-slate-900 dark:text-slate-100">
+            <Flag className="h-3.5 w-3.5 text-orange-600 shrink-0" />
+            <span>Banner / Spanduk</span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            <button
+              type="button"
+              onClick={() => setBannerStatus('Sudah Terpasang')}
+              className={chipBtnClass(value.bannerStatus === 'Sudah Terpasang', 'positive')}
+            >
+              Terpasang
+            </button>
+            <button
+              type="button"
+              onClick={() => setBannerStatus('Belum Terpasang')}
+              className={chipBtnClass(value.bannerStatus === 'Belum Terpasang', 'warning')}
+            >
+              Belum
+            </button>
+          </div>
+          {value.bannerStatus === 'Sudah Terpasang' && (
+            <div className="pt-1 border-t border-slate-100 dark:border-slate-800 text-[10px]">
+              <span className="text-slate-500">Kondisi:</span>
+              <div className="flex gap-1 pt-0.5">
                 {(['Baik', 'Kurang Baik'] as SpgSmdConditionStatus[]).map((cond) => (
                   <button
                     key={cond}
                     type="button"
-                    onClick={() => onChange({ ...value, freezerCondition: cond })}
-                    className={optionBtnClass(
-                      value.freezerCondition === cond,
+                    onClick={() => onChange({ ...value, bannerCondition: cond })}
+                    className={chipBtnClass(
+                      value.bannerCondition === cond,
                       cond === 'Baik' ? 'positive' : 'warning'
                     )}
                   >
@@ -121,114 +182,41 @@ export const SpgSmdChecklistForm: React.FC<SpgSmdChecklistFormProps> = ({
                 ))}
               </div>
             </div>
+          )}
+        </div>
 
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                Suhu Freezer
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {(['Baik', 'Tidak Baik'] as SpgSmdTempStatus[]).map((temp) => (
-                  <button
-                    key={temp}
-                    type="button"
-                    onClick={() => onChange({ ...value, freezerTemp: temp })}
-                    className={optionBtnClass(
-                      value.freezerTemp === temp,
-                      temp === 'Baik' ? 'positive' : 'negative'
-                    )}
-                  >
-                    {temp}
-                  </button>
-                ))}
-              </div>
-            </div>
+        {/* 3. Cek Stok & Catatan */}
+        <div className="space-y-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-2">
+          <div className="flex items-center gap-1 text-[11px] font-bold text-slate-900 dark:text-slate-100">
+            <PackageCheck className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+            <span>Stok &amp; Catatan</span>
           </div>
-        )}
-      </div>
-
-      {/* 2. Banner */}
-      <div className="space-y-2.5 border-t border-slate-200 dark:border-slate-800 pt-3">
-        <div className="flex items-center gap-1.5 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100">
-          <Flag className="h-4 w-4 text-orange-600 dark:text-orange-400 shrink-0" />
-          <span>b. Banner</span>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => setBannerStatus('Sudah Terpasang')}
-            className={optionBtnClass(value.bannerStatus === 'Sudah Terpasang', 'positive')}
-          >
-            Sudah Terpasang
-          </button>
-          <button
-            type="button"
-            onClick={() => setBannerStatus('Belum Terpasang')}
-            className={optionBtnClass(value.bannerStatus === 'Belum Terpasang', 'warning')}
-          >
-            Belum Terpasang
-          </button>
-        </div>
-
-        {value.bannerStatus === 'Sudah Terpasang' && (
-          <div className="space-y-1.5 pt-1 pl-2 sm:pl-3 border-t border-slate-200/80 dark:border-slate-800">
-            <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-              Kondisi Banner
-            </div>
-            <div className="grid grid-cols-2 gap-2 sm:max-w-sm">
-              {(['Baik', 'Kurang Baik'] as SpgSmdConditionStatus[]).map((cond) => (
-                <button
-                  key={cond}
-                  type="button"
-                  onClick={() => onChange({ ...value, bannerCondition: cond })}
-                  className={optionBtnClass(
-                    value.bannerCondition === cond,
-                    cond === 'Baik' ? 'positive' : 'warning'
-                  )}
-                >
-                  {cond}
-                </button>
-              ))}
-            </div>
+          <div className="flex flex-wrap gap-1">
+            {(['Tersedia', 'Kosong'] as SpgSmdStockStatus[]).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => onChange({ ...value, stockStatus: st })}
+                className={chipBtnClass(
+                  value.stockStatus === st,
+                  st === 'Tersedia' ? 'positive' : 'negative'
+                )}
+              >
+                {st}
+              </button>
+            ))}
           </div>
-        )}
-      </div>
-
-      {/* 3. Cek Stok */}
-      <div className="space-y-2 border-t border-slate-200 dark:border-slate-800 pt-3">
-        <div className="flex items-center gap-1.5 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100">
-          <PackageCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-          <span>c. Cek Stok Produk</span>
+          <div className="pt-1 border-t border-slate-100 dark:border-slate-800">
+            <input
+              type="text"
+              maxLength={300}
+              value={value.notes}
+              onChange={(e) => onChange({ ...value, notes: e.target.value })}
+              placeholder="Catatan ceklis (opsional)..."
+              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] text-slate-900 dark:text-slate-100"
+            />
+          </div>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          {(['Tersedia', 'Kosong'] as SpgSmdStockStatus[]).map((st) => (
-            <button
-              key={st}
-              type="button"
-              onClick={() => onChange({ ...value, stockStatus: st })}
-              className={optionBtnClass(
-                value.stockStatus === st,
-                st === 'Tersedia' ? 'positive' : 'negative'
-              )}
-            >
-              {st}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* 4. Catatan Ceklis */}
-      <div className="space-y-1.5 border-t border-slate-200 dark:border-slate-800 pt-3">
-        <label className="block text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100">
-          d. Catatan Ceklis (Opsional)
-        </label>
-        <textarea
-          rows={2}
-          maxLength={500}
-          value={value.notes}
-          onChange={(e) => onChange({ ...value, notes: e.target.value })}
-          placeholder="Contoh: Freezer agak berembun, banner sudut kiri sobek kecil, varian nugget 250g menipis..."
-          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-2.5 text-xs sm:text-sm text-slate-950 dark:text-slate-100 focus:border-orange-600 focus:outline-none"
-        />
       </div>
     </div>
   );

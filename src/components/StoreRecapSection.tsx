@@ -110,7 +110,10 @@ export const StoreRecapSection: React.FC<StoreRecapSectionProps> = ({
       setInternalCollapsed((v) => !v);
     }
   };
-  const canSwitchAreaFilter = viewerRole !== 'Leader/SPV' && viewerRole !== 'Karyawan';
+  const canSwitchAreaFilter =
+    viewerRole !== 'Leader/SPV' &&
+    viewerRole !== 'Leader SPG' &&
+    viewerRole !== 'Karyawan';
   const [viewMode, setViewMode] = useState<'table' | 'detail'>('table');
   const [focusedStoreKey, setFocusedStoreKey] = useState<string>('');
   const [showAllStores, setShowAllStores] = useState(false);

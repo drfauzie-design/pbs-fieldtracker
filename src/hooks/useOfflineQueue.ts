@@ -13,7 +13,8 @@ export interface QueuedAction {
     | 'absence'
     | 'leader_evaluation'
     | 'event_activity'
-    | 'event_survey_assisted';
+    | 'event_survey_assisted'
+    | 'leader_spg_daily_report';
   payload: Record<string, any>;
   queuedAt: string;
   label: string;
@@ -30,6 +31,7 @@ const ENDPOINT_BY_KIND: Record<QueuedAction['kind'], string> = {
   leader_evaluation: '/api/leader/evaluations/batch',
   event_activity: '/api/event/activities',
   event_survey_assisted: '/api/event/survey/assisted',
+  leader_spg_daily_report: '/api/leader-spg/daily-reports',
 };
 
 function readQueueFromStorage(storageKey: string | null): QueuedAction[] {

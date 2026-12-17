@@ -44,7 +44,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
   const [internalAreaId, setInternalAreaId] = useState('');
 
   const viewerRank = getRoleRank(viewerRole);
-  const isLeaderViewer = viewerRole === 'Leader/SPV';
+  const isLeaderViewer = viewerRank === 2;
   const effectiveAreaId = selectedAreaId !== undefined ? selectedAreaId : internalAreaId;
 
   const handleAreaChange = (val: string) => {
@@ -78,6 +78,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
     return pins.filter((p) => {
       if (roleFilter !== 'all') {
         if (
+          roleFilter === 'Leader SPG' ||
           roleFilter === 'Leader/SPV' ||
           roleFilter === 'Area Sales Manager' ||
           roleFilter === 'Regional Sales Manager'
@@ -141,7 +142,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
       const bg =
         pinRank >= 3
           ? '#6D28D9'
-          : pin.role === 'Leader/SPV'
+          : pinRank === 2
           ? '#1E3A8A'
           : '#EA580C';
       const border = pin.checkedInToday ? '#F59E0B' : '#FFFFFF';
@@ -303,6 +304,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
             <option value="SPG/SPB">SPG/SPB</option>
             <option value="Event">Event</option>
             <option value="Kolektor">Kolektor</option>
+            {viewerRank >= 3 && <option value="Leader SPG">Leader SPG</option>}
             {viewerRank >= 3 && <option value="Leader/SPV">Leader/SPV</option>}
             {viewerRank >= 4 && <option value="Area Sales Manager">Area Sales Manager (ASM)</option>}
             {viewerRank >= 5 && <option value="Regional Sales Manager">Regional Sales Manager (RSM)</option>}
@@ -371,7 +373,7 @@ export const AdminLiveMap: React.FC<AdminLiveMapProps> = ({
                   className={`h-2 w-2 rounded-full shrink-0 ${
                     getRoleRank(pin.role) >= 3
                       ? 'bg-violet-600'
-                      : pin.role === 'Leader/SPV'
+                      : getRoleRank(pin.role) === 2
                       ? 'bg-[#1e3a8a] dark:bg-blue-400'
                       : 'bg-orange-600'
                   }`}

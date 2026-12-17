@@ -512,7 +512,11 @@ export function resolveStorageUrl(pathOrFilename: string): string {
   }
 
   const normalized = trimmed.includes('/') ? trimmed : `visit-photos/${trimmed}`;
-  const supabase = getSupabaseClient();
-  const { data } = supabase.storage.from('photos').getPublicUrl(normalized);
-  return data.publicUrl;
+  try {
+    const supabase = getSupabaseClient();
+    const { data } = supabase.storage.from('photos').getPublicUrl(normalized);
+    return data.publicUrl || '';
+  } catch {
+    return '';
+  }
 }

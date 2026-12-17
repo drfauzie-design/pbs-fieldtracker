@@ -1,6 +1,7 @@
 export type UserRole =
   | 'Karyawan'
   | 'Leader/SPV'
+  | 'Leader SPG'
   | 'Area Sales Manager'
   | 'Regional Sales Manager'
   | 'Nasional Sales Manager'
@@ -14,6 +15,7 @@ export const USER_ROLE_OPTIONS: ReadonlyArray<{
 }> = [
   { value: 'Karyawan', label: 'Karyawan', shortLabel: 'Karyawan', rank: 1 },
   { value: 'Leader/SPV', label: 'Leader/SPV', shortLabel: 'Leader/SPV', rank: 2 },
+  { value: 'Leader SPG', label: 'Leader SPG', shortLabel: 'Leader SPG', rank: 2 },
   {
     value: 'Area Sales Manager',
     label: 'Area Sales Manager (ASM)',
@@ -41,6 +43,7 @@ export const EMPLOYEE_CATEGORIES = [
   'Event',
   'Sales Representatif',
   'Leader/SPV',
+  'Leader SPG',
   'Area Sales Manager',
   'Regional Sales Manager',
   'Nasional Sales Manager',
@@ -61,17 +64,24 @@ export const KARYAWAN_CATEGORY_OPTIONS: ReadonlyArray<{
 ];
 
 export function getRoleRank(role?: string | null): number {
-  switch (role) {
+  const normalized = String(role || '').trim();
+  switch (normalized) {
     case 'Super Admin':
     case 'Admin':
       return 6;
     case 'Nasional Sales Manager':
+    case 'HRD':
       return 5;
     case 'Regional Sales Manager':
       return 4;
     case 'Area Sales Manager':
+    case 'Area Manager':
       return 3;
     case 'Leader/SPV':
+    case 'Leader SPG':
+    case 'Leader':
+    case 'Supervisor':
+    case 'SPV':
       return 2;
     default:
       return 1;
@@ -95,6 +105,8 @@ export function getDefaultCategoryForRole(role: UserRole): EmployeeCategory {
       return 'Regional Sales Manager';
     case 'Area Sales Manager':
       return 'Area Sales Manager';
+    case 'Leader SPG':
+      return 'Leader SPG';
     case 'Leader/SPV':
       return 'Leader/SPV';
     default:
@@ -203,6 +215,7 @@ export interface User {
 export interface VisitRecord {
   id: number;
   userId?: number;
+  userName?: string;
   recordType: 'check_in' | 'check_out' | 'visit';
   dateKey: string;
   clientName: string;
@@ -236,6 +249,8 @@ export interface Product {
 
 export interface SalesReport {
   id: number;
+  userId?: number;
+  userName?: string;
   productId: number;
   productSku: string;
   productName: string;
@@ -823,6 +838,7 @@ export interface MyTodayResponse {
   salesRepReports: SalesRepReport[];
   collectionReports: CollectionReport[];
   absenceReports: AbsenceReport[];
+  leaderSpgReports?: LeaderSpgDailyReport[];
   salesSummary: {
     totalQty: number;
     totalAmount: number;
@@ -839,6 +855,16 @@ export interface MyTodayResponse {
   };
   targets: TargetsProgress;
   todayUploadedPhotoCount?: number;
+  historyScope?: {
+    isTeamScope: boolean;
+    selectedMemberId: number | null;
+    teamMembers: Array<{
+      id: number;
+      fullName: string;
+      role: UserRole;
+      employeeCategory: EmployeeCategory;
+    }>;
+  };
 }
 
 export interface LeaderTeamMember {
@@ -948,6 +974,7 @@ export interface MonitoringRecord {
   capturedAt: string;
   checkInTime: string | null;
   checkOutTime: string | null;
+  checkInClientName?: string | null;
   checkInPhotoUrl: string | null;
   checkOutPhotoUrl: string | null;
   salesQty: number;
@@ -1057,6 +1084,7 @@ export interface AdminMonitoringResponse {
   salesRepReports: SalesRepReport[];
   collectionReports: CollectionReport[];
   absenceReports: AbsenceReport[];
+  leaderSpgReports?: LeaderSpgDailyReport[];
   salesRows: Array<{
     id: number;
     userId: number;
@@ -2168,6 +2196,204 @@ export interface EventModuleDashboardResponse {
   subordinateOptions?: EventSubordinateOption[];
   areaOptions?: EventAreaOption[];
 }
+
+// ==================== LEADER SPG DAILY REPORT TYPES ====================
+export type SpgDailyAttendanceState =
+  | 'Hadir'
+  | 'Izin'
+  | 'Sakit'
+  | 'Libur'
+  | 'Cuti'
+  | 'Belum Absen';
+
+export type LeaderSpgRatingLevel = 'Baik' | 'Cukup' | 'Kurang';
+
+export type LeaderSpgStoreAvailStatus = 'Tersedia' | 'Tidak Tersedia';
+
+export type LeaderSpgFreezerIssueStatus =
+  | 'Normal'
+  | 'Freezer Rusak/Mati'
+  | 'Tidak Ada Freezer';
+
+export type LeaderSpgStockIssueStatus =
+  | 'Aman'
+  | 'Stok Menipis'
+  | 'Stok Habis';
+
+export type LeaderSpgAsmReviewStatus =
+  | 'pending_review'
+  | 'approved'
+  | 'revision_needed';
+
+export type LeaderSpgFollowUpPriority = 'Normal' | 'Penting' | 'Mendesak';
+
+export interface LeaderSpgSubordinateAttendanceSnapshot {
+  userId: number;
+  fullName: string;
+  employeeCategory: EmployeeCategory;
+  attendanceStatus: SpgDailyAttendanceState;
+  checkInTime: string | null;
+  storeName: string | null;
+}
+
+export interface LeaderSpgStorePlacement {
+  id: string;
+  subordinateId: number;
+  subordinateName: string;
+  storeName: string;
+  customerId?: number | null;
+  durationDays: number;
+  startDate: string;
+  endDate: string;
+  schedulePattern: string;
+  scheduleNotes: string;
+}
+
+export interface LeaderSpgSubordinateTarget {
+  subordinateId: number;
+  subordinateName: string;
+  subordinateCategory?: EmployeeCategory;
+  targetSalesAmount: number;
+  targetVisits: number;
+  targetWorkNote: string;
+}
+
+export interface LeaderSpgEvaluationItem {
+  subordinateId: number;
+  subordinateName: string;
+  discipline: LeaderSpgRatingLevel;
+  neatness: LeaderSpgRatingLevel;
+  attitude: LeaderSpgRatingLevel;
+  notes: string;
+}
+
+export interface LeaderSpgStoreCheckItem {
+  id: string;
+  storeName: string;
+  customerId?: number | null;
+  freezerStatus: LeaderSpgStoreAvailStatus;
+  freezerIssueStatus: LeaderSpgFreezerIssueStatus;
+  freezerNote: string;
+  bannerStatus: LeaderSpgStoreAvailStatus;
+  bannerNote: string;
+  stockStatus: LeaderSpgStoreAvailStatus;
+  stockIssueStatus: LeaderSpgStockIssueStatus;
+  stockNote: string;
+}
+
+export interface LeaderSpgCompetitorInfo {
+  hasCompetitorActivity: boolean;
+  brandName: string;
+  priceInfo: string;
+  promoInfo: string;
+  displayAndStockInfo: string;
+  notes: string;
+}
+
+export interface LeaderSpgEventSummary {
+  hasEvent: boolean;
+  eventName: string;
+  participatingSpgNames: string[];
+  activitiesSummary: string;
+  samplingAndSalesResult: string;
+  obstacles: string;
+}
+
+export interface LeaderSpgPhotoItem {
+  id?: number;
+  photoFilename: string;
+  photoUrl: string;
+  caption?: string;
+  capturedAt: string;
+}
+
+export interface LeaderSpgDailyReport {
+  id: number;
+  userId: number;
+  userName: string;
+  userRole: UserRole;
+  areaId: number | null;
+  areaName: string;
+  dateKey: string;
+  reportedAt: string;
+  updatedAt: string | null;
+  callPlanTargetCount: number;
+  callPlanRealizedCount: number;
+  callPlanStores: string[];
+  callPlanNotes: string;
+  salesTargetAmount: number;
+  salesRealizedAmount: number;
+  salesTargetPeriodLabel: string;
+  coachingSubordinateIds: number[];
+  coachingSubordinateNames: string[];
+  coachingNotes: string;
+  spgAttendanceSnapshot: LeaderSpgSubordinateAttendanceSnapshot[];
+  placements: LeaderSpgStorePlacement[];
+  subordinateTargets: LeaderSpgSubordinateTarget[];
+  evaluations: LeaderSpgEvaluationItem[];
+  competitorInfo: LeaderSpgCompetitorInfo;
+  eventSummary: LeaderSpgEventSummary;
+  storeChecks: LeaderSpgStoreCheckItem[];
+  photos: LeaderSpgPhotoItem[];
+  followUpActionPlan: string;
+  followUpPriority: LeaderSpgFollowUpPriority;
+  asmReviewStatus: LeaderSpgAsmReviewStatus;
+  asmReviewNote: string;
+  asmReviewedBy: number | null;
+  asmReviewedByName: string;
+  asmReviewedAt: string | null;
+  lat: number | null;
+  lng: number | null;
+  accuracy: number | null;
+}
+
+export interface LeaderSpgSubordinateInfo {
+  id: number;
+  fullName: string;
+  phone: string;
+  role: UserRole;
+  employeeCategory: EmployeeCategory;
+  areaId: number | null;
+  areaName: string;
+  leaderId: number | null;
+  attendanceStatus: SpgDailyAttendanceState;
+  checkInTime: string | null;
+  checkInStoreName: string | null;
+  activeTargetAmount: number;
+  activeTargetQty: number;
+  activeTargetPeriod: string;
+}
+
+export interface LeaderSpgWorkspaceResponse {
+  dateKey: string;
+  leaderSalesTargetAmount: number;
+  leaderSalesTargetPeriod: string;
+  subordinates: LeaderSpgSubordinateInfo[];
+  attendanceCounts: {
+    hadir: number;
+    izin: number;
+    sakit: number;
+    libur: number;
+    cuti: number;
+    belumAbsen: number;
+  };
+  reports: LeaderSpgDailyReport[];
+  canSubmit: boolean;
+  canAsmReview: boolean;
+  scopeDescription: string;
+  diagnostics?: {
+    viewerId: number;
+    viewerName: string;
+    viewerRole: string;
+    viewerAreaIds: number[];
+    totalUsersCount: number;
+    scopedUsersCount: number;
+    directLeaderMatchCount: number;
+    areaMatchCount: number;
+    hint: string;
+  };
+}
+
 
 
 

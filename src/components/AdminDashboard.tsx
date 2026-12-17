@@ -132,6 +132,7 @@ import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownCont
 import { EventTeamWorkspacePanel } from './EventTeamWorkspacePanel';
 import { FieldComplianceReminderPanel } from './FieldComplianceReminderPanel';
 import { FieldWorkspace } from './FieldWorkspace';
+import { countReportCriticalIssues, LeaderSpgReportCard } from './LeaderSpgReportPanel';
 import { MultiProductTargetPicker } from './MultiProductTargetPicker';
 import { NooOutletsPanel } from './NooOutletsPanel';
 import { SpgSmdChecklistDisplay } from './SpgSmdChecklistCard';
@@ -240,6 +241,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     store: boolean;
     employee: boolean;
     daily: boolean;
+    leaderSpg: boolean;
     salesRep: boolean;
     collector: boolean;
     absence: boolean;
@@ -249,6 +251,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     store: true,
     employee: true,
     daily: false,
+    leaderSpg: false,
     salesRep: false,
     collector: false,
     absence: false,
@@ -284,6 +287,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         | 'store'
         | 'employee'
         | 'daily'
+        | 'leaderSpg'
         | 'salesRep'
         | 'collector'
         | 'absence'
@@ -307,6 +311,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         store: nextCollapsed,
         employee: nextCollapsed,
         daily: nextCollapsed,
+        leaderSpg: nextCollapsed,
         salesRep: nextCollapsed,
         collector: nextCollapsed,
         absence: nextCollapsed,
@@ -962,11 +967,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const map = new Map<string, any>();
     for (const r of raw) {
       const key = `${r.userId}:${r.dateKey}`;
+      const rInName =
+        String(r.checkInClientName || '').trim() ||
+        (r.recordType === 'check_in'
+          ? String(r.clientName || '').trim() || 'Absen Masuk Lapangan'
+          : '');
       if (!map.has(key)) {
         map.set(key, {
           ...r,
           checkInTime: r.checkInTime || (r.recordType === 'check_in' ? r.capturedAt : null),
           checkOutTime: r.checkOutTime || (r.recordType === 'check_out' ? r.capturedAt : null),
+          checkInClientName: rInName || null,
           adminAttachments: [...(r.adminAttachments || [])],
         });
       } else {
@@ -976,6 +987,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         } else if (r.recordType === 'check_in' && (!existing.checkInTime || r.capturedAt < existing.checkInTime)) {
           existing.checkInTime = r.capturedAt;
         }
+        if (rInName) {
+          if (
+            !existing.checkInClientName ||
+            (existing.checkInClientName === 'Absen Masuk Lapangan' &&
+              rInName !== 'Absen Masuk Lapangan')
+          ) {
+            existing.checkInClientName = rInName;
+          }
+        }
         if (r.checkOutTime && (!existing.checkOutTime || r.checkOutTime > existing.checkOutTime)) {
           existing.checkOutTime = r.checkOutTime;
         } else if (r.recordType === 'check_out' && (!existing.checkOutTime || r.capturedAt > existing.checkOutTime)) {
@@ -984,7 +1004,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (r.capturedAt && (!existing.capturedAt || r.capturedAt > existing.capturedAt)) {
           existing.capturedAt = r.capturedAt;
           if (r.photoUrl) existing.photoUrl = r.photoUrl;
-          if (r.clientName) existing.clientName = r.clientName;
+          if (r.recordType !== 'check_out' && String(r.clientName || '').trim()) {
+            existing.clientName = r.clientName;
+          }
           if (r.notes) existing.notes = r.notes;
           if (r.lat) existing.lat = r.lat;
           if (r.lng) existing.lng = r.lng;
@@ -1011,8 +1033,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         statusColor = 'text-slate-800 bg-slate-100 border-slate-200';
       }
 
+      const rawClient = String(r.clientName || '').trim();
+      const checkInClient = String(r.checkInClientName || '').trim();
+      const resolvedClientName =
+        r.recordType === 'visit' && rawClient && rawClient !== 'Absen Pulang Lapangan'
+          ? rawClient
+          : checkInClient ||
+            (rawClient && rawClient !== 'Absen Pulang Lapangan' ? rawClient : '') ||
+            'Absen Masuk Lapangan';
+
       return {
         ...r,
+        clientName: resolvedClientName,
         visitStatus,
         statusColor,
       };
@@ -1037,6 +1069,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         (dr) => (dr.reportType === 'event' ? dr.realizedSalesAmount : dr.totalSalesAmount)
       ),
     [monitoring?.dailyReports, sortBy, empSortStatsMap]
+  );
+
+  const displayedLeaderSpgReports = useMemo(
+    () =>
+      sortMonitoringRowsByPerson(
+        monitoring?.leaderSpgReports || [],
+        sortBy,
+        empSortStatsMap,
+        (r) => r.reportedAt,
+        (r) => r.salesRealizedAmount || r.salesTargetAmount || 0
+      ),
+    [monitoring?.leaderSpgReports, sortBy, empSortStatsMap]
   );
 
   const displayedSalesRepReports = useMemo(
@@ -1483,7 +1527,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const photoCombined = [formatPhotoLink(r.photoUrl), ...adminAttLinks]
         .filter(Boolean)
         .join(' | ');
-      const stMeta = resolveStoreMeta(null, r.clientName);
+      const exportLocation =
+        String(r.clientName || '').trim() ||
+        (r.recordType === 'check_in'
+          ? 'Absen Masuk Lapangan'
+          : r.recordType === 'check_out'
+          ? 'Absen Pulang Lapangan'
+          : '-');
+      const stMeta = resolveStoreMeta(null, exportLocation);
       rows.push(
         [
           formatDateID(r.dateKey),
@@ -1503,7 +1554,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           r.checkInTime ? formatTimeWIB(r.checkInTime) : '-',
           r.checkOutTime ? formatTimeWIB(r.checkOutTime) : '-',
           formatTimeWIB(r.capturedAt),
-          r.clientName,
+          exportLocation,
           r.visitStatus,
           '-',
           0,
@@ -5036,7 +5087,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     (showAllAttendanceRows
                       ? displayedRecords
                       : displayedRecords.slice(0, 60)
-                    ).map((r) => (
+                    ).map((r) => {
+                      const displayLocation =
+                        String(r.clientName || '').trim() || 'Absen Masuk Lapangan';
+                      return (
                       <tr key={r.id} className="hover:bg-slate-50">
                         <td className="px-3.5 py-3 align-top">
                           <div className="font-bold text-slate-950">
@@ -5074,7 +5128,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <td className="px-3.5 py-3 align-top max-w-[220px]">
                           <div className="font-bold text-slate-900">
                             <ClickableStoreName
-                              name={r.clientName}
+                              name={displayLocation}
                               startDate={startDate}
                               endDate={endDate}
                               sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
@@ -5105,7 +5159,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   onClick={() =>
                                     onOpenPhoto({
                                       url: r.photoUrl,
-                                      title: `${r.userName} · ${r.clientName}`,
+                                      title: `${r.userName} · ${displayLocation}`,
                                       subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
                                       notes: r.notes,
                                       lat: r.lat,
@@ -5117,7 +5171,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 >
                                   <img
                                     src={r.photoUrl}
-                                    alt={r.clientName}
+                                    alt={displayLocation}
                                     loading="lazy"
                                     className="h-full w-full object-cover"
                                   />
@@ -5189,7 +5243,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         mode: 'photo',
                                         targetType: 'attendance',
                                         targetId: r.id,
-                                        label: `${r.userName} · ${r.clientName}`,
+                                        label: `${r.userName} · ${displayLocation}`,
                                         photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
                                       })
                                     }
@@ -5207,7 +5261,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       mode: 'data',
                                       targetType: 'attendance',
                                       targetId: r.id,
-                                      label: `${r.userName} · ${r.clientName}`,
+                                      label: `${r.userName} · ${displayLocation}`,
                                       photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
                                     })
                                   }
@@ -5222,7 +5276,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           )}
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -5754,6 +5809,111 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
             </>
+            )}
+          </section>
+
+          {/* Leader SPG Daily Reports & ASM Review */}
+          <section
+            className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs ${
+              collapsedSections.leaderSpg ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => toggleMonitoringSection('leaderSpg')}
+              aria-expanded={!collapsedSections.leaderSpg}
+              className={`flex w-full items-center justify-between gap-2 text-left group ${
+                collapsedSections.leaderSpg ? '' : 'mb-3'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white group-hover:text-orange-700 transition">
+                    Monitoring Laporan Harian Leader SPG &amp; Review ASM
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    · {displayedLeaderSpgReports.length} laporan
+                  </span>
+                  {(() => {
+                    const pendingCount = displayedLeaderSpgReports.filter(
+                      (r) => r.asmReviewStatus === 'pending_review'
+                    ).length;
+                    let fIssues = 0;
+                    let sIssues = 0;
+                    for (const rep of displayedLeaderSpgReports) {
+                      const c = countReportCriticalIssues(rep);
+                      fIssues += c.freezerIssues;
+                      sIssues += c.stockIssues;
+                    }
+                    return (
+                      <>
+                        {pendingCount > 0 && (
+                          <span className="font-mono text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                            · {pendingCount} menunggu review
+                          </span>
+                        )}
+                        {fIssues > 0 && (
+                          <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
+                            · {fIssues} kendala freezer
+                          </span>
+                        )}
+                        {sIssues > 0 && (
+                          <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
+                            · {sIssues} stok kritis
+                          </span>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+                {!collapsedSections.leaderSpg && (
+                  <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Call plan, penjadwalan multi-toko SPG, penilaian 3 aspek, cek freezer/banner/stok, dan persetujuan ASM.
+                  </p>
+                )}
+              </div>
+              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                <span>{collapsedSections.leaderSpg ? 'Buka' : 'Tutup'}</span>
+                {collapsedSections.leaderSpg ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {!collapsedSections.leaderSpg && (
+              displayedLeaderSpgReports.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Belum ada Laporan Harian Leader SPG pada rentang tanggal dan filter aktif.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {displayedLeaderSpgReports.map((rep) => (
+                    <LeaderSpgReportCard
+                      key={rep.id}
+                      report={rep}
+                      currentUser={currentUser}
+                      canAsmReview={getRoleRank(currentUser.role) >= 3}
+                      onReviewSubmit={async (reportId, status, note) => {
+                        await apiFetch(`/api/leader-spg/daily-reports/${reportId}/review`, {
+                          method: 'POST',
+                          body: JSON.stringify({ status, note }),
+                        });
+                        setFeedback({
+                          type: 'ok',
+                          text:
+                            status === 'approved'
+                              ? 'Laporan Harian Leader SPG disetujui ASM.'
+                              : 'Status review ASM diperbarui (Perlu Perbaikan).',
+                        });
+                        await loadMonitoring();
+                      }}
+                      onOpenPhoto={onOpenPhoto}
+                    />
+                  ))}
+                </div>
+              )
             )}
           </section>
 
@@ -9153,7 +9313,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </select>
                     {superiorCandidatesForModal.length === 0 && (
                       <p className="mt-1 text-[11px] font-medium text-amber-700">
-                        Belum ada akun atasan dengan peran hirarki lebih tinggi (Leader/SPV, ASM, RSM, atau NSM).
+                        Belum ada akun atasan dengan peran hirarki lebih tinggi (Leader SPG, Leader/SPV, ASM, RSM, atau NSM).
                       </p>
                     )}
                   </div>

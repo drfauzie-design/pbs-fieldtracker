@@ -58,7 +58,10 @@ export const AreaRecapSection: React.FC<AreaRecapSectionProps> = ({
       setInternalCollapsed((v) => !v);
     }
   };
-  const canSwitchAreaFilter = viewerRole !== 'Leader/SPV' && viewerRole !== 'Karyawan';
+  const canSwitchAreaFilter =
+    viewerRole !== 'Leader/SPV' &&
+    viewerRole !== 'Leader SPG' &&
+    viewerRole !== 'Karyawan';
   const filteredSubAreas = useMemo(() => {
     if (!selectedAreaId) return subAreas;
     return subAreas.filter((sa) => String(sa.areaId) === String(selectedAreaId));
