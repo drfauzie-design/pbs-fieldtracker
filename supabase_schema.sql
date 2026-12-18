@@ -205,9 +205,16 @@ CREATE TABLE IF NOT EXISTS public.customers (
   address TEXT NOT NULL DEFAULT '',
   area_id BIGINT REFERENCES public.areas(id) ON DELETE SET NULL,
   sub_area_id BIGINT REFERENCES public.sub_areas(id) ON DELETE SET NULL,
+  outlet_type TEXT NOT NULL DEFAULT '',
+  termin_days INTEGER,
+  credit_limit BIGINT,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS outlet_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS termin_days INTEGER;
+ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS credit_limit BIGINT;
 
 CREATE INDEX IF NOT EXISTS idx_customers_area ON public.customers(area_id, sub_area_id);
 

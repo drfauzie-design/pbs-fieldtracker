@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Clock,
   CreditCard,
   Database,
@@ -26,6 +27,7 @@ import {
   Home,
   Image as ImageIcon,
   ImageOff,
+  LayoutGrid,
   Map as MapIcon,
   MapPin,
   Megaphone,
@@ -38,6 +40,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   ShoppingCart,
   SlidersHorizontal,
   Sparkles,
@@ -63,13 +66,16 @@ import {
   DailyReportType,
   EmployeeCategory,
   getDefaultCategoryForRole,
+  getManagementCreatorBadgeLabel,
   getRoleDisplayLabel,
   getRoleRank,
+  getRoleShortBadge,
   Invoice,
   KARYAWAN_CATEGORY_OPTIONS,
   LightboxPhoto,
   MONITORING_SORT_OPTIONS,
   MonitoringSortBy,
+  MyTodayResponse,
   NOO_REGISTRATION_STATUS_LABELS,
   NOO_REGISTRATION_STATUS_OPTIONS,
   NooRegistrationStatus,
@@ -88,6 +94,8 @@ import {
   WhatsAppStoreDetailMode,
 } from '../types';
 import { apiFetch, getAuthToken } from '../utils/api';
+import { useGeolocation } from '../hooks/useGeolocation';
+import { useOfflineQueue } from '../hooks/useOfflineQueue';
 import { compressImageFileClientSide } from '../utils/watermark';
 import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
 import {
@@ -119,15 +127,12 @@ import {
   sortMonitoringRowsByPerson,
 } from '../utils/monitoringSort';
 import { formatWaQtyText } from '../utils/whatsappReport';
-import {
-  AbsenceApprovalModal,
-  AbsenceApprovalStatusBlock,
-  resolveEffectiveApprovalStatus,
-} from './AbsenceApprovalModal';
+import { AbsenceApprovalModal, AbsenceApprovalStatusBlock, resolveEffectiveApprovalStatus } from './AbsenceApprovalModal';
 import { AdminLiveMap } from './AdminLiveMap';
 import { AreaRecapSection } from './AreaRecapSection';
 import { AttendanceRecapPanel } from './AttendanceRecapPanel';
 import { CompanyLogo } from './CompanyLogo';
+import { CustomerImportModal } from './CustomerImportModal';
 import { ClickableEmployeeName, ClickableStoreName } from './EntityDrilldownContext';
 import { EventTeamWorkspacePanel } from './EventTeamWorkspacePanel';
 import { FieldComplianceReminderPanel } from './FieldComplianceReminderPanel';
@@ -135,11 +140,16 @@ import { FieldWorkspace } from './FieldWorkspace';
 import { countReportCriticalIssues, LeaderSpgReportCard } from './LeaderSpgReportPanel';
 import { MultiProductTargetPicker } from './MultiProductTargetPicker';
 import { NooOutletsPanel } from './NooOutletsPanel';
+import { SalesRepPanel } from './SalesRepPanel';
 import { SpgSmdChecklistDisplay } from './SpgSmdChecklistCard';
 import { SpreadingCustomersPanel } from './SpreadingCustomersPanel';
 import { StoreRecapSection } from './StoreRecapSection';
 import { TargetEvaluationPanel } from './TargetEvaluationPanel';
 import { WhatsAppReportPanel } from './WhatsAppReportPanel';
+import {
+  CUSTOMER_OUTLET_TYPES,
+  downloadCustomerImportTemplate,
+} from '../services/customerExcel';
 
 interface AdminDashboardProps {
   currentUser: User;
@@ -160,7 +170,18 @@ type AdminTab =
   | 'targets'
   | 'event_module'
   | 'announcements'
+  | 'sales_rep_po'
   | 'my_workspace';
+
+type MonitoringModuleKey =
+  | 'area'
+  | 'store'
+  | 'employee'
+  | 'daily'
+  | 'leaderSpg'
+  | 'salesRep'
+  | 'collector'
+  | 'absence';
 
 function reportTypeLabel(rt: DailyReportType): string {
   if (rt === 'spg_stay') return 'SPG/SPB';
@@ -207,11 +228,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterSubAreaId, setFilterSubAreaId] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
   const [filterReportType, setFilterReportType] = useState('');
+  const [filterRole, setFilterRole] = useState('');
   const [filterTransactionType, setFilterTransactionType] = useState<'all' | 'sell_in' | 'sell_out'>('all');
   const [sortBy, setSortBy] = useState<MonitoringSortBy>('latest');
   const [storeSearch, setStoreSearch] = useState('');
   const [storeSortBy, setStoreSortBy] = useState<StoreSortBy>('sales_desc');
-  const [recapDisplayTab, setRecapDisplayTab] = useState<'both' | 'area' | 'store'>('both');
+  const [activeMonitoringModule, setActiveMonitoringModule] =
+    useState<MonitoringModuleKey | null>(null);
+  const [showAllMonitoringModules, setShowAllMonitoringModules] = useState<boolean>(false);
+  const monitoringPanelAnchorRef = useRef<HTMLDivElement | null>(null);
   const [exportingExcel, setExportingExcel] = useState(false);
   const [updatingNooId, setUpdatingNooId] = useState<number | null>(null);
   const [showWaReportModal, setShowWaReportModal] = useState(false);
@@ -247,9 +272,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     absence: boolean;
   }>({
     reminder: false,
-    area: true,
-    store: true,
-    employee: true,
+    area: false,
+    store: false,
+    employee: false,
     daily: false,
     leaderSpg: false,
     salesRep: false,
@@ -265,6 +290,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (filterUserId) count += 1;
     if (filterStatus) count += 1;
     if (filterReportType) count += 1;
+    if (filterRole) count += 1;
     if (filterTransactionType !== 'all') count += 1;
     if (sortBy !== 'latest') count += 1;
     return count;
@@ -275,6 +301,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     filterUserId,
     filterStatus,
     filterReportType,
+    filterRole,
     filterTransactionType,
     sortBy,
   ]);
@@ -297,25 +324,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     []
   );
 
-  const allMonitoringSectionsCollapsed = useMemo(
-    () => Object.values(collapsedSections).every(Boolean),
-    [collapsedSections]
-  );
+  const openMonitoringModule = useCallback((key: MonitoringModuleKey) => {
+    setShowAllMonitoringModules(false);
+    setCollapsedSections((prev) => ({ ...prev, [key]: false }));
+    setActiveMonitoringModule((prev) => {
+      const next = prev === key ? null : key;
+      if (next !== null) {
+        window.setTimeout(() => {
+          monitoringPanelAnchorRef.current?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'nearest',
+          });
+        }, 60);
+      }
+      return next;
+    });
+  }, []);
 
-  const toggleAllMonitoringSections = useCallback(() => {
-    setCollapsedSections((prev) => {
-      const nextCollapsed = !Object.values(prev).every(Boolean);
-      return {
-        reminder: nextCollapsed,
-        area: nextCollapsed,
-        store: nextCollapsed,
-        employee: nextCollapsed,
-        daily: nextCollapsed,
-        leaderSpg: nextCollapsed,
-        salesRep: nextCollapsed,
-        collector: nextCollapsed,
-        absence: nextCollapsed,
-      };
+  const closeAllMonitoringModules = useCallback(() => {
+    setActiveMonitoringModule(null);
+    setShowAllMonitoringModules(false);
+  }, []);
+
+  const toggleOpenAllMonitoringModules = useCallback(() => {
+    setShowAllMonitoringModules((prev) => {
+      const nextOpenAll = !prev;
+      if (nextOpenAll) {
+        setActiveMonitoringModule(null);
+        setCollapsedSections((curr) => ({
+          ...curr,
+          area: false,
+          store: false,
+          employee: false,
+          daily: false,
+          leaderSpg: false,
+          salesRep: false,
+          collector: false,
+          absence: false,
+        }));
+        window.setTimeout(() => {
+          monitoringPanelAnchorRef.current?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'nearest',
+          });
+        }, 60);
+      }
+      return nextOpenAll;
     });
   }, []);
 
@@ -450,6 +504,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Customer & Invoice Modal states
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
+  const [customerImportModalOpen, setCustomerImportModalOpen] = useState(false);
+  const [customerTableSearch, setCustomerTableSearch] = useState('');
+  const [customerTableAreaFilter, setCustomerTableAreaFilter] = useState('');
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [cCode, setCCode] = useState('');
   const [cName, setCName] = useState('');
@@ -457,6 +514,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [cAddress, setCAddress] = useState('');
   const [cAreaId, setCAreaId] = useState('');
   const [cSubAreaId, setCSubAreaId] = useState('');
+  const [cOutletType, setCOutletType] = useState('');
+  const [cTerminDays, setCTerminDays] = useState('');
+  const [cCreditLimit, setCCreditLimit] = useState('');
   const [cActive, setCActive] = useState(true);
   const [savingCustomer, setSavingCustomer] = useState(false);
 
@@ -562,6 +622,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (filterSubAreaId) params.set('subAreaId', filterSubAreaId);
       if (filterStatus) params.set('status', filterStatus);
       if (filterReportType) params.set('reportType', filterReportType);
+      if (filterRole) params.set('role', filterRole);
       if (filterTransactionType !== 'all') params.set('transactionType', filterTransactionType);
       if (sortBy) params.set('sortBy', sortBy);
 
@@ -587,6 +648,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     filterSubAreaId,
     filterStatus,
     filterReportType,
+    filterRole,
     filterTransactionType,
     sortBy,
   ]);
@@ -694,9 +756,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     filterSubAreaId,
     filterStatus,
     filterReportType,
+    filterRole,
     filterTransactionType,
     sortBy,
   ]);
+
+  const [myTodayForSales, setMyTodayForSales] = useState<MyTodayResponse | null>(null);
+  const gpsForSales = useGeolocation(activeTab === 'sales_rep_po', false);
+  const loadMyTodayForSales = useCallback(async () => {
+    if (isSuperAdmin || currentUserRank < 3) return;
+    try {
+      const res = await apiFetch<MyTodayResponse>('/api/attendance/my-today');
+      setMyTodayForSales(res);
+    } catch {
+      // ignore initial fetch failure for management sales tab
+    }
+  }, [isSuperAdmin, currentUserRank]);
+
+  const offlineForSales = useOfflineQueue(
+    !isSuperAdmin && currentUserRank >= 3 ? currentUser.id : null,
+    () => {
+      void loadMyTodayForSales();
+      void loadMonitoring({ silent: true });
+    }
+  );
+
+  useEffect(() => {
+    if (activeTab === 'sales_rep_po') {
+      void loadMyTodayForSales();
+    }
+  }, [activeTab, loadMyTodayForSales]);
 
   useEffect(() => {
     loadMonitoring();
@@ -874,6 +963,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return effectiveSubAreas.filter((sa) => String(sa.areaId) === String(cAreaId));
   }, [effectiveSubAreas, cAreaId]);
 
+  const filteredMasterCustomers = useMemo(() => {
+    const allowedAreaIdSet = new Set(effectiveAreas.map((a) => Number(a.id)));
+    const q = customerTableSearch.trim().toLowerCase();
+    return customers.filter((c) => {
+      if (!isSuperAdmin && allowedAreaIdSet.size > 0 && c.areaId && !allowedAreaIdSet.has(Number(c.areaId))) {
+        return false;
+      }
+      if (customerTableAreaFilter && String(c.areaId || '') !== customerTableAreaFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.code.toLowerCase().includes(q) ||
+        (c.phone || '').toLowerCase().includes(q) ||
+        (c.address || '').toLowerCase().includes(q) ||
+        (c.areaName || '').toLowerCase().includes(q) ||
+        (c.subAreaName || '').toLowerCase().includes(q) ||
+        (c.outletType || '').toLowerCase().includes(q)
+      );
+    });
+  }, [customers, isSuperAdmin, effectiveAreas, customerTableAreaFilter, customerTableSearch]);
+
   const filteredSubAreasForTab = useMemo(() => {
     if (!subAreaFilterParentId) return subAreas;
     return subAreas.filter((sa) => String(sa.areaId) === String(subAreaFilterParentId));
@@ -943,7 +1055,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const displayedEmployeeSummary = useMemo(() => {
     const raw = monitoring?.employeeSummary || [];
     const narrowedByAttr = Boolean(
-      filterStatus || filterReportType || filterTransactionType !== 'all'
+      filterStatus || filterReportType || filterRole || filterTransactionType !== 'all'
     );
     const filtered = narrowedByAttr
       ? raw.filter(
@@ -959,6 +1071,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     sortBy,
     filterStatus,
     filterReportType,
+    filterRole,
     filterTransactionType,
   ]);
 
@@ -1456,6 +1569,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       'Nama Karyawan',
       'Nomor HP',
       'Peran',
+      'Role Pembuat',
       'Kategori Karyawan',
       'Leader/SPV',
       'Wilayah / Area',
@@ -1541,6 +1655,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           r.userName,
           r.userPhone,
           r.userRole,
+          getRoleDisplayLabel(r.userRole),
           r.employeeCategory || 'Sales Representatif',
           r.leaderName || '-',
           r.areaName || '-',
@@ -1635,6 +1750,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           dr.userName || '-',
           dr.userPhone || '-',
           dr.userRole || 'Karyawan',
+          getRoleDisplayLabel(dr.userRole || 'Karyawan'),
           dr.employeeCategory || 'Sales Representatif',
           dr.leaderName || '-',
           dr.areaName || '-',
@@ -1729,6 +1845,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           sr.userName || '-',
           sr.userPhone || '-',
           sr.userRole || 'Karyawan',
+          getRoleDisplayLabel(sr.userRole || 'Karyawan'),
           sr.employeeCategory || 'Sales Representatif',
           sr.leaderName || '-',
           sr.areaName || '-',
@@ -1788,6 +1905,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           cr.userName || '-',
           cr.userPhone || '-',
           cr.userRole || 'Karyawan',
+          getRoleDisplayLabel(cr.userRole || 'Karyawan'),
           'Kolektor',
           cr.leaderName || '-',
           cr.areaName || '-',
@@ -1842,6 +1960,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ab.userName || '-',
           ab.userPhone || '-',
           ab.userRole || 'Karyawan',
+          getRoleDisplayLabel(ab.userRole || 'Karyawan'),
           ab.employeeCategory || 'Sales Representatif',
           ab.leaderName || '-',
           ab.areaName || '-',
@@ -2045,9 +2164,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           dateKey: s.dateKey,
           reportedAt: s.reportedAt,
           userName: s.userName || emp?.userName || '-',
-          employeeCategory: emp?.employeeCategory || '-',
+          userRole: s.userRole || emp?.userRole || '-',
+          employeeCategory: emp?.employeeCategory || s.employeeCategory || '-',
           areaName: s.areaName || emp?.areaName || '-',
-          subAreaName: emp?.subAreaName || '-',
+          subAreaName: s.subAreaName || emp?.subAreaName || '-',
           transactionType: txType,
           sourceLabel,
           clientName: s.clientName || '-',
@@ -2057,7 +2177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           packQty,
           weightGrams,
           totalAmount,
-          notes: '-',
+          notes: s.notes || '-',
         };
       });
 
@@ -2065,6 +2185,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const agg = perEmpTxAgg.get(e.userId);
         return {
           userName: e.userName,
+          userRole: e.userRole || '-',
           employeeCategory: e.employeeCategory || e.userRole,
           areaName: e.areaName || '-',
           subAreaName: e.subAreaName || '-',
@@ -2681,6 +2802,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // ==================== CUSTOMER & INVOICE CRUD ====================
+  useEffect(() => {
+    const onCustomersUpdated = () => {
+      void loadAdminMasterData();
+    };
+    window.addEventListener('pbs-customers-updated', onCustomersUpdated);
+    return () => {
+      window.removeEventListener('pbs-customers-updated', onCustomersUpdated);
+    };
+  }, [loadAdminMasterData]);
+
   const openAddCustomerModal = () => {
     setEditingCustomer(null);
     setCCode('');
@@ -2689,6 +2820,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCAddress('');
     setCAreaId(!isSuperAdmin && effectiveAreas.length === 1 ? String(effectiveAreas[0].id) : '');
     setCSubAreaId('');
+    setCOutletType('');
+    setCTerminDays('');
+    setCCreditLimit('');
     setCActive(true);
     setCustomerModalOpen(true);
   };
@@ -2701,16 +2835,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCAddress(c.address);
     setCAreaId(c.areaId ? String(c.areaId) : '');
     setCSubAreaId(c.subAreaId ? String(c.subAreaId) : '');
+    setCOutletType(c.outletType || '');
+    setCTerminDays(c.terminDays !== null && c.terminDays !== undefined ? String(c.terminDays) : '');
+    setCCreditLimit(c.creditLimit !== null && c.creditLimit !== undefined ? String(c.creditLimit) : '');
     setCActive(c.isActive);
     setCustomerModalOpen(true);
   };
 
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    const resolvedAreaId = cAreaId ? Number(cAreaId) : null;
+    if (!isSuperAdmin && effectiveAreas.length > 0 && !resolvedAreaId) {
+      setFeedback({ type: 'err', text: 'Area / wilayah customer wajib dipilih sesuai cakupan Anda.' });
+      return;
+    }
     setSavingCustomer(true);
     setFeedback(null);
-    const resolvedAreaId = cAreaId ? Number(cAreaId) : null;
     const resolvedSubAreaId = resolvedAreaId && cSubAreaId ? Number(cSubAreaId) : null;
+    const terminVal = cTerminDays.trim() !== '' ? Math.max(0, Math.round(Number(cTerminDays))) : null;
+    const creditVal = cCreditLimit.trim() !== '' ? Math.max(0, Math.round(Number(cCreditLimit))) : null;
     try {
       if (editingCustomer) {
         await apiFetch(`/api/customers/${editingCustomer.id}`, {
@@ -2722,6 +2865,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             address: cAddress,
             areaId: resolvedAreaId,
             subAreaId: resolvedSubAreaId,
+            outletType: cOutletType.trim(),
+            terminDays: terminVal,
+            creditLimit: creditVal,
             isActive: cActive,
           }),
         });
@@ -2736,12 +2882,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             address: cAddress,
             areaId: resolvedAreaId,
             subAreaId: resolvedSubAreaId,
+            outletType: cOutletType.trim(),
+            terminDays: terminVal,
+            creditLimit: creditVal,
           }),
         });
         setFeedback({ type: 'ok', text: `Customer ${cName} berhasil ditambahkan.` });
       }
       setCustomerModalOpen(false);
       await loadAdminMasterData();
+      window.dispatchEvent(new CustomEvent('pbs-customers-updated'));
     } catch (err: any) {
       setFeedback({ type: 'err', text: err.message || 'Gagal menyimpan customer.' });
     } finally {
@@ -3729,6 +3879,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               show: true,
             },
             { id: 'announcements', label: 'Pengumuman', icon: <Megaphone className="h-4 w-4 shrink-0" />, show: isSuperAdmin },
+            {
+              id: 'sales_rep_po',
+              label: 'PO & Penawaran',
+              icon: <ShoppingCart className="h-4 w-4 shrink-0" />,
+              show: currentUserRank >= 3 && !isSuperAdmin,
+            },
             { id: 'my_workspace', label: 'Absensi & Data Saya', icon: <Home className="h-4 w-4 shrink-0" />, show: !isSuperAdmin },
           ]
             .filter((tab) => tab.show)
@@ -4270,9 +4426,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="button"
                   onClick={() => {
                     setAbsenceApprovalFilter('pending');
+                    setShowAllMonitoringModules(false);
                     setCollapsedSections((prev) => ({ ...prev, absence: false }));
+                    setActiveMonitoringModule('absence');
                     window.setTimeout(() => {
-                      absenceSectionRef.current?.scrollIntoView({
+                      (absenceSectionRef.current || monitoringPanelAnchorRef.current)?.scrollIntoView({
                         behavior: 'smooth',
                         block: 'start',
                       });
@@ -4413,6 +4571,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               onResetNarrowingFilters={() =>
                 startFilterTransition(() => {
                   setFilterReportType('');
+                  setFilterRole('');
                   setFilterStatus('');
                 })
               }
@@ -4425,207 +4584,481 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           )}
 
-          {/* Unified Area & Store Recap Switcher */}
-          <div className="space-y-3 sm:space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-3.5 py-2.5 sm:px-4 shadow-xs">
-              <div className="inline-flex flex-wrap rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5 gap-0.5">
-                <button
-                  type="button"
-                  onClick={() => setRecapDisplayTab('both')}
-                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                    recapDisplayTab === 'both'
-                      ? 'bg-[#0f172a] dark:bg-orange-600 text-white'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
-                  }`}
-                >
-                  Area &amp; Toko
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRecapDisplayTab('area')}
-                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                    recapDisplayTab === 'area'
-                      ? 'bg-orange-600 text-white'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
-                  }`}
-                >
-                  Per Area ({monitoring?.areaSummary?.length ?? 0})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRecapDisplayTab('store')}
-                  className={`rounded-lg px-2.5 py-1 sm:px-3 sm:py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                    recapDisplayTab === 'store'
-                      ? 'bg-orange-600 text-white'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
-                  }`}
-                >
-                  Per Toko ({displayedStoreSummary.length})
-                </button>
-              </div>
-              <button
-                type="button"
-                onClick={toggleAllMonitoringSections}
-                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-orange-500 whitespace-nowrap shrink-0 transition cursor-pointer"
-              >
-                {allMonitoringSectionsCollapsed ? (
-                  <>
-                    <ChevronDown className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400" />
-                    <span>Buka Semua Bagian</span>
-                  </>
-                ) : (
-                  <>
-                    <ChevronUp className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-                    <span>Tutup Semua Bagian</span>
-                  </>
-                )}
-              </button>
-            </div>
+          {/* Colorful App-Style Tile Menu Grid for Recap & Monitoring */}
+          {(() => {
+            const pendingLeaderSpgCount = displayedLeaderSpgReports.filter(
+              (r) => r.asmReviewStatus === 'pending_review'
+            ).length;
+            const hasAnyModuleOpen = showAllMonitoringModules || activeMonitoringModule !== null;
+            const isModuleVisible = (key: MonitoringModuleKey) =>
+              showAllMonitoringModules || activeMonitoringModule === key;
 
-            {(recapDisplayTab === 'both' || recapDisplayTab === 'area') && (
-              <AreaRecapSection
-                areaSummary={monitoring?.areaSummary || []}
-                startDate={startDate}
-                endDate={endDate}
-                totalDays={monitoring?.periodDays ?? 1}
-                selectedAreaId={filterAreaId}
-                onSelectAreaId={(id) => {
-                  startFilterTransition(() => {
-                    setFilterAreaId(id);
-                    if (
-                      filterSubAreaId &&
-                      id &&
-                      !effectiveSubAreas.some(
-                        (sa) =>
-                          String(sa.id) === String(filterSubAreaId) &&
-                          String(sa.areaId) === String(id)
-                      )
-                    ) {
-                      setFilterSubAreaId('');
-                    }
-                  });
-                }}
-                subAreas={effectiveSubAreas}
-                selectedSubAreaId={filterSubAreaId}
-                onSelectSubAreaId={(id) => startFilterTransition(() => setFilterSubAreaId(id))}
-                transactionTypeFilter={filterTransactionType}
-                viewerRole={currentUser.role}
-                loading={loadingMonitoring}
-                collapsed={collapsedSections.area}
-                onToggleCollapse={() => toggleMonitoringSection('area')}
-                onOpenWaAreaReport={(areaIdForWa) => {
-                  setWaInitialRecapMode('area');
-                  setWaInitialAreaId(areaIdForWa || filterAreaId);
-                  setWaInitialSubAreaId(filterSubAreaId);
-                  setWaInitialStoreDetailMode('detail');
-                  setWaInitialStoreSearch('');
-                  setShowWaReportModal(true);
-                }}
-              />
-            )}
+            const monitoringTiles: Array<{
+              key: MonitoringModuleKey;
+              title: string;
+              subtitle: string;
+              countText: string;
+              icon: React.ReactNode;
+              iconClass: string;
+              badgeClass: string;
+              activeCardClass: string;
+              activeBadgeClass: string;
+              hasAlert?: boolean;
+            }> = [
+              {
+                key: 'area',
+                title: 'Rekap Per Area',
+                subtitle: 'Performa & target wilayah kerja',
+                countText: `${monitoring?.areaSummary?.length ?? 0} area`,
+                icon: <MapPin className="h-5 w-5" />,
+                iconClass:
+                  'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800',
+                badgeClass:
+                  'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 border-teal-200 dark:border-teal-800',
+                activeCardClass:
+                  'border-teal-500 ring-2 ring-teal-500/20 bg-teal-50/40 dark:bg-teal-950/20',
+                activeBadgeClass: 'bg-teal-600 text-white border-teal-600',
+              },
+              {
+                key: 'store',
+                title: 'Rekap Per Toko / Outlet',
+                subtitle: 'Omzet, qty & tagihan customer',
+                countText: `${displayedStoreSummary.length} toko`,
+                icon: <Store className="h-5 w-5" />,
+                iconClass:
+                  'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800',
+                badgeClass:
+                  'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 border-indigo-200 dark:border-indigo-800',
+                activeCardClass:
+                  'border-indigo-500 ring-2 ring-indigo-500/20 bg-indigo-50/40 dark:bg-indigo-950/20',
+                activeBadgeClass: 'bg-indigo-600 text-white border-indigo-600',
+              },
+              {
+                key: 'employee',
+                title: 'Omzet Per Karyawan',
+                subtitle: 'Aktivitas, Sell In/Out & tonase',
+                countText: `${displayedEmployeeSummary.length} org`,
+                icon: <Users className="h-5 w-5" />,
+                iconClass:
+                  'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+                badgeClass:
+                  'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800',
+                activeCardClass:
+                  'border-emerald-500 ring-2 ring-emerald-500/20 bg-emerald-50/40 dark:bg-emerald-950/20',
+                activeBadgeClass: 'bg-emerald-600 text-white border-emerald-600',
+              },
+              {
+                key: 'daily',
+                title: 'SPG/SPB, SMD & Event',
+                subtitle: 'Laporan harian & checklist outlet',
+                countText: `${displayedDailyReports.length} lap`,
+                icon: <ClipboardList className="h-5 w-5" />,
+                iconClass:
+                  'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+                badgeClass:
+                  'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800',
+                activeCardClass:
+                  'border-amber-500 ring-2 ring-amber-500/20 bg-amber-50/40 dark:bg-amber-950/20',
+                activeBadgeClass: 'bg-amber-600 text-white border-amber-600',
+              },
+              {
+                key: 'leaderSpg',
+                title: 'Leader SPG & Review ASM',
+                subtitle:
+                  pendingLeaderSpgCount > 0
+                    ? `${pendingLeaderSpgCount} menunggu review ASM`
+                    : 'Call plan, freezer & stok',
+                hasAlert: pendingLeaderSpgCount > 0,
+                countText: `${displayedLeaderSpgReports.length} lap`,
+                icon: <ShieldCheck className="h-5 w-5" />,
+                iconClass:
+                  'bg-orange-50 dark:bg-orange-950/50 text-orange-700 dark:text-orange-300 border-orange-200 dark:border-orange-800',
+                badgeClass:
+                  'bg-orange-50 dark:bg-orange-950/60 text-orange-800 dark:text-orange-200 border-orange-200 dark:border-orange-800',
+                activeCardClass:
+                  'border-orange-500 ring-2 ring-orange-500/20 bg-orange-50/40 dark:bg-orange-950/20',
+                activeBadgeClass: 'bg-orange-600 text-white border-orange-600',
+              },
+              {
+                key: 'salesRep',
+                title: 'Sales Rep (PO / NOO)',
+                subtitle: 'Penawaran, Purchase Order & NOO',
+                countText: `${displayedSalesRepReports.length} lap`,
+                icon: <ShoppingCart className="h-5 w-5" />,
+                iconClass:
+                  'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800',
+                badgeClass:
+                  'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200 border-blue-200 dark:border-blue-800',
+                activeCardClass:
+                  'border-blue-600 ring-2 ring-blue-600/20 bg-blue-50/40 dark:bg-blue-950/20',
+                activeBadgeClass: 'bg-blue-600 text-white border-blue-600',
+              },
+              {
+                key: 'collector',
+                title: 'Kolektor & Piutang',
+                subtitle: 'Penagihan faktur & janji bayar',
+                countText: `${displayedCollectionReports.length} kunj`,
+                icon: <CreditCard className="h-5 w-5" />,
+                iconClass:
+                  'bg-cyan-50 dark:bg-cyan-950/50 text-cyan-700 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800',
+                badgeClass:
+                  'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-200 border-cyan-200 dark:border-cyan-800',
+                activeCardClass:
+                  'border-cyan-500 ring-2 ring-cyan-500/20 bg-cyan-50/40 dark:bg-cyan-950/20',
+                activeBadgeClass: 'bg-cyan-600 text-white border-cyan-600',
+              },
+              {
+                key: 'absence',
+                title: 'Tidak Masuk Kerja',
+                subtitle:
+                  absenceApprovalCounts.pending > 0
+                    ? `${absenceApprovalCounts.pending} tunggu persetujuan`
+                    : 'Libur, Sakit, Izin & Cuti',
+                hasAlert: absenceApprovalCounts.pending > 0,
+                countText: `${displayedAbsenceReports.length} cat`,
+                icon: <CalendarOff className="h-5 w-5" />,
+                iconClass:
+                  'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+                badgeClass:
+                  'bg-rose-50 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800',
+                activeCardClass:
+                  'border-rose-500 ring-2 ring-rose-500/20 bg-rose-50/40 dark:bg-rose-950/20',
+                activeBadgeClass: 'bg-rose-600 text-white border-rose-600',
+              },
+            ];
 
-            {(recapDisplayTab === 'both' || recapDisplayTab === 'store') && (
-              <StoreRecapSection
-                storeSummary={displayedStoreSummary}
-                areas={effectiveAreas}
-                selectedAreaId={filterAreaId}
-                onSelectAreaId={(id) => {
-                  startFilterTransition(() => {
-                    setFilterAreaId(id);
-                    if (
-                      filterSubAreaId &&
-                      id &&
-                      !effectiveSubAreas.some(
-                        (sa) =>
-                          String(sa.id) === String(filterSubAreaId) &&
-                          String(sa.areaId) === String(id)
-                      )
-                    ) {
-                      setFilterSubAreaId('');
-                    }
-                  });
-                }}
-                subAreas={effectiveSubAreas}
-                selectedSubAreaId={filterSubAreaId}
-                onSelectSubAreaId={(id) => startFilterTransition(() => setFilterSubAreaId(id))}
-                storeSearch={storeSearch}
-                onStoreSearchChange={(val) => startFilterTransition(() => setStoreSearch(val))}
-                storeSortBy={storeSortBy}
-                onStoreSortByChange={(val) => startFilterTransition(() => setStoreSortBy(val))}
-                startDate={startDate}
-                endDate={endDate}
-                totalDays={monitoring?.periodDays ?? 1}
-                transactionTypeFilter={filterTransactionType}
-                viewerRole={currentUser.role}
-                loading={loadingMonitoring}
-                collapsed={collapsedSections.store}
-                onToggleCollapse={() => toggleMonitoringSection('store')}
-                onOpenWaStoreReport={(detailMode, storeQuery) => {
-                  setWaInitialRecapMode('store');
-                  setWaInitialAreaId(filterAreaId);
-                  setWaInitialSubAreaId(filterSubAreaId);
-                  setWaInitialStoreDetailMode(detailMode || 'detail');
-                  setWaInitialStoreSearch(storeQuery || '');
-                  setShowWaReportModal(true);
-                }}
-                onDownloadStoreCsv={handleDownloadStoreCsv}
-                onDownloadExcel={handleDownloadMonitoringExcel}
-              />
-            )}
-          </div>
+            const activeTileMeta = activeMonitoringModule
+              ? monitoringTiles.find((t) => t.key === activeMonitoringModule) || null
+              : null;
 
-          {/* Per-Employee Activity & Omzet Recap */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedSections.employee ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
-            }`}
-          >
-            <div className={`flex items-center justify-between gap-2 ${collapsedSections.employee ? '' : 'mb-3'}`}>
-              <button
-                type="button"
-                onClick={() => toggleMonitoringSection('employee')}
-                aria-expanded={!collapsedSections.employee}
-                className="flex flex-1 min-w-0 items-center justify-between gap-2 text-left group"
-              >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                    <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                      Ringkasan Aktivitas &amp; Omzet Per Karyawan
-                    </h2>
-                    <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                      · {displayedEmployeeSummary.length} karyawan
-                    </span>
+            return (
+              <div className="space-y-3 sm:space-y-4">
+                {/* Tile Grid Container */}
+                <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 shrink-0">
+                        <LayoutGrid className="h-4 w-4 text-orange-600 dark:text-amber-400" />
+                      </span>
+                      <div className="min-w-0">
+                        <h2 className="text-xs sm:text-sm font-extrabold text-slate-950 dark:text-white truncate">
+                          Menu Rekap &amp; Monitoring Lapangan
+                        </h2>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          Pilih salah satu ikon untuk membuka detail ·{' '}
+                          {showAllMonitoringModules
+                            ? 'Semua 8 modul terbuka'
+                            : activeTileMeta
+                            ? `Aktif: ${activeTileMeta.title}`
+                            : '8 modul tersedia'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {hasAnyModuleOpen && (
+                        <button
+                          type="button"
+                          onClick={closeAllMonitoringModules}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-rose-400 hover:text-rose-700 dark:hover:text-rose-300 whitespace-nowrap transition cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5 shrink-0" />
+                          <span>Tutup Semua</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={toggleOpenAllMonitoringModules}
+                        className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] sm:text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                          showAllMonitoringModules
+                            ? 'border-orange-600 bg-orange-600 text-white hover:bg-orange-700'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-orange-500'
+                        }`}
+                      >
+                        {showAllMonitoringModules ? (
+                          <>
+                            <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                            <span>Mode Ikon Ringkas</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
+                            <span>Buka Semua Bagian</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
-                  {!collapsedSections.employee && (
-                    <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
-                      Urutan aktif:{' '}
-                      <strong className="text-slate-900">{getMonitoringSortLabel(sortBy)}</strong>
-                    </p>
-                  )}
-                </div>
-                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                  <span>{collapsedSections.employee ? 'Buka' : 'Tutup'}</span>
-                  {collapsedSections.employee ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  )}
-                </span>
-              </button>
-              {!collapsedSections.employee && sortBy !== 'latest' && (
-                <button
-                  type="button"
-                  onClick={() => setSortBy('latest')}
-                  className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="h-3 w-3 text-orange-600" />
-                  <span className="hidden sm:inline">Reset Urutan</span>
-                  <span className="sm:hidden">Reset</span>
-                </button>
-              )}
-            </div>
 
-            {!collapsedSections.employee && (
+                  {/* 8 Colorful App-Style Tiles Grid (2 cols mobile, 3 cols tablet, 4 cols desktop) */}
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4 sm:gap-3">
+                    {monitoringTiles.map((tile) => {
+                      const isActive =
+                        !showAllMonitoringModules && activeMonitoringModule === tile.key;
+                      return (
+                        <button
+                          key={tile.key}
+                          type="button"
+                          onClick={() => openMonitoringModule(tile.key)}
+                          aria-pressed={isActive}
+                          className={`group flex flex-col justify-between rounded-2xl border p-3 sm:p-3.5 text-left transition-all duration-150 cursor-pointer min-h-[104px] ${
+                            isActive
+                              ? tile.activeCardClass
+                              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/80 dark:hover:bg-slate-900/60 shadow-2xs'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2 w-full">
+                            <span
+                              className={`flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-xl border transition-transform duration-150 group-hover:scale-105 shrink-0 ${tile.iconClass}`}
+                            >
+                              {tile.icon}
+                            </span>
+                            <span
+                              className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-extrabold tabular-nums whitespace-nowrap shrink-0 ${
+                                isActive ? tile.activeBadgeClass : tile.badgeClass
+                              }`}
+                            >
+                              {tile.countText}
+                            </span>
+                          </div>
+
+                          <div className="mt-2.5 min-w-0 w-full">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white leading-snug line-clamp-2">
+                                {tile.title}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center justify-between gap-1.5">
+                              <span
+                                className={`text-[10px] sm:text-[11px] truncate ${
+                                  tile.hasAlert
+                                    ? 'font-bold text-amber-700 dark:text-amber-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {tile.subtitle}
+                              </span>
+                              {isActive && (
+                                <span className="text-[10px] font-extrabold uppercase tracking-wide text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0">
+                                  Terbuka
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* Active Panel Anchor + Back/Close Bar */}
+                {hasAnyModuleOpen && (
+                  <div
+                    ref={monitoringPanelAnchorRef}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-900 dark:bg-slate-900 px-3.5 py-2.5 text-white shadow-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 text-xs sm:text-sm font-bold">
+                      {activeTileMeta ? (
+                        <>
+                          <span
+                            className={`flex h-7 w-7 items-center justify-center rounded-lg border shrink-0 ${activeTileMeta.iconClass}`}
+                          >
+                            {activeTileMeta.icon}
+                          </span>
+                          <span className="truncate">{activeTileMeta.title}</span>
+                          <span className="font-mono text-[11px] text-amber-300 tabular-nums whitespace-nowrap">
+                            · {activeTileMeta.countText}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <LayoutGrid className="h-4 w-4 text-amber-400 shrink-0" />
+                          <span className="truncate">Semua Bagian Rekap &amp; Monitoring (8 Modul)</span>
+                        </>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={closeAllMonitoringModules}
+                      className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-bold text-white hover:bg-slate-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                      <span>Tutup &amp; Kembali ke Menu</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* 1. Rekap Per Area / Wilayah Kerja */}
+                {isModuleVisible('area') && (
+                  <AreaRecapSection
+                    areaSummary={monitoring?.areaSummary || []}
+                    startDate={startDate}
+                    endDate={endDate}
+                    totalDays={monitoring?.periodDays ?? 1}
+                    selectedAreaId={filterAreaId}
+                    onSelectAreaId={(id) => {
+                      startFilterTransition(() => {
+                        setFilterAreaId(id);
+                        if (
+                          filterSubAreaId &&
+                          id &&
+                          !effectiveSubAreas.some(
+                            (sa) =>
+                              String(sa.id) === String(filterSubAreaId) &&
+                              String(sa.areaId) === String(id)
+                          )
+                        ) {
+                          setFilterSubAreaId('');
+                        }
+                      });
+                    }}
+                    subAreas={effectiveSubAreas}
+                    selectedSubAreaId={filterSubAreaId}
+                    onSelectSubAreaId={(id) => startFilterTransition(() => setFilterSubAreaId(id))}
+                    transactionTypeFilter={filterTransactionType}
+                    viewerRole={currentUser.role}
+                    loading={loadingMonitoring}
+                    collapsed={showAllMonitoringModules ? collapsedSections.area : false}
+                    onToggleCollapse={() =>
+                      showAllMonitoringModules
+                        ? toggleMonitoringSection('area')
+                        : setActiveMonitoringModule(null)
+                    }
+                    onOpenWaAreaReport={(areaIdForWa) => {
+                      setWaInitialRecapMode('area');
+                      setWaInitialAreaId(areaIdForWa || filterAreaId);
+                      setWaInitialSubAreaId(filterSubAreaId);
+                      setWaInitialStoreDetailMode('detail');
+                      setWaInitialStoreSearch('');
+                      setShowWaReportModal(true);
+                    }}
+                  />
+                )}
+
+                {/* 2. Rekap Per Toko / Customer / Outlet */}
+                {isModuleVisible('store') && (
+                  <StoreRecapSection
+                    storeSummary={displayedStoreSummary}
+                    areas={effectiveAreas}
+                    selectedAreaId={filterAreaId}
+                    onSelectAreaId={(id) => {
+                      startFilterTransition(() => {
+                        setFilterAreaId(id);
+                        if (
+                          filterSubAreaId &&
+                          id &&
+                          !effectiveSubAreas.some(
+                            (sa) =>
+                              String(sa.id) === String(filterSubAreaId) &&
+                              String(sa.areaId) === String(id)
+                          )
+                        ) {
+                          setFilterSubAreaId('');
+                        }
+                      });
+                    }}
+                    subAreas={effectiveSubAreas}
+                    selectedSubAreaId={filterSubAreaId}
+                    onSelectSubAreaId={(id) => startFilterTransition(() => setFilterSubAreaId(id))}
+                    storeSearch={storeSearch}
+                    onStoreSearchChange={(val) => startFilterTransition(() => setStoreSearch(val))}
+                    storeSortBy={storeSortBy}
+                    onStoreSortByChange={(val) => startFilterTransition(() => setStoreSortBy(val))}
+                    startDate={startDate}
+                    endDate={endDate}
+                    totalDays={monitoring?.periodDays ?? 1}
+                    transactionTypeFilter={filterTransactionType}
+                    viewerRole={currentUser.role}
+                    loading={loadingMonitoring}
+                    collapsed={showAllMonitoringModules ? collapsedSections.store : false}
+                    onToggleCollapse={() =>
+                      showAllMonitoringModules
+                        ? toggleMonitoringSection('store')
+                        : setActiveMonitoringModule(null)
+                    }
+                    onOpenWaStoreReport={(detailMode, storeQuery) => {
+                      setWaInitialRecapMode('store');
+                      setWaInitialAreaId(filterAreaId);
+                      setWaInitialSubAreaId(filterSubAreaId);
+                      setWaInitialStoreDetailMode(detailMode || 'detail');
+                      setWaInitialStoreSearch(storeQuery || '');
+                      setShowWaReportModal(true);
+                    }}
+                    onDownloadStoreCsv={handleDownloadStoreCsv}
+                    onDownloadExcel={handleDownloadMonitoringExcel}
+                  />
+                )}
+
+                {/* 3. Ringkasan Aktivitas & Omzet Per Karyawan */}
+                {isModuleVisible('employee') && (
+                  <section
+                    className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                      showAllMonitoringModules && collapsedSections.employee
+                        ? 'px-3.5 py-2.5 sm:px-5 sm:py-3'
+                        : 'p-3.5 sm:p-5'
+                    }`}
+                  >
+                    <div
+                      className={`flex items-center justify-between gap-2 ${
+                        showAllMonitoringModules && collapsedSections.employee ? '' : 'mb-3'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          showAllMonitoringModules
+                            ? toggleMonitoringSection('employee')
+                            : setActiveMonitoringModule(null)
+                        }
+                        aria-expanded={showAllMonitoringModules ? !collapsedSections.employee : true}
+                        className="flex flex-1 min-w-0 items-center justify-between gap-2 text-left group"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                              Ringkasan Aktivitas &amp; Omzet Per Karyawan
+                            </h2>
+                            <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                              · {displayedEmployeeSummary.length} karyawan
+                            </span>
+                          </div>
+                          {(!showAllMonitoringModules || !collapsedSections.employee) && (
+                            <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                              Urutan aktif:{' '}
+                              <strong className="text-slate-900">{getMonitoringSortLabel(sortBy)}</strong>
+                            </p>
+                          )}
+                        </div>
+                        <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                          <span>
+                            {!showAllMonitoringModules
+                              ? 'Tutup'
+                              : collapsedSections.employee
+                              ? 'Buka'
+                              : 'Tutup'}
+                          </span>
+                          {showAllMonitoringModules && collapsedSections.employee ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                      </button>
+                      {(!showAllMonitoringModules || !collapsedSections.employee) &&
+                        sortBy !== 'latest' && (
+                          <button
+                            type="button"
+                            onClick={() => setSortBy('latest')}
+                            className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                          >
+                            <RotateCcw className="h-3 w-3 text-orange-600" />
+                            <span className="hidden sm:inline">Reset Urutan</span>
+                            <span className="sm:hidden">Reset</span>
+                          </button>
+                        )}
+                    </div>
+
+                    {(!showAllMonitoringModules || !collapsedSections.employee) && (
             <div className="overflow-x-auto max-h-[380px] overflow-y-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="sticky top-0 z-10 bg-slate-900 text-white whitespace-nowrap">
@@ -4670,6 +5103,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700 whitespace-nowrap">
                               {emp.employeeCategory}
                             </span>
+                            {getRoleRank(emp.userRole) >= 2 && (
+                              <span className="rounded border border-purple-300 bg-purple-50 px-1.5 py-0.5 font-extrabold text-purple-800 whitespace-nowrap">
+                                {getRoleShortBadge(emp.userRole)}
+                              </span>
+                            )}
                             {emp.areaName && (
                               <span className="rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 font-bold text-blue-900 whitespace-nowrap">
                                 {emp.areaName}
@@ -4719,47 +5157,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
             )}
           </section>
-
-          {/* Structured Daily Reports Monitoring Table */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedSections.daily ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleMonitoringSection('daily')}
-              aria-expanded={!collapsedSections.daily}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedSections.daily ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                    Monitoring Laporan Harian (SPG/SPB / SMD / Event)
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                    · {displayedDailyReports.length} laporan
-                  </span>
-                </div>
-                {!collapsedSections.daily && (
-                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
-                    Laporan terstruktur sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
-                  </p>
                 )}
-              </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedSections.daily ? 'Buka' : 'Tutup'}</span>
-                {collapsedSections.daily ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
 
-            {!collapsedSections.daily && (
+                {/* 4. Monitoring Laporan Harian SPG/SPB, SMD & Event */}
+                {isModuleVisible('daily') && (
+                  <section
+                    className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                      showAllMonitoringModules && collapsedSections.daily
+                        ? 'px-3.5 py-2.5 sm:px-5 sm:py-3'
+                        : 'p-3.5 sm:p-5'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        showAllMonitoringModules
+                          ? toggleMonitoringSection('daily')
+                          : setActiveMonitoringModule(null)
+                      }
+                      aria-expanded={showAllMonitoringModules ? !collapsedSections.daily : true}
+                      className={`flex w-full items-center justify-between gap-2 text-left group ${
+                        showAllMonitoringModules && collapsedSections.daily ? '' : 'mb-3'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                            Monitoring Laporan Harian (SPG/SPB / SMD / Event)
+                          </h2>
+                          <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                            · {displayedDailyReports.length} laporan
+                          </span>
+                        </div>
+                        {(!showAllMonitoringModules || !collapsedSections.daily) && (
+                          <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                            Laporan terstruktur sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                          </p>
+                        )}
+                      </div>
+                      <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                        <span>
+                          {!showAllMonitoringModules
+                            ? 'Tutup'
+                            : collapsedSections.daily
+                            ? 'Buka'
+                            : 'Tutup'}
+                        </span>
+                        {showAllMonitoringModules && collapsedSections.daily ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {(!showAllMonitoringModules || !collapsedSections.daily) && (
             <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
@@ -5081,78 +5533,92 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </>
             )}
           </section>
-
-          {/* Leader SPG Daily Reports & ASM Review */}
-          <section
-            className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs ${
-              collapsedSections.leaderSpg ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleMonitoringSection('leaderSpg')}
-              aria-expanded={!collapsedSections.leaderSpg}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedSections.leaderSpg ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white group-hover:text-orange-700 transition">
-                    Monitoring Laporan Harian Leader SPG &amp; Review ASM
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                    · {displayedLeaderSpgReports.length} laporan
-                  </span>
-                  {(() => {
-                    const pendingCount = displayedLeaderSpgReports.filter(
-                      (r) => r.asmReviewStatus === 'pending_review'
-                    ).length;
-                    let fIssues = 0;
-                    let sIssues = 0;
-                    for (const rep of displayedLeaderSpgReports) {
-                      const c = countReportCriticalIssues(rep);
-                      fIssues += c.freezerIssues;
-                      sIssues += c.stockIssues;
-                    }
-                    return (
-                      <>
-                        {pendingCount > 0 && (
-                          <span className="font-mono text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                            · {pendingCount} menunggu review
-                          </span>
-                        )}
-                        {fIssues > 0 && (
-                          <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
-                            · {fIssues} kendala freezer
-                          </span>
-                        )}
-                        {sIssues > 0 && (
-                          <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
-                            · {sIssues} stok kritis
-                          </span>
-                        )}
-                      </>
-                    );
-                  })()}
-                </div>
-                {!collapsedSections.leaderSpg && (
-                  <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                    Call plan, penjadwalan multi-toko SPG, penilaian 3 aspek, cek freezer/banner/stok, dan persetujuan ASM.
-                  </p>
                 )}
-              </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedSections.leaderSpg ? 'Buka' : 'Tutup'}</span>
-                {collapsedSections.leaderSpg ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
 
-            {!collapsedSections.leaderSpg && (
+                {/* 5. Monitoring Laporan Harian Leader SPG & Review ASM */}
+                {isModuleVisible('leaderSpg') && (
+                  <section
+                    className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs ${
+                      showAllMonitoringModules && collapsedSections.leaderSpg
+                        ? 'px-3.5 py-2.5 sm:px-5 sm:py-3'
+                        : 'p-3.5 sm:p-5'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        showAllMonitoringModules
+                          ? toggleMonitoringSection('leaderSpg')
+                          : setActiveMonitoringModule(null)
+                      }
+                      aria-expanded={showAllMonitoringModules ? !collapsedSections.leaderSpg : true}
+                      className={`flex w-full items-center justify-between gap-2 text-left group ${
+                        showAllMonitoringModules && collapsedSections.leaderSpg ? '' : 'mb-3'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white group-hover:text-orange-700 transition">
+                            Monitoring Laporan Harian Leader SPG &amp; Review ASM
+                          </h2>
+                          <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                            · {displayedLeaderSpgReports.length} laporan
+                          </span>
+                          {(() => {
+                            const pendingCount = displayedLeaderSpgReports.filter(
+                              (r) => r.asmReviewStatus === 'pending_review'
+                            ).length;
+                            let fIssues = 0;
+                            let sIssues = 0;
+                            for (const rep of displayedLeaderSpgReports) {
+                              const c = countReportCriticalIssues(rep);
+                              fIssues += c.freezerIssues;
+                              sIssues += c.stockIssues;
+                            }
+                            return (
+                              <>
+                                {pendingCount > 0 && (
+                                  <span className="font-mono text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                                    · {pendingCount} menunggu review
+                                  </span>
+                                )}
+                                {fIssues > 0 && (
+                                  <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
+                                    · {fIssues} kendala freezer
+                                  </span>
+                                )}
+                                {sIssues > 0 && (
+                                  <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
+                                    · {sIssues} stok kritis
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </div>
+                        {(!showAllMonitoringModules || !collapsedSections.leaderSpg) && (
+                          <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                            Call plan, penjadwalan multi-toko SPG, penilaian 3 aspek, cek freezer/banner/stok, dan persetujuan ASM.
+                          </p>
+                        )}
+                      </div>
+                      <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                        <span>
+                          {!showAllMonitoringModules
+                            ? 'Tutup'
+                            : collapsedSections.leaderSpg
+                            ? 'Buka'
+                            : 'Tutup'}
+                        </span>
+                        {showAllMonitoringModules && collapsedSections.leaderSpg ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {(!showAllMonitoringModules || !collapsedSections.leaderSpg) && (
               displayedLeaderSpgReports.length === 0 ? (
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-5 text-center text-xs text-slate-500 dark:text-slate-400">
                   Belum ada Laporan Harian Leader SPG pada rentang tanggal dan filter aktif.
@@ -5186,47 +5652,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )
             )}
           </section>
-
-          {/* Sales Representatif Monitoring Table */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedSections.salesRep ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleMonitoringSection('salesRep')}
-              aria-expanded={!collapsedSections.salesRep}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedSections.salesRep ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                    Monitoring Sales Representatif (Penawaran / PO / NOO)
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                    · {displayedSalesRepReports.length} laporan
-                  </span>
-                </div>
-                {!collapsedSections.salesRep && (
-                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
-                    Penawaran Produk, Purchase Order, &amp; Outlet Baru (NOO) · {getMonitoringSortLabel(sortBy)}.
-                  </p>
                 )}
-              </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedSections.salesRep ? 'Buka' : 'Tutup'}</span>
-                {collapsedSections.salesRep ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
 
-            {!collapsedSections.salesRep && (
+                {/* 6. Monitoring Sales Representatif - Penawaran / PO / NOO */}
+                {isModuleVisible('salesRep') && (
+                  <section
+                    className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                      showAllMonitoringModules && collapsedSections.salesRep
+                        ? 'px-3.5 py-2.5 sm:px-5 sm:py-3'
+                        : 'p-3.5 sm:p-5'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        showAllMonitoringModules
+                          ? toggleMonitoringSection('salesRep')
+                          : setActiveMonitoringModule(null)
+                      }
+                      aria-expanded={showAllMonitoringModules ? !collapsedSections.salesRep : true}
+                      className={`flex w-full items-center justify-between gap-2 text-left group ${
+                        showAllMonitoringModules && collapsedSections.salesRep ? '' : 'mb-3'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                            Monitoring Sales Representatif (Penawaran / PO / NOO)
+                          </h2>
+                          <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                            · {displayedSalesRepReports.length} laporan
+                          </span>
+                        </div>
+                        {(!showAllMonitoringModules || !collapsedSections.salesRep) && (
+                          <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                            Penawaran Produk, Purchase Order, &amp; Outlet Baru (NOO) · {getMonitoringSortLabel(sortBy)}.
+                          </p>
+                        )}
+                      </div>
+                      <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                        <span>
+                          {!showAllMonitoringModules
+                            ? 'Tutup'
+                            : collapsedSections.salesRep
+                            ? 'Buka'
+                            : 'Tutup'}
+                        </span>
+                        {showAllMonitoringModules && collapsedSections.salesRep ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {(!showAllMonitoringModules || !collapsedSections.salesRep) && (
             <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
@@ -5275,6 +5755,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {sr.subType === 'po' && (
                               <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
                                 SELL IN
+                              </span>
+                            )}
+                            {getManagementCreatorBadgeLabel(sr.userRole) && (
+                              <span className="rounded border border-purple-300 bg-purple-50 px-1.5 py-0.5 text-[10px] font-extrabold text-purple-800 whitespace-nowrap shrink-0">
+                                {getManagementCreatorBadgeLabel(sr.userRole)}
                               </span>
                             )}
                           </div>
@@ -5624,47 +6109,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </>
             )}
           </section>
-
-          {/* Collector Monitoring Table */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedSections.collector ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleMonitoringSection('collector')}
-              aria-expanded={!collapsedSections.collector}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedSections.collector ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                    Monitoring Laporan Kolektor (Penagihan Piutang)
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                    · {displayedCollectionReports.length} kunjungan
-                  </span>
-                </div>
-                {!collapsedSections.collector && (
-                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
-                    Kunjungan penagihan sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
-                  </p>
                 )}
-              </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedSections.collector ? 'Buka' : 'Tutup'}</span>
-                {collapsedSections.collector ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
 
-            {!collapsedSections.collector && (
+                {/* 7. Monitoring Laporan Kolektor - Penagihan Piutang */}
+                {isModuleVisible('collector') && (
+                  <section
+                    className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                      showAllMonitoringModules && collapsedSections.collector
+                        ? 'px-3.5 py-2.5 sm:px-5 sm:py-3'
+                        : 'p-3.5 sm:p-5'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        showAllMonitoringModules
+                          ? toggleMonitoringSection('collector')
+                          : setActiveMonitoringModule(null)
+                      }
+                      aria-expanded={showAllMonitoringModules ? !collapsedSections.collector : true}
+                      className={`flex w-full items-center justify-between gap-2 text-left group ${
+                        showAllMonitoringModules && collapsedSections.collector ? '' : 'mb-3'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                            Monitoring Laporan Kolektor (Penagihan Piutang)
+                          </h2>
+                          <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                            · {displayedCollectionReports.length} kunjungan
+                          </span>
+                        </div>
+                        {(!showAllMonitoringModules || !collapsedSections.collector) && (
+                          <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                            Kunjungan penagihan sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                          </p>
+                        )}
+                      </div>
+                      <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                        <span>
+                          {!showAllMonitoringModules
+                            ? 'Tutup'
+                            : collapsedSections.collector
+                            ? 'Buka'
+                            : 'Tutup'}
+                        </span>
+                        {showAllMonitoringModules && collapsedSections.collector ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {(!showAllMonitoringModules || !collapsedSections.collector) && (
             <>
             <div className="overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
@@ -5927,54 +6426,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </>
             )}
           </section>
-
-          {/* Absence (Libur / Sakit / Izin / Cuti) Monitoring Table */}
-          <section
-            ref={absenceSectionRef}
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedSections.absence ? 'px-3.5 py-2.5 sm:px-5 sm:py-3' : 'p-3.5 sm:p-5'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleMonitoringSection('absence')}
-              aria-expanded={!collapsedSections.absence}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedSections.absence ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                    Monitoring Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                    · {displayedAbsenceReports.length} catatan
-                  </span>
-                  {absenceApprovalCounts.pending > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/60 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-extrabold text-amber-900 dark:text-amber-200 whitespace-nowrap">
-                      <Clock className="h-3 w-3 shrink-0" />
-                      <span>{absenceApprovalCounts.pending} menunggu persetujuan</span>
-                    </span>
-                  )}
-                </div>
-                {!collapsedSections.absence && (
-                  <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
-                    Catatan tidak masuk kerja &amp; persetujuan Sakit/Izin sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
-                  </p>
                 )}
-              </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedSections.absence ? 'Buka' : 'Tutup'}</span>
-                {collapsedSections.absence ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
 
-            {!collapsedSections.absence && (
+                {/* 8. Monitoring Tidak Masuk Kerja - Libur / Sakit / Izin / Cuti */}
+                {isModuleVisible('absence') && (
+                  <section
+                    ref={absenceSectionRef}
+                    className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
+                      showAllMonitoringModules && collapsedSections.absence
+                        ? 'px-3.5 py-2.5 sm:px-5 sm:py-3'
+                        : 'p-3.5 sm:p-5'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        showAllMonitoringModules
+                          ? toggleMonitoringSection('absence')
+                          : setActiveMonitoringModule(null)
+                      }
+                      aria-expanded={showAllMonitoringModules ? !collapsedSections.absence : true}
+                      className={`flex w-full items-center justify-between gap-2 text-left group ${
+                        showAllMonitoringModules && collapsedSections.absence ? '' : 'mb-3'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
+                            Monitoring Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
+                          </h2>
+                          <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
+                            · {displayedAbsenceReports.length} catatan
+                          </span>
+                          {absenceApprovalCounts.pending > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/60 bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-extrabold text-amber-900 dark:text-amber-200 whitespace-nowrap">
+                              <Clock className="h-3 w-3 shrink-0" />
+                              <span>{absenceApprovalCounts.pending} menunggu persetujuan</span>
+                            </span>
+                          )}
+                        </div>
+                        {(!showAllMonitoringModules || !collapsedSections.absence) && (
+                          <p className="text-[11px] sm:text-xs text-slate-600 mt-0.5">
+                            Catatan tidak masuk kerja &amp; persetujuan Sakit/Izin sesuai filter aktif · {getMonitoringSortLabel(sortBy)}.
+                          </p>
+                        )}
+                      </div>
+                      <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
+                        <span>
+                          {!showAllMonitoringModules
+                            ? 'Tutup'
+                            : collapsedSections.absence
+                            ? 'Buka'
+                            : 'Tutup'}
+                        </span>
+                        {showAllMonitoringModules && collapsedSections.absence ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {(!showAllMonitoringModules || !collapsedSections.absence) && (
             <>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -6301,6 +6814,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </>
             )}
           </section>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Filter & Export / Purge Bar (Bottom) */}
           <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
@@ -6334,6 +6851,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span className="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
                     Sesuaikan rentang tanggal, wilayah, peran, atau ekspor laporan
                   </span>
+                )}
+                {activeMonitoringFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      startFilterTransition(() => {
+                        setFilterAreaId('');
+                        setFilterSubAreaId('');
+                        setFilterLeaderId('');
+                        setFilterUserId('');
+                        setFilterStatus('');
+                        setFilterReportType('');
+                        setFilterRole('');
+                        setFilterTransactionType('all');
+                        setSortBy('latest');
+                      })
+                    }
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3 shrink-0" />
+                    <span>Reset</span>
+                  </button>
                 )}
                 <button
                   type="button"
@@ -6605,6 +7144,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {opt.label}
                     </option>
                   ))}
+                </select>
+              </div>
+
+              {/* Peran / Role Pembuat */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Peran / Role Pembuat
+                </label>
+                <select
+                  value={filterRole}
+                  onChange={(e) => startFilterTransition(() => setFilterRole(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Role</option>
+                  <option value="Karyawan">Sales / Tim Lapangan</option>
+                  <option value="Leader/SPV">SPV / Leader</option>
+                  <option value="Leader SPG">Leader SPG</option>
+                  <option value="Area Sales Manager">ASM (Area Sales Manager)</option>
+                  <option value="Regional Sales Manager">RSM (Regional Sales Manager)</option>
+                  <option value="Nasional Sales Manager">NSM (National Sales Manager)</option>
                 </select>
               </div>
             </div>
@@ -7908,20 +8467,74 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Master Customer / Toko (Kolektor &amp; Sales Rep)
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-600">
-                  Daftar customer yang muncul di kunjungan penagihan Kolektor (sesuai wilayah) dan form PO Sales Representatif (lintas wilayah).
+                  Daftar customer resmi yang muncul di kunjungan penagihan Kolektor dan wajib dipilih saat pembuatan PO Sales Representatif.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={openAddCustomerModal}
-                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-orange-600 px-4 py-2 text-xs sm:text-sm font-extrabold text-white hover:bg-orange-700"
-              >
-                <Plus className="h-4 w-4" />
-                <span>+ Tambah Customer</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const filename = downloadCustomerImportTemplate({
+                      areas: effectiveAreas,
+                      subAreas: effectiveSubAreas,
+                    });
+                    setFeedback({
+                      type: 'ok',
+                      text: `Template Excel "${filename}" berhasil diunduh.`,
+                    });
+                  }}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs sm:text-sm font-bold text-emerald-900 hover:bg-emerald-100 transition whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-4 w-4 shrink-0" />
+                  <span>Download Template Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCustomerImportModalOpen(true)}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-bold text-slate-900 hover:bg-slate-100 transition whitespace-nowrap shrink-0"
+                >
+                  <Upload className="h-4 w-4 text-orange-600 shrink-0" />
+                  <span>Upload Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openAddCustomerModal}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-orange-600 px-4 py-2 text-xs sm:text-sm font-extrabold text-white hover:bg-orange-700 transition whitespace-nowrap shrink-0"
+                >
+                  <Plus className="h-4 w-4 shrink-0" />
+                  <span>+ Tambah Customer</span>
+                </button>
+              </div>
             </div>
 
-            <div className="mt-4 overflow-x-auto rounded-xl border border-slate-200">
+            <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={customerTableSearch}
+                  onChange={(e) => setCustomerTableSearch(e.target.value)}
+                  placeholder="Cari kode, nama customer, HP, alamat, atau tipe outlet..."
+                  className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white pl-9 pr-3 text-xs sm:text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+                />
+              </div>
+              {effectiveAreas.length > 0 && (
+                <select
+                  value={customerTableAreaFilter}
+                  onChange={(e) => setCustomerTableAreaFilter(e.target.value)}
+                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-900 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Area ({filteredMasterCustomers.length})</option>
+                  {effectiveAreas.map((a) => (
+                    <option key={a.id} value={String(a.id)}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
                   <tr>
@@ -7934,14 +8547,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
-                  {customers.length === 0 ? (
+                  {filteredMasterCustomers.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-7 text-center text-slate-500">
-                        Belum ada data customer. Klik "+ Tambah Customer" untuk membuat data baru.
+                        {customers.length === 0
+                          ? 'Belum ada data customer. Klik "+ Tambah Customer" atau "Upload Excel" untuk menambahkan data.'
+                          : 'Tidak ada customer yang cocok dengan filter pencarian.'}
                       </td>
                     </tr>
                   ) : (
-                    customers.map((c) => (
+                    filteredMasterCustomers.map((c) => (
                       <tr key={c.id} className="hover:bg-slate-50">
                         <td className="px-4 py-3 font-mono font-bold text-slate-950">{c.code}</td>
                         <td className="px-4 py-3">
@@ -7953,17 +8568,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               className="font-bold text-left"
                             />
                           </div>
-                          {(c.areaName || c.subAreaName) && (
-                            <div className="mt-1 flex flex-wrap items-center gap-1">
-                              {c.areaName && (
-                                <span className="inline-block rounded-md border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-blue-900">
-                                  {c.areaName}
-                                </span>
-                              )}
+                          {(c.areaName || c.subAreaName || c.outletType) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
+                              {c.areaName && <span className="font-semibold text-blue-900">{c.areaName}</span>}
                               {c.subAreaName && (
-                                <span className="inline-block rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
-                                  {c.subAreaName}
-                                </span>
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-semibold text-indigo-900">{c.subAreaName}</span>
+                                </>
+                              )}
+                              {c.outletType && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span>{c.outletType}</span>
+                                </>
                               )}
                             </div>
                           )}
@@ -7971,6 +8589,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <td className="px-4 py-3 text-xs text-slate-600">
                           <div className="font-mono">{c.phone || '-'}</div>
                           <div>{c.address || '-'}</div>
+                          {(c.terminDays !== null && c.terminDays !== undefined) ||
+                          (c.creditLimit !== null && c.creditLimit !== undefined) ? (
+                            <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                              {c.terminDays !== null && c.terminDays !== undefined
+                                ? `TOP ${c.terminDays} hari`
+                                : ''}
+                              {c.terminDays !== null &&
+                              c.terminDays !== undefined &&
+                              c.creditLimit !== null &&
+                              c.creditLimit !== undefined
+                                ? ' · '
+                                : ''}
+                              {c.creditLimit !== null && c.creditLimit !== undefined
+                                ? `Limit ${formatRupiah(c.creditLimit)}`
+                                : ''}
+                            </div>
+                          ) : null}
                         </td>
                         <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
                           <div className="font-bold text-slate-900">{c.unpaidCount || 0} faktur</div>
@@ -9032,6 +9667,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         />
       )}
 
+      {/* ==================== TAB: PO & PENAWARAN MANAJEMEN (ASM / RSM / NSM) ==================== */}
+      {activeTab === 'sales_rep_po' && currentUserRank >= 3 && !isSuperAdmin && (
+        <SalesRepPanel
+          user={currentUser}
+          products={products}
+          todayData={myTodayForSales}
+          gpsPosition={gpsForSales.position}
+          refreshPosition={gpsForSales.refreshPosition}
+          isOnline={offlineForSales.isOnline}
+          enqueueOffline={offlineForSales.enqueue}
+          onSubmitted={async () => {
+            await Promise.all([loadMyTodayForSales(), loadMonitoring({ silent: true })]);
+          }}
+          onFeedback={setFeedback}
+          onOpenPhoto={onOpenPhoto}
+        />
+      )}
+
       {/* ==================== TAB 6: ABSENSI & DATA SAYA (ASM / RSM / NSM) ==================== */}
       {activeTab === 'my_workspace' && !isSuperAdmin && (
         <FieldWorkspace
@@ -9820,8 +10473,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-900">Area / Wilayah</label>
+                  <label className="block text-xs font-bold text-slate-900">
+                    Area / Wilayah {!isSuperAdmin && effectiveAreas.length > 0 ? '*' : ''}
+                  </label>
                   <select
+                    required={!isSuperAdmin && effectiveAreas.length > 0}
                     value={cAreaId}
                     onChange={(e) => {
                       setCAreaId(e.target.value);
@@ -9863,6 +10519,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     ))}
                   </select>
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Tipe Outlet</label>
+                    <input
+                      type="text"
+                      list="admin-customer-outlet-types"
+                      value={cOutletType}
+                      onChange={(e) => setCOutletType(e.target.value)}
+                      placeholder="Grosir / Retail"
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-xs sm:text-sm"
+                    />
+                    <datalist id="admin-customer-outlet-types">
+                      {CUSTOMER_OUTLET_TYPES.map((t) => (
+                        <option key={t} value={t} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Termin (Hari)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      value={cTerminDays}
+                      onChange={(e) => setCTerminDays(e.target.value)}
+                      placeholder="14"
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-xs sm:text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Limit Kredit (Rp)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={cCreditLimit}
+                      onChange={(e) => setCCreditLimit(e.target.value)}
+                      placeholder="25000000"
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono text-xs sm:text-sm tabular-nums"
+                    />
+                  </div>
+                </div>
                 {editingCustomer && (
                   <label className="flex items-center gap-2 text-sm font-bold text-slate-800">
                     <input
@@ -9896,6 +10593,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
+
+      <CustomerImportModal
+        isOpen={customerImportModalOpen}
+        onClose={() => setCustomerImportModalOpen(false)}
+        existingCustomers={customers}
+        allowedAreas={effectiveAreas}
+        allowedSubAreas={effectiveSubAreas}
+        allAreas={areas}
+        allSubAreas={subAreas}
+        isSuperAdmin={isSuperAdmin}
+        onImportSuccess={async ({ createdCount, updatedCount, skippedCount }) => {
+          await loadAdminMasterData();
+          window.dispatchEvent(new CustomEvent('pbs-customers-updated'));
+          setFeedback({
+            type: 'ok',
+            text: `Import Excel selesai: ${createdCount} customer baru ditambahkan, ${updatedCount} diperbarui${
+              skippedCount > 0 ? `, ${skippedCount} duplikat dilewati` : ''
+            }.`,
+          });
+        }}
+      />
 
       {/* ==================== MODAL: TAMBAH / EDIT INVOICE ==================== */}
       {invoiceModalOpen && (

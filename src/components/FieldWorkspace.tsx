@@ -40,6 +40,8 @@ import {
   DateRangePreset,
   EmployeeCategory,
   EmployeeTasksResponse,
+  getManagementCreatorBadgeLabel,
+  getRoleDisplayLabel,
   getRoleRank,
   LeaderEmployeeTarget,
   LeaderTeamMember,
@@ -126,9 +128,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
 }) => {
   const isLeader = getRoleRank(user.role) >= 2;
   const [activeTab, setActiveTab] = useState<FieldTab>('home');
-  const [leaderPreviewCategory, setLeaderPreviewCategory] = useState<EmployeeCategory>(
-    () => (user.role === 'Leader SPG' ? 'Leader SPG' : user.employeeCategory || 'Leader/SPV')
-  );
+  const [leaderPreviewCategory, setLeaderPreviewCategory] = useState<EmployeeCategory>(() => {
+    if (getRoleRank(user.role) >= 3) return 'Sales Representatif';
+    if (user.role === 'Leader SPG' || user.role === 'Leader/SPV') {
+      return user.employeeCategory === 'Sales Representatif'
+        ? 'Sales Representatif'
+        : 'Leader SPG';
+    }
+    return user.employeeCategory || 'Leader/SPV';
+  });
 
   const isPersonalTargetOnly =
     getRoleRank(user.role) < 2 &&
@@ -1761,25 +1769,31 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             <div className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="text-xs font-extrabold text-slate-950 dark:text-white">
-                  Mode Formulir {user.role === 'Leader SPG' ? 'Leader SPG' : 'Leader / SPV'}
+                  Mode Formulir {getRoleDisplayLabel(user.role)}
                 </div>
                 <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Pilih form laporan sesuai kategori tugas atau pendampingan tim Anda hari ini.
+                  Pilih form laporan sesuai tugas, pembuatan PO / Penawaran, atau pendampingan tim hari ini.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(['Leader SPG', 'SPG/SPB'] as EmployeeCategory[]).map((cat) => (
+              <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1">
+                {(
+                  [
+                    { value: 'Leader SPG' as EmployeeCategory, label: 'Leader SPG' },
+                    { value: 'SPG/SPB' as EmployeeCategory, label: 'SPG/SPB' },
+                    { value: 'Sales Representatif' as EmployeeCategory, label: 'PO / Penawaran' },
+                  ]
+                ).map((opt) => (
                   <button
-                    key={cat}
+                    key={opt.value}
                     type="button"
-                    onClick={() => setLeaderPreviewCategory(cat)}
-                    className={`rounded-lg border px-4 py-1.5 text-xs font-bold transition ${
-                      leaderPreviewCategory === cat
-                        ? 'border-orange-600 bg-orange-600 text-white shadow-xs'
-                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:border-orange-400'
+                    onClick={() => setLeaderPreviewCategory(opt.value)}
+                    className={`rounded-lg px-3.5 py-1.5 text-xs transition-all whitespace-nowrap ${
+                      leaderPreviewCategory === opt.value
+                        ? 'bg-white text-slate-900 shadow-sm font-semibold'
+                        : 'text-slate-600 hover:text-slate-900 font-medium'
                     }`}
                   >
-                    {cat}
+                    {opt.label}
                   </button>
                 ))}
               </div>
@@ -2728,6 +2742,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                 {sr.subType === 'po' && (
                                   <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-blue-300 bg-blue-50 text-blue-900">
                                     SELL IN
+                                  </span>
+                                )}
+                                {getManagementCreatorBadgeLabel(sr.userRole || m.role) && (
+                                  <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold whitespace-nowrap shrink-0 border border-indigo-300 bg-indigo-50 text-indigo-900">
+                                    {getManagementCreatorBadgeLabel(sr.userRole || m.role)}
                                   </span>
                                 )}
                               </div>
@@ -3719,6 +3738,11 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                                 <span aria-hidden="true" className="text-slate-300">·</span>
                                 <span className="font-extrabold text-blue-800">Sell In</span>
                               </>
+                            )}
+                            {getManagementCreatorBadgeLabel(sr.userRole || user.role) && (
+                              <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold whitespace-nowrap shrink-0 border border-indigo-300 bg-indigo-50 text-indigo-900">
+                                {getManagementCreatorBadgeLabel(sr.userRole || user.role)}
+                              </span>
                             )}
                             {sr.subType === 'po' && sr.customerAreaName && (
                               <>

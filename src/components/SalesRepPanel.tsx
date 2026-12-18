@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   Check,
   ClipboardCopy,
@@ -10,16 +11,22 @@ import {
   Plus,
   Search,
   Send,
+  ShieldCheck,
   ShoppingCart,
   Store,
   Tag,
   Trash2,
+  UserPlus,
   X,
 } from 'lucide-react';
+import { CUSTOMER_OUTLET_TYPES, normalizeCustomerPhone } from '../services/customerExcel';
 import { GpsPosition } from '../hooks/useGeolocation';
 import { QueuedAction } from '../hooks/useOfflineQueue';
 import {
+  Area,
   Customer,
+  getManagementCreatorBadgeLabel,
+  getRoleDisplayLabel,
   getRoleRank,
   LightboxPhoto,
   MyTodayResponse,
@@ -29,6 +36,7 @@ import {
   Product,
   SalesRepReport,
   SalesRepSubType,
+  SubArea,
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
@@ -112,6 +120,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   onOpenPhoto,
 }) => {
   const todayKey = todayData?.dateKey || getTodayDateKeyJakarta();
+  const userRank = getRoleRank(user.role);
+  const isManagementRole = userRank >= 2 && userRank <= 5;
   const formTopRef = useRef<HTMLDivElement | null>(null);
   const [editingReport, setEditingReport] = useState<SalesRepReport | null>(null);
   const [subMode, setSubMode] = useState<SalesRepSubType>('po');
@@ -126,7 +136,26 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     label: string;
   }>({ open: false, target: 'po', title: '', label: '' });
 
+  // ===== HIERARCHY AREA / SUB-AREA SCOPE =====
+  const [scopedAreas, setScopedAreas] = useState<Area[]>([]);
+  const [scopedSubAreas, setScopedSubAreas] = useState<SubArea[]>([]);
+  const [scopeInfo, setScopeInfo] = useState<{
+    isManagementRole: boolean;
+    isCrossArea: boolean;
+    hasScopeAccess: boolean;
+    isSubAreaRestricted: boolean;
+    scopeDescription: string;
+  } | null>(null);
+  const [selectedAreaId, setSelectedAreaId] = useState<string>(
+    user.areaId ? String(user.areaId) : ''
+  );
+  const [selectedSubAreaId, setSelectedSubAreaId] = useState<string>(
+    user.subAreaId ? String(user.subAreaId) : ''
+  );
+
   // ===== 1. PENAWARAN PRODUK =====
+  const [selectedOfferCustomerId, setSelectedOfferCustomerId] = useState('');
+  const [offerCustomerSearch, setOfferCustomerSearch] = useState('');
   const [offerClient, setOfferClient] = useState('');
   const [offerNotes, setOfferNotes] = useState('');
   const [offerStatus, setOfferStatus] = useState('Diajukan');
@@ -162,68 +191,340 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [nooFieldNotes, setNooFieldNotes] = useState('');
   const [nooPhotos, setNooPhotos] = useState<StagedPhoto[]>([]);
 
-  // Load Master Customer / Toko (lintas semua wilayah) untuk form PO Sales Rep
+  // ===== QUICK ADD CUSTOMER MODAL (UNTUK PO WAJIB MASTER CUSTOMER) =====
+  const [quickCustModalOpen, setQuickCustModalOpen] = useState(false);
+  const [qcCode, setQcCode] = useState('');
+  const [qcName, setQcName] = useState('');
+  const [qcPhone, setQcPhone] = useState('');
+  const [qcAddress, setQcAddress] = useState('');
+  const [qcAreaId, setQcAreaId] = useState('');
+  const [qcSubAreaId, setQcSubAreaId] = useState('');
+  const [qcOutletType, setQcOutletType] = useState('');
+  const [qcSaving, setQcSaving] = useState(false);
+  const [qcError, setQcError] = useState<string | null>(null);
+
+  // Load Master Customer / Toko + cakupan Area & Sub Area sesuai hirarki role
   useEffect(() => {
     const cacheKey = `pbs_sales_rep_customers_cache_${user.id}`;
+    const applyResponsePayload = (rawParsed: any) => {
+      if (Array.isArray(rawParsed)) {
+        setPoCustomers(rawParsed);
+        return;
+      }
+      const list: Customer[] = Array.isArray(rawParsed?.customers) ? rawParsed.customers : [];
+      const areasList: Area[] = Array.isArray(rawParsed?.scopedAreas) ? rawParsed.scopedAreas : [];
+      const subAreasList: SubArea[] = Array.isArray(rawParsed?.scopedSubAreas)
+        ? rawParsed.scopedSubAreas
+        : [];
+      const info = rawParsed?.scopeInfo || null;
+      setPoCustomers(list);
+      setScopedAreas(areasList);
+      setScopedSubAreas(subAreasList);
+      setScopeInfo(info);
+
+      if (areasList.length > 0) {
+        setSelectedAreaId((prev) => {
+          if (prev && areasList.some((a) => String(a.id) === prev)) return prev;
+          if (user.areaId && areasList.some((a) => a.id === user.areaId)) {
+            return String(user.areaId);
+          }
+          if (areasList.length === 1 || isManagementRole) {
+            return String(areasList[0].id);
+          }
+          return '';
+        });
+      }
+      if (subAreasList.length > 0 && user.subAreaId) {
+        setSelectedSubAreaId((prev) => {
+          if (prev && subAreasList.some((sa) => String(sa.id) === prev)) return prev;
+          if (subAreasList.some((sa) => sa.id === user.subAreaId)) {
+            return String(user.subAreaId);
+          }
+          return '';
+        });
+      }
+    };
+
     const loadFromCache = () => {
       try {
         const raw = localStorage.getItem(cacheKey);
-        if (raw) setPoCustomers(JSON.parse(raw));
+        if (raw) applyResponsePayload(JSON.parse(raw));
       } catch {
         // ignore cache error
       }
     };
 
-    if (!isOnline) {
-      loadFromCache();
-      return;
-    }
-
     let cancelled = false;
-    apiFetch<{ customers: Customer[] }>('/api/sales-rep/customers')
-      .then((res) => {
-        if (cancelled) return;
-        const list = res.customers || [];
-        setPoCustomers(list);
-        try {
-          localStorage.setItem(cacheKey, JSON.stringify(list));
-        } catch {
-          // ignore storage quota
-        }
-      })
-      .catch(() => {
-        if (!cancelled) loadFromCache();
-      });
+    const fetchCustomers = () => {
+      if (!isOnline) {
+        loadFromCache();
+        return;
+      }
+      apiFetch<{
+        customers: Customer[];
+        scopedAreas?: Area[];
+        scopedSubAreas?: SubArea[];
+        scopeInfo?: {
+          isManagementRole: boolean;
+          isCrossArea: boolean;
+          hasScopeAccess: boolean;
+          isSubAreaRestricted: boolean;
+          scopeDescription: string;
+        };
+      }>('/api/sales-rep/customers')
+        .then((res) => {
+          if (cancelled) return;
+          applyResponsePayload(res);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(res));
+          } catch {
+            // ignore storage quota
+          }
+        })
+        .catch(() => {
+          if (!cancelled) loadFromCache();
+        });
+    };
+
+    fetchCustomers();
+
+    const onCustomersUpdated = () => {
+      fetchCustomers();
+    };
+    window.addEventListener('pbs-customers-updated', onCustomersUpdated);
 
     return () => {
       cancelled = true;
+      window.removeEventListener('pbs-customers-updated', onCustomersUpdated);
     };
-  }, [user.id, isOnline]);
+  }, [user.id, user.areaId, user.subAreaId, isOnline, isManagementRole]);
+
+  const availableSubAreas = useMemo(() => {
+    if (!selectedAreaId) return scopedSubAreas;
+    return scopedSubAreas.filter((sa) => String(sa.areaId) === selectedAreaId);
+  }, [scopedSubAreas, selectedAreaId]);
+
+  const handleSelectScopeArea = (areaIdStr: string) => {
+    setSelectedAreaId(areaIdStr);
+    setSelectedSubAreaId((prevSub) => {
+      if (!prevSub) return '';
+      const stillValid = scopedSubAreas.some(
+        (sa) => String(sa.id) === prevSub && (!areaIdStr || String(sa.areaId) === areaIdStr)
+      );
+      return stillValid ? prevSub : '';
+    });
+    if (selectedPoCustomerId) {
+      const cust = poCustomers.find((c) => String(c.id) === selectedPoCustomerId);
+      if (cust && areaIdStr && cust.areaId && String(cust.areaId) !== areaIdStr) {
+        setSelectedPoCustomerId('');
+      }
+    }
+    if (selectedOfferCustomerId) {
+      const cust = poCustomers.find((c) => String(c.id) === selectedOfferCustomerId);
+      if (cust && areaIdStr && cust.areaId && String(cust.areaId) !== areaIdStr) {
+        setSelectedOfferCustomerId('');
+      }
+    }
+  };
+
+  const handleSelectScopeSubArea = (subAreaIdStr: string) => {
+    setSelectedSubAreaId(subAreaIdStr);
+    if (subAreaIdStr) {
+      const sa = scopedSubAreas.find((item) => String(item.id) === subAreaIdStr);
+      if (sa && String(sa.areaId) !== selectedAreaId) {
+        setSelectedAreaId(String(sa.areaId));
+      }
+    }
+    if (selectedPoCustomerId) {
+      const cust = poCustomers.find((c) => String(c.id) === selectedPoCustomerId);
+      if (cust && subAreaIdStr && cust.subAreaId && String(cust.subAreaId) !== subAreaIdStr) {
+        setSelectedPoCustomerId('');
+      }
+    }
+  };
 
   const selectedPoCustomer = useMemo(
     () => poCustomers.find((c) => String(c.id) === selectedPoCustomerId) || null,
     [poCustomers, selectedPoCustomerId]
   );
 
+  const selectedOfferCustomer = useMemo(
+    () => poCustomers.find((c) => String(c.id) === selectedOfferCustomerId) || null,
+    [poCustomers, selectedOfferCustomerId]
+  );
+
+  const areaFilteredCustomers = useMemo(() => {
+    return poCustomers.filter((c) => {
+      if (isManagementRole && selectedAreaId && c.areaId && String(c.areaId) !== selectedAreaId) {
+        return false;
+      }
+      if (isManagementRole && selectedSubAreaId && c.subAreaId && String(c.subAreaId) !== selectedSubAreaId) {
+        return false;
+      }
+      return true;
+    });
+  }, [poCustomers, isManagementRole, selectedAreaId, selectedSubAreaId]);
+
   const filteredPoCustomers = useMemo(() => {
     const q = poCustomerSearch.trim().toLowerCase();
-    if (!q) return poCustomers;
-    return poCustomers.filter(
+    if (!q) return areaFilteredCustomers;
+    return areaFilteredCustomers.filter(
       (c) =>
         c.name.toLowerCase().includes(q) ||
         c.code.toLowerCase().includes(q) ||
         (c.areaName || '').toLowerCase().includes(q) ||
+        (c.subAreaName || '').toLowerCase().includes(q) ||
         (c.phone || '').toLowerCase().includes(q) ||
         (c.address || '').toLowerCase().includes(q)
     );
-  }, [poCustomers, poCustomerSearch]);
+  }, [areaFilteredCustomers, poCustomerSearch]);
+
+  const filteredOfferCustomers = useMemo(() => {
+    const q = offerCustomerSearch.trim().toLowerCase();
+    if (!q) return areaFilteredCustomers;
+    return areaFilteredCustomers.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.code.toLowerCase().includes(q) ||
+        (c.areaName || '').toLowerCase().includes(q) ||
+        (c.subAreaName || '').toLowerCase().includes(q) ||
+        (c.phone || '').toLowerCase().includes(q)
+    );
+  }, [areaFilteredCustomers, offerCustomerSearch]);
+
+  const quickModalSubAreas = useMemo(() => {
+    if (!qcAreaId) return [];
+    return scopedSubAreas.filter((sa) => String(sa.areaId) === qcAreaId);
+  }, [scopedSubAreas, qcAreaId]);
+
+  const openQuickCustomerModal = () => {
+    setQcCode('');
+    setQcName(poCustomerSearch.trim());
+    setQcPhone('');
+    setQcAddress('');
+    const defaultAreaId =
+      selectedAreaId ||
+      (user.areaId && scopedAreas.some((a) => a.id === user.areaId) ? String(user.areaId) : '') ||
+      (scopedAreas.length === 1 ? String(scopedAreas[0].id) : '');
+    setQcAreaId(defaultAreaId);
+    const defaultSubId =
+      selectedSubAreaId &&
+      scopedSubAreas.some(
+        (sa) => String(sa.id) === selectedSubAreaId && String(sa.areaId) === defaultAreaId
+      )
+        ? selectedSubAreaId
+        : '';
+    setQcSubAreaId(defaultSubId);
+    setQcOutletType('');
+    setQcError(null);
+    setQuickCustModalOpen(true);
+  };
+
+  const handleQuickCreateCustomer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setQcError(null);
+    if (!isOnline) {
+      setQcError(
+        'Pendaftaran Master Customer baru membutuhkan koneksi internet aktif agar terhubung ke server.'
+      );
+      return;
+    }
+    const cleanName = qcName.trim();
+    if (!cleanName) {
+      setQcError('Nama Customer / Toko wajib diisi.');
+      return;
+    }
+    const phoneCheck = normalizeCustomerPhone(qcPhone);
+    if (!phoneCheck.valid) {
+      setQcError(phoneCheck.reason || 'Format nomor HP tidak valid.');
+      return;
+    }
+    if (isManagementRole && scopedAreas.length > 0 && !qcAreaId) {
+      setQcError('Pilih Area cakupan customer terlebih dahulu.');
+      return;
+    }
+
+    setQcSaving(true);
+    try {
+      const areaObj = scopedAreas.find((a) => String(a.id) === qcAreaId) || null;
+      const subAreaObj = scopedSubAreas.find((sa) => String(sa.id) === qcSubAreaId) || null;
+      const res = await apiFetch<{ customer: Customer }>('/api/customers', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: qcCode.trim() ? qcCode.trim().toUpperCase() : undefined,
+          name: cleanName,
+          phone: phoneCheck.normalized,
+          address: qcAddress.trim(),
+          areaId: qcAreaId ? Number(qcAreaId) : null,
+          subAreaId: qcAreaId && qcSubAreaId ? Number(qcSubAreaId) : null,
+          outletType: qcOutletType.trim(),
+        }),
+      });
+      const created: Customer = {
+        ...res.customer,
+        areaName: res.customer.areaName || areaObj?.name || null,
+        subAreaName: res.customer.subAreaName || subAreaObj?.name || null,
+      };
+      setPoCustomers((prev) => {
+        const next = [created, ...prev.filter((c) => c.id !== created.id)].sort((a, b) =>
+          a.name.localeCompare(b.name)
+        );
+        try {
+          const cacheKey = `pbs_sales_rep_customers_cache_${user.id}`;
+          const existingRaw = localStorage.getItem(cacheKey);
+          const existingObj = existingRaw ? JSON.parse(existingRaw) : {};
+          localStorage.setItem(
+            cacheKey,
+            JSON.stringify({
+              ...(typeof existingObj === 'object' && existingObj ? existingObj : {}),
+              customers: next,
+            })
+          );
+        } catch {
+          // ignore cache write failure
+        }
+        return next;
+      });
+      setSelectedPoCustomerId(String(created.id));
+      setPoClient(created.name);
+      setPoCustomerSearch('');
+      if (created.areaId) setSelectedAreaId(String(created.areaId));
+      if (created.subAreaId) setSelectedSubAreaId(String(created.subAreaId));
+      setQuickCustModalOpen(false);
+      onFeedback({
+        type: 'ok',
+        text: `Customer "${created.name}" [${created.code}] berhasil didaftarkan ke Master Customer dan otomatis dipilih untuk PO.`,
+      });
+      window.dispatchEvent(new CustomEvent('pbs-customers-updated'));
+    } catch (err: any) {
+      setQcError(err?.message || 'Gagal mendaftarkan customer baru.');
+    } finally {
+      setQcSaving(false);
+    }
+  };
 
   const handleSelectPoCustomer = (custIdStr: string) => {
     setSelectedPoCustomerId(custIdStr);
-    if (!custIdStr) return;
+    if (!custIdStr) {
+      setPoClient('');
+      return;
+    }
     const found = poCustomers.find((c) => String(c.id) === custIdStr);
     if (found) {
       setPoClient(found.name);
+      if (found.areaId) setSelectedAreaId(String(found.areaId));
+      if (found.subAreaId) setSelectedSubAreaId(String(found.subAreaId));
+    }
+  };
+
+  const handleSelectOfferCustomer = (custIdStr: string) => {
+    setSelectedOfferCustomerId(custIdStr);
+    if (!custIdStr) return;
+    const found = poCustomers.find((c) => String(c.id) === custIdStr);
+    if (found) {
+      setOfferClient(found.name);
+      if (found.areaId) setSelectedAreaId(String(found.areaId));
+      if (found.subAreaId) setSelectedSubAreaId(String(found.subAreaId));
     }
   };
 
@@ -360,10 +661,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     const clientLine = customerMeta?.code
       ? `Toko / Klien: *${client || '-'}* [${customerMeta.code}]`
       : `Toko / Klien: *${client || '-'}*`;
+    const creatorLabel = isManagementRole ? getRoleDisplayLabel(user.role) : 'Sales Rep';
     return [
       `*PURCHASE ORDER (PO) — CV. PANGAN BERKAH SENTOSA*`,
       `Tanggal: ${tgl}`,
-      `Sales Rep: ${user.fullName} (${user.phone})`,
+      `${creatorLabel}: ${user.fullName}${user.phone ? ` (${user.phone})` : ''}`,
       clientLine,
       customerMeta?.areaName ? `Wilayah Customer: ${customerMeta.areaName}` : '',
       customerMeta?.phone ? `No. HP Toko: ${customerMeta.phone}` : '',
@@ -380,28 +682,26 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   };
 
   const handleCopyDraftPoWa = async () => {
-    if (!poClient.trim() || poResolved.lines.length === 0) {
+    if (!selectedPoCustomer || poResolved.lines.length === 0) {
       onFeedback({
         type: 'err',
-        text: 'Isi Nama Toko/Klien dan pilih minimal 1 item PO terlebih dahulu sebelum menyalin teks WA.',
+        text: 'Pilih Customer terdaftar dari Master Customer dan minimal 1 item PO terlebih dahulu sebelum menyalin teks WA.',
       });
       return;
     }
     const text = buildWhatsAppPoText(
-      poClient.trim(),
+      selectedPoCustomer.name,
       poResolved.lines,
       poResolved.totalQty,
       poNotes.trim(),
       poFieldNotes.trim(),
       undefined,
-      selectedPoCustomer
-        ? {
-            code: selectedPoCustomer.code,
-            areaName: selectedPoCustomer.areaName ?? undefined,
-            phone: selectedPoCustomer.phone,
-            address: selectedPoCustomer.address,
-          }
-        : undefined
+      {
+        code: selectedPoCustomer.code,
+        areaName: selectedPoCustomer.areaName ?? undefined,
+        phone: selectedPoCustomer.phone,
+        address: selectedPoCustomer.address,
+      }
     );
     const ok = await copyTextSafe(text);
     if (ok) {
@@ -494,6 +794,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
 
   const cancelEditReport = () => {
     setEditingReport(null);
+    setSelectedOfferCustomerId('');
+    setOfferCustomerSearch('');
     setOfferClient('');
     setOfferNotes('');
     setOfferStatus('Diajukan');
@@ -526,6 +828,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const startEditReport = (sr: SalesRepReport) => {
     onFeedback(null);
     setEditingReport(sr);
+    if (sr.areaId) setSelectedAreaId(String(sr.areaId));
+    if (sr.subAreaId) setSelectedSubAreaId(String(sr.subAreaId));
     const targetSub: SalesRepSubType =
       sr.subType === 'po' || sr.subType === 'penawaran' || sr.subType === 'noo'
         ? sr.subType
@@ -567,6 +871,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       setPoFieldNotes(sr.fieldNotes || '');
       setPoPhotos(safePhotos);
     } else if (targetSub === 'penawaran') {
+      setSelectedOfferCustomerId(sr.customerId ? String(sr.customerId) : '');
       setOfferClient(sr.clientName || '');
       setOfferNotes(sr.offerNotes || '');
       setOfferStatus(sr.offerStatus || 'Diajukan');
@@ -664,8 +969,36 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     }
   };
 
+  const resolveEffectiveScopeIds = (cust?: Customer | null) => {
+    const areaIdVal =
+      cust?.areaId ?? (selectedAreaId ? Number(selectedAreaId) : null);
+    const subAreaIdVal =
+      cust?.subAreaId ?? (selectedSubAreaId ? Number(selectedSubAreaId) : null);
+    return { areaId: areaIdVal, subAreaId: subAreaIdVal };
+  };
+
+  const validateManagementScopeBeforeSubmit = (cust?: Customer | null): boolean => {
+    if (!isManagementRole) return true;
+    if (scopeInfo && !scopeInfo.hasScopeAccess) {
+      onFeedback({
+        type: 'err',
+        text: 'Anda belum memiliki penugasan Area atau tim bawahan untuk membuat PO/Penawaran.',
+      });
+      return false;
+    }
+    if (scopedAreas.length > 0 && !cust?.areaId && !selectedAreaId) {
+      onFeedback({
+        type: 'err',
+        text: 'Pilih Area wilayah cakupan terlebih dahulu sebelum menyimpan.',
+      });
+      return false;
+    }
+    return true;
+  };
+
   const handleSubmitOffer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!validateManagementScopeBeforeSubmit(selectedOfferCustomer)) return;
     if (!offerClient.trim() || !offerNotes.trim()) {
       onFeedback({
         type: 'err',
@@ -673,10 +1006,14 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       });
       return;
     }
+    const scopeIds = resolveEffectiveScopeIds(selectedOfferCustomer);
     const pos = gpsPosition || (await refreshPosition().catch(() => null));
     await dispatchSalesRep(
       {
         subType: 'penawaran',
+        customerId: selectedOfferCustomer ? selectedOfferCustomer.id : null,
+        areaId: scopeIds.areaId,
+        subAreaId: scopeIds.subAreaId,
         clientName: offerClient.trim(),
         offerNotes: offerNotes.trim(),
         offerStatus,
@@ -690,6 +1027,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       },
       `Penawaran Produk: ${offerClient.trim()}`,
       () => {
+        setSelectedOfferCustomerId('');
+        setOfferCustomerSearch('');
         setOfferClient('');
         setOfferNotes('');
         setOfferStatus('Diajukan');
@@ -702,12 +1041,14 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
 
   const handleSubmitPo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!poClient.trim()) {
-      onFeedback({ type: 'err', text: 'Nama toko / klien PO wajib diisi.' });
+    if (!selectedPoCustomer) {
+      onFeedback({
+        type: 'err',
+        text: 'Purchase Order (PO) wajib memilih Customer / Toko yang terdaftar di Master Customer. Klik "Input Data Customer Baru" jika toko belum tersedia.',
+      });
       return;
     }
-
-    // Safe fallback to 'pack' when a product has no packsPerCarton configured is handled below.
+    if (!validateManagementScopeBeforeSubmit(selectedPoCustomer)) return;
 
     const validItems = poItems
       .filter((it) => it.productId && Math.round(Number(it.quantity)) > 0)
@@ -729,13 +1070,16 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       onFeedback({ type: 'err', text: 'Pilih minimal 1 item produk PO dengan Qty minimal 1.' });
       return;
     }
+    const scopeIds = resolveEffectiveScopeIds(selectedPoCustomer);
     const pos = gpsPosition || (await refreshPosition().catch(() => null));
     await dispatchSalesRep(
       {
         subType: 'po',
         transactionType: 'sell_in',
-        customerId: selectedPoCustomer ? selectedPoCustomer.id : null,
-        clientName: poClient.trim(),
+        customerId: selectedPoCustomer.id,
+        areaId: scopeIds.areaId,
+        subAreaId: scopeIds.subAreaId,
+        clientName: selectedPoCustomer.name,
         items: validItems,
         notes: poNotes.trim(),
         fieldNotes: poFieldNotes.trim(),
@@ -745,7 +1089,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         accuracy: pos?.accuracy ?? null,
         reportedAt: new Date().toISOString(),
       },
-      `PO: ${poClient.trim()} (${formatRupiah(poResolved.totalAmount)})`,
+      `PO: ${selectedPoCustomer.name} (${formatRupiah(poResolved.totalAmount)})`,
       () => {
         setSelectedPoCustomerId('');
         setPoCustomerSearch('');
@@ -762,14 +1106,18 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
 
   const handleSubmitNoo = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!validateManagementScopeBeforeSubmit(null)) return;
     if (!nooName.trim()) {
       onFeedback({ type: 'err', text: 'Nama Outlet / Toko Baru wajib diisi.' });
       return;
     }
+    const scopeIds = resolveEffectiveScopeIds(null);
     const pos = gpsPosition || (await refreshPosition().catch(() => null));
     await dispatchSalesRep(
       {
         subType: 'noo',
+        areaId: scopeIds.areaId,
+        subAreaId: scopeIds.subAreaId,
         outletName: nooName.trim(),
         outletAddress: nooAddress.trim(),
         outletOwner: nooOwner.trim(),
@@ -833,15 +1181,19 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Sub-mode Switcher for Sales Representatif */}
+      {/* Sub-mode Switcher for Sales Representatif / Manajemen */}
       <div className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
             <h2 className="text-base sm:text-lg font-extrabold text-slate-950">
-              Laporan Kerja — Sales Representatif
+              {isManagementRole
+                ? `Buat PO & Penawaran — ${getRoleDisplayLabel(user.role)}`
+                : 'Laporan Kerja — Sales Representatif'}
             </h2>
             <p className="text-xs text-slate-600">
-              Kelola Purchase Order (PO + Salin ke WA) dan Penawaran Produk.
+              {isManagementRole
+                ? 'Buat Purchase Order (PO) dan Penawaran Produk sesuai cakupan wilayah & tim bawahan Anda.'
+                : 'Kelola Purchase Order (PO + Salin ke WA) dan Penawaran Produk.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -849,10 +1201,32 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               SELL IN (Otomatis)
             </span>
             <span className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-900 whitespace-nowrap shrink-0">
-              Kategori: Sales Representatif
+              {isManagementRole
+                ? `Role: ${getRoleDisplayLabel(user.role)}`
+                : 'Kategori: Sales Representatif'}
             </span>
           </div>
         </div>
+
+        {isManagementRole && scopeInfo && (
+          <div
+            className={`mb-3 rounded-xl border px-3 py-2 text-xs flex flex-wrap items-center gap-2 ${
+              scopeInfo.hasScopeAccess
+                ? 'border-indigo-200 bg-indigo-50/70 text-indigo-950'
+                : 'border-red-300 bg-red-50 text-red-900'
+            }`}
+          >
+            {scopeInfo.hasScopeAccess ? (
+              <ShieldCheck className="h-4 w-4 text-indigo-600 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 text-red-600 shrink-0" />
+            )}
+            <div className="min-w-0 flex-1">
+              <span className="font-extrabold">Cakupan Hirarki: </span>
+              <span>{scopeInfo.scopeDescription}</span>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <button
@@ -966,52 +1340,108 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </button>
               </div>
 
-              {/* Master Customer / Toko Picker (Bebas Semua Wilayah) */}
+              {/* Master Customer / Toko Picker (WAJIB TERDAFTAR) + Cakupan Wilayah */}
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Building2 className="h-4 w-4 text-orange-600" />
+                    <Building2 className="h-4 w-4 text-orange-600 shrink-0" />
                     <span className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
-                      Customer / Toko Tujuan PO
+                      Customer / Toko Tujuan PO (Wajib Terdaftar) *
                     </span>
                   </div>
-                  <span className="rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-bold text-blue-900">
-                    Lintas Semua Wilayah ({poCustomers.length} toko)
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-bold text-blue-900 tabular-nums">
+                      {isManagementRole
+                        ? `Sesuai Hirarki Area (${filteredPoCustomers.length} toko)`
+                        : `Master Customer (${filteredPoCustomers.length} toko)`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={openQuickCustomerModal}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-orange-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-orange-700 transition whitespace-nowrap shrink-0"
+                    >
+                      <UserPlus className="h-3.5 w-3.5 shrink-0" />
+                      <span>Input Data Customer Baru</span>
+                    </button>
+                  </div>
                 </div>
 
-                {poCustomers.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="relative">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                      <input
-                        type="text"
-                        value={poCustomerSearch}
-                        onChange={(e) => setPoCustomerSearch(e.target.value)}
-                        placeholder="Cari toko dari Master Customer (nama, kode, wilayah, alamat)..."
-                        className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white pl-9 pr-3 text-xs sm:text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
-                      />
+                {isManagementRole && scopedAreas.length > 0 && (
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700">
+                        Area Tujuan *
+                      </label>
+                      <select
+                        value={selectedAreaId}
+                        disabled={scopedAreas.length <= 1}
+                        onChange={(e) => handleSelectScopeArea(e.target.value)}
+                        className="mt-1 w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-700"
+                      >
+                        {scopedAreas.length > 1 && <option value="">-- Pilih Area Cakupan --</option>}
+                        {scopedAreas.map((a) => (
+                          <option key={a.id} value={String(a.id)}>
+                            {a.name}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                    <select
-                      value={selectedPoCustomerId}
-                      onChange={(e) => handleSelectPoCustomer(e.target.value)}
-                      className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                    >
-                      <option value="">
-                        -- Pilih dari Master Customer ({filteredPoCustomers.length} toko) atau ketik manual di bawah --
-                      </option>
-                      {filteredPoCustomers.map((c) => (
-                        <option key={c.id} value={String(c.id)}>
-                          [{c.code}] {c.name}
-                          {c.areaName ? ` — ${c.areaName}` : ''}
-                          {c.phone ? ` (${c.phone})` : ''}
-                        </option>
-                      ))}
-                    </select>
+                    {availableSubAreas.length > 0 && (
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700">
+                          Sub Area (Opsional)
+                        </label>
+                        <select
+                          value={selectedSubAreaId}
+                          onChange={(e) => handleSelectScopeSubArea(e.target.value)}
+                          className="mt-1 w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                        >
+                          <option value="">-- Semua Sub Area dalam Cakupan --</option>
+                          {availableSubAreas.map((sa) => (
+                            <option key={sa.id} value={String(sa.id)}>
+                              {sa.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 )}
 
-                {selectedPoCustomer && (
+                <div className="space-y-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={poCustomerSearch}
+                      onChange={(e) => setPoCustomerSearch(e.target.value)}
+                      placeholder="Cari customer terdaftar (nama, kode, wilayah, HP, alamat)..."
+                      className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white pl-9 pr-3 text-xs sm:text-sm text-slate-950 focus:border-orange-600 focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    required
+                    value={selectedPoCustomerId}
+                    onChange={(e) => handleSelectPoCustomer(e.target.value)}
+                    className={`w-full min-h-[44px] rounded-xl border bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none ${
+                      !selectedPoCustomer ? 'border-amber-400' : 'border-emerald-400'
+                    }`}
+                  >
+                    <option value="">
+                      -- Pilih dari Master Customer ({filteredPoCustomers.length} toko tersedia) --
+                    </option>
+                    {filteredPoCustomers.map((c) => (
+                      <option key={c.id} value={String(c.id)}>
+                        [{c.code}] {c.name}
+                        {c.areaName ? ` — ${c.areaName}` : ''}
+                        {c.subAreaName ? ` › ${c.subAreaName}` : ''}
+                        {c.phone ? ` (${c.phone})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {selectedPoCustomer ? (
                   <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-3 text-xs space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <div className="font-extrabold text-slate-950">
@@ -1019,16 +1449,17 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setSelectedPoCustomerId('')}
+                        onClick={() => handleSelectPoCustomer('')}
                         className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
                       >
-                        Lepas Pilihan
+                        Ganti Customer
                       </button>
                     </div>
                     <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-700">
                       {selectedPoCustomer.areaName && (
                         <span>
                           Wilayah: <strong>{selectedPoCustomer.areaName}</strong>
+                          {selectedPoCustomer.subAreaName ? ` › ${selectedPoCustomer.subAreaName}` : ''}
                         </span>
                       )}
                       {selectedPoCustomer.phone && (
@@ -1036,32 +1467,45 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                           HP: <strong className="font-mono">{selectedPoCustomer.phone}</strong>
                         </span>
                       )}
+                      {selectedPoCustomer.outletType && (
+                        <span>
+                          Tipe: <strong>{selectedPoCustomer.outletType}</strong>
+                        </span>
+                      )}
                     </div>
                     {selectedPoCustomer.address && (
                       <div className="text-slate-600">Alamat: {selectedPoCustomer.address}</div>
                     )}
                   </div>
+                ) : (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 space-y-2">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <div className="font-extrabold">
+                          {areaFilteredCustomers.length === 0
+                            ? 'Belum ada data customer di Master Customer untuk cakupan Anda.'
+                            : poCustomerSearch.trim() && filteredPoCustomers.length === 0
+                            ? `Customer "${poCustomerSearch.trim()}" tidak ditemukan di Master Customer.`
+                            : 'Wajib pilih Customer / Toko yang sudah terdaftar di Master Customer.'}
+                        </div>
+                        <p className="text-amber-900 leading-relaxed">
+                          Input toko manual dinonaktifkan. Sales &amp; tim wajib mendaftarkan data customer ke Master Customer terlebih dahulu sebelum membuat Purchase Order (PO).
+                        </p>
+                      </div>
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={openQuickCustomerModal}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-slate-800 transition"
+                      >
+                        <UserPlus className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                        <span>Input Data Customer Baru</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-900">
-                    Nama Toko / Klien *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={poClient}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setPoClient(val);
-                      if (selectedPoCustomer && val.trim() !== selectedPoCustomer.name) {
-                        setSelectedPoCustomerId('');
-                      }
-                    }}
-                    placeholder="Pilih dari Master Customer di atas atau ketik manual..."
-                    className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-950 focus:border-orange-600 focus:outline-none"
-                  />
-                </div>
               </div>
 
               <div className="space-y-3">
@@ -1359,11 +1803,28 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 onOpenPhoto={onOpenPhoto}
               />
 
+              {!selectedPoCustomer && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Tombol simpan PO aktif setelah Anda memilih Customer terdaftar dari Master Customer.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={openQuickCustomerModal}
+                    className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-slate-800"
+                  >
+                    <UserPlus className="h-3 w-3 text-amber-400" />
+                    <span>Input Data Customer Baru</span>
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <button
                   type="button"
                   onClick={handleCopyDraftPoWa}
-                  className="flex min-h-[50px] items-center justify-center gap-2 rounded-xl border-2 border-emerald-600 bg-emerald-50 px-5 py-3 text-sm font-extrabold text-emerald-900 hover:bg-emerald-100 transition"
+                  disabled={!selectedPoCustomer}
+                  className="flex min-h-[50px] items-center justify-center gap-2 rounded-xl border-2 border-emerald-600 bg-emerald-50 px-5 py-3 text-sm font-extrabold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 transition"
                 >
                   <ClipboardCopy className="h-4 w-4" />
                   <span>Salin Teks PO ke WA</span>
@@ -1380,7 +1841,12 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 )}
                 <button
                   type="submit"
-                  disabled={submitting || products.length === 0}
+                  disabled={
+                    submitting ||
+                    products.length === 0 ||
+                    !selectedPoCustomer ||
+                    (isManagementRole && scopeInfo !== null && !scopeInfo.hasScopeAccess)
+                  }
                   className="flex flex-1 min-h-[50px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
                 >
                   <Send className="h-4 w-4" />
@@ -1411,6 +1877,82 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </p>
               </div>
 
+              {(isManagementRole || areaFilteredCustomers.length > 0) && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                  {isManagementRole && scopedAreas.length > 0 && (
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700">
+                          Area Tujuan *
+                        </label>
+                        <select
+                          value={selectedAreaId}
+                          disabled={scopedAreas.length <= 1}
+                          onChange={(e) => handleSelectScopeArea(e.target.value)}
+                          className="mt-1 w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none disabled:bg-slate-100"
+                        >
+                          {scopedAreas.length > 1 && <option value="">-- Pilih Area Cakupan --</option>}
+                          {scopedAreas.map((a) => (
+                            <option key={a.id} value={String(a.id)}>
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {availableSubAreas.length > 0 && (
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-700">
+                            Sub Area (Opsional)
+                          </label>
+                          <select
+                            value={selectedSubAreaId}
+                            onChange={(e) => handleSelectScopeSubArea(e.target.value)}
+                            className="mt-1 w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                          >
+                            <option value="">-- Semua Sub Area --</option>
+                            {availableSubAreas.map((sa) => (
+                              <option key={sa.id} value={String(sa.id)}>
+                                {sa.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {areaFilteredCustomers.length > 0 && (
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-bold text-slate-700">
+                        Pilih Customer / Toko (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        value={offerCustomerSearch}
+                        onChange={(e) => setOfferCustomerSearch(e.target.value)}
+                        placeholder="Cari toko dalam cakupan area..."
+                        className="w-full min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-950 focus:border-orange-600 focus:outline-none"
+                      />
+                      <select
+                        value={selectedOfferCustomerId}
+                        onChange={(e) => handleSelectOfferCustomer(e.target.value)}
+                        className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                      >
+                        <option value="">
+                          -- Pilih Master Customer ({filteredOfferCustomers.length} toko) atau ketik manual --
+                        </option>
+                        {filteredOfferCustomers.map((c) => (
+                          <option key={c.id} value={String(c.id)}>
+                            [{c.code}] {c.name}
+                            {c.areaName ? ` — ${c.areaName}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-sm font-bold text-slate-900">
@@ -1420,7 +1962,13 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     type="text"
                     required
                     value={offerClient}
-                    onChange={(e) => setOfferClient(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setOfferClient(val);
+                      if (selectedOfferCustomer && val.trim() !== selectedOfferCustomer.name) {
+                        setSelectedOfferCustomerId('');
+                      }
+                    }}
                     placeholder="Contoh: Minimarket Barokah"
                     className="mt-1.5 w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium text-slate-950 focus:border-orange-600 focus:outline-none"
                   />
@@ -1516,7 +2064,10 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 )}
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={
+                    submitting ||
+                    (isManagementRole && scopeInfo !== null && !scopeInfo.hasScopeAccess)
+                  }
                   className="flex flex-1 min-h-[52px] items-center justify-center gap-2 rounded-xl bg-orange-600 px-5 py-3 text-sm font-extrabold text-white shadow-md hover:bg-orange-700 disabled:opacity-60 transition"
                 >
                   <Send className="h-4 w-4" />
@@ -1912,6 +2463,11 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                             SELL IN
                           </span>
                         )}
+                        {getManagementCreatorBadgeLabel(sr.userRole || user.role) && (
+                          <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold whitespace-nowrap shrink-0 border border-indigo-300 bg-indigo-50 text-indigo-900">
+                            {getManagementCreatorBadgeLabel(sr.userRole || user.role)}
+                          </span>
+                        )}
                         {sr.isRevised && (
                           <span className="rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 border border-amber-300 bg-amber-100 text-amber-900">
                             Direvisi
@@ -2066,6 +2622,171 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {quickCustModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden my-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 bg-white shrink-0">
+              <div>
+                <h3 className="text-base sm:text-lg font-extrabold text-slate-950">
+                  Input Data Customer Baru
+                </h3>
+                <p className="text-xs text-slate-600">
+                  Customer tersimpan ke Master Customer dan langsung dipilih untuk PO ini.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickCustModalOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickCreateCustomer} className="flex flex-col flex-1 min-h-0">
+              <div className="overflow-y-auto px-5 py-4 space-y-3.5 flex-1">
+                {qcError && (
+                  <div className="rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900">
+                    {qcError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">
+                    Kode Customer (Opsional, otomatis jika kosong)
+                  </label>
+                  <input
+                    type="text"
+                    value={qcCode}
+                    onChange={(e) => setQcCode(e.target.value.toUpperCase())}
+                    placeholder="CUST-001"
+                    className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3.5 font-mono text-sm uppercase"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">
+                    Nama Customer / Toko *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={qcName}
+                    onChange={(e) => setQcName(e.target.value)}
+                    placeholder="Contoh: Toko Sembako Berkah"
+                    className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3.5 text-sm font-medium"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Nomor HP</label>
+                    <input
+                      type="tel"
+                      value={qcPhone}
+                      onChange={(e) => setQcPhone(e.target.value)}
+                      placeholder="0812..."
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3.5 text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">Tipe Outlet</label>
+                    <input
+                      type="text"
+                      list="quick-customer-outlet-types"
+                      value={qcOutletType}
+                      onChange={(e) => setQcOutletType(e.target.value)}
+                      placeholder="Grosir / Retail"
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 px-3.5 text-sm"
+                    />
+                    <datalist id="quick-customer-outlet-types">
+                      {CUSTOMER_OUTLET_TYPES.map((t) => (
+                        <option key={t} value={t} />
+                      ))}
+                    </datalist>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-900">Alamat Toko</label>
+                  <textarea
+                    rows={2}
+                    value={qcAddress}
+                    onChange={(e) => setQcAddress(e.target.value)}
+                    placeholder="Alamat lengkap customer..."
+                    className="mt-1 w-full rounded-xl border border-slate-300 p-3 text-sm"
+                  />
+                </div>
+
+                {scopedAreas.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">
+                      Area / Wilayah {isManagementRole ? '*' : ''}
+                    </label>
+                    <select
+                      required={isManagementRole && scopedAreas.length > 0}
+                      disabled={isManagementRole && scopedAreas.length === 1}
+                      value={qcAreaId}
+                      onChange={(e) => {
+                        setQcAreaId(e.target.value);
+                        setQcSubAreaId('');
+                      }}
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold disabled:bg-slate-100"
+                    >
+                      {(!isManagementRole || scopedAreas.length > 1) && (
+                        <option value="">-- Pilih Area Kerja --</option>
+                      )}
+                      {scopedAreas.map((a) => (
+                        <option key={a.id} value={String(a.id)}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {qcAreaId && quickModalSubAreas.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-900">
+                      Sub Area (Opsional)
+                    </label>
+                    <select
+                      value={qcSubAreaId}
+                      onChange={(e) => setQcSubAreaId(e.target.value)}
+                      className="mt-1 w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3.5 text-sm font-semibold"
+                    >
+                      <option value="">-- Semua / Tidak Spesifik Sub Area --</option>
+                      {quickModalSubAreas.map((sa) => (
+                        <option key={sa.id} value={String(sa.id)}>
+                          {sa.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2.5 border-t border-slate-200 px-5 py-4 bg-slate-50 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setQuickCustModalOpen(false)}
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={qcSaving}
+                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 shadow-sm"
+                >
+                  {qcSaving ? 'Menyimpan...' : 'Simpan & Pilih Customer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <CameraCaptureModal
         isOpen={camModal.open}

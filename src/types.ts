@@ -95,6 +95,38 @@ export function getRoleDisplayLabel(role?: string | null): string {
   return match ? match.label : role;
 }
 
+export function getRoleShortBadge(role?: string | null): string {
+  const normalized = String(role || '').trim();
+  if (!normalized || normalized === 'Karyawan') return 'Karyawan';
+  if (normalized === 'Admin' || normalized === 'Super Admin') return 'Super Admin';
+  if (normalized === 'HRD') return 'NSM / HRD';
+  const match = USER_ROLE_OPTIONS.find((opt) => opt.value === normalized);
+  return match ? match.shortLabel : normalized;
+}
+
+export function getManagementCreatorBadgeLabel(role?: string | null): string | null {
+  const normalized = String(role || '').trim();
+  switch (normalized) {
+    case 'Nasional Sales Manager':
+    case 'HRD':
+      return 'Dibuat oleh NSM';
+    case 'Regional Sales Manager':
+      return 'Dibuat oleh RSM';
+    case 'Area Sales Manager':
+    case 'Area Manager':
+      return 'Dibuat oleh ASM';
+    case 'Leader SPG':
+      return 'Dibuat oleh Leader SPG';
+    case 'Leader/SPV':
+    case 'Leader':
+    case 'Supervisor':
+    case 'SPV':
+      return 'Dibuat oleh SPV/Leader';
+    default:
+      return null;
+  }
+}
+
 export function getDefaultCategoryForRole(role: UserRole): EmployeeCategory {
   switch (role) {
     case 'Super Admin':
@@ -485,6 +517,9 @@ export interface Customer {
   areaName?: string | null;
   subAreaId?: number | null;
   subAreaName?: string | null;
+  outletType?: string;
+  terminDays?: number | null;
+  creditLimit?: number | null;
   isActive: boolean;
   unpaidCount?: number;
   totalRemaining?: number;
@@ -1089,7 +1124,10 @@ export interface AdminMonitoringResponse {
     id: number;
     userId: number;
     userName: string;
+    userRole?: UserRole;
+    employeeCategory?: EmployeeCategory;
     areaName?: string | null;
+    subAreaName?: string | null;
     dateKey: string;
     productSku: string;
     productName: string;
@@ -1101,6 +1139,7 @@ export interface AdminMonitoringResponse {
     appliedUnitPrice: number;
     totalAmount: number;
     clientName: string;
+    notes?: string;
     reportedAt: string;
     sourceType?: string;
     transactionType?: TransactionType;
@@ -1330,6 +1369,7 @@ export interface StoreRecapSummaryItem {
   handledByUsers: Array<{
     userId: number;
     fullName: string;
+    userRole?: UserRole;
     employeeCategory: EmployeeCategory;
   }>;
   sellIn: WhatsAppSalesMetricBucket;

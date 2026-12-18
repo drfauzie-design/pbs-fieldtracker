@@ -1281,6 +1281,875 @@ function resolveNooHierarchyScope(
   };
 }
 
+/**
+ * Resolves strict hierarchy + area/sub-area scope for PO, Penawaran, and NOO creation/editing.
+ * - Super Admin (rank >= 6) & Sales Representatif / Karyawan (rank 1): cross-area (unchanged).
+ * - Management roles (NSM rank 5, RSM rank 4, ASM rank 3, Leader/SPV & Leader SPG rank 2):
+ *   restricted strictly to their assigned areas/sub-areas AND recursive downline hierarchy areas.
+ *   (NSM with no explicit area & no downline area restriction retains all-active-areas access;
+ *    RSM/ASM/SPV without any assigned area or downline area cannot submit out-of-scope.)
+ */
+function resolveSalesRepHierarchyScope(
+  viewer: {
+    id: number;
+    role: string;
+    fullName?: string;
+    areaId?: number | null;
+    areaIds?: number[];
+    subAreaId?: number | null;
+  },
+  rawUsers: any[],
+  rawAreas: any[],
+  rawSubAreas: any[]
+) {
+  const viewerId = Number(viewer.id);
+  const nooTree = resolveNooHierarchyScope(viewer, rawUsers);
+  const viewerRow = (rawUsers || []).find((u: any) => Number(u.id) === viewerId);
+  const effectiveRole = String(viewerRow?.role || viewer.role || 'Karyawan');
+  const viewerRank = getRoleRank(effectiveRole);
+  const isSuperAdmin = effectiveRole === 'Super Admin' || viewerRank >= 6;
+  const isManagementRole = viewerRank >= 2 && viewerRank <= 5;
+
+  const viewerAreaIds = Array.from(
+    new Set([
+      ...parseUserAreaIds(viewerRow?.area_ids_json ?? viewerRow?.areaIds, viewerRow?.area_id ?? viewerRow?.areaId),
+      ...parseUserAreaIds(viewer.areaIds, viewer.areaId),
+    ])
+  );
+  const viewerSubAreaId =
+    viewerRow?.sub_area_id !== undefined && viewerRow?.sub_area_id !== null
+      ? Number(viewerRow.sub_area_id)
+      : viewer.subAreaId !== undefined && viewer.subAreaId !== null
+      ? Number(viewer.subAreaId)
+      : null;
+
+  const downlineAreaIds: number[] = [];
+  const downlineSubAreaIds: number[] = [];
+  let hasDownlineWithAreaOnly = false;
+  for (const uid of nooTree.subordinateUserIds) {
+    const u = nooTree.userById.get(uid);
+    if (!u) continue;
+    const uAreas = parseUserAreaIds(u.area_ids_json ?? u.areaIds, u.area_id ?? u.areaId);
+    for (const aid of uAreas) {
+      if (!downlineAreaIds.includes(aid)) downlineAreaIds.push(aid);
+    }
+    const uSub = u.sub_area_id !== undefined && u.sub_area_id !== null ? Number(u.sub_area_id) : null;
+    if (uSub && Number.isInteger(uSub) && uSub > 0) {
+      if (!downlineSubAreaIds.includes(uSub)) downlineSubAreaIds.push(uSub);
+    } else if (uAreas.length > 0) {
+      hasDownlineWithAreaOnly = true;
+    }
+  }
+
+  const areaById = new Map<number, any>();
+  for (const a of rawAreas || []) areaById.set(Number(a.id), a);
+  const subAreaById = new Map<number, any>();
+  for (const sa of rawSubAreas || []) subAreaById.set(Number(sa.id), sa);
+
+  const combinedAreaIds = Array.from(new Set([...viewerAreaIds, ...downlineAreaIds]));
+  const isCrossArea = !isManagementRole; // Super Admin (6+) and regular field Sales Rep (1)
+  const isNationalNsmWithoutAreaLimit =
+    isManagementRole && viewerRank === 5 && combinedAreaIds.length === 0 && !viewerSubAreaId;
+
+  const allowedAreaIdSet = new Set<number>(combinedAreaIds);
+  const hasScopeAccess = isCrossArea || isNationalNsmWithoutAreaLimit || allowedAreaIdSet.size > 0;
+
+  const allowedSubAreaIdSet = new Set<number>();
+  let isSubAreaRestricted = false;
+  if (isManagementRole) {
+    if (viewerSubAreaId && !hasDownlineWithAreaOnly) {
+      isSubAreaRestricted = true;
+      allowedSubAreaIdSet.add(viewerSubAreaId);
+      for (const sid of downlineSubAreaIds) allowedSubAreaIdSet.add(sid);
+    } else if (
+      viewerAreaIds.length === 0 &&
+      !viewerSubAreaId &&
+      downlineSubAreaIds.length > 0 &&
+      !hasDownlineWithAreaOnly
+    ) {
+      isSubAreaRestricted = true;
+      for (const sid of downlineSubAreaIds) allowedSubAreaIdSet.add(sid);
+    }
+  }
+
+  const isAreaAllowed = (areaId: number | null | undefined): boolean => {
+    if (isCrossArea || isNationalNsmWithoutAreaLimit) return true;
+    if (!hasScopeAccess) return false;
+    const aid = areaId !== null && areaId !== undefined ? Number(areaId) : 0;
+    return Number.isInteger(aid) && aid > 0 && allowedAreaIdSet.has(aid);
+  };
+
+  const isSubAreaAllowed = (
+    subAreaId: number | null | undefined,
+    parentAreaId?: number | null
+  ): boolean => {
+    if (parentAreaId !== undefined && parentAreaId !== null && !isAreaAllowed(parentAreaId)) {
+      return false;
+    }
+    if (isCrossArea || !isSubAreaRestricted) return true;
+    if (subAreaId === null || subAreaId === undefined || subAreaId === 0) {
+      return true;
+    }
+    return allowedSubAreaIdSet.has(Number(subAreaId));
+  };
+
+  const isCustomerInScope = (customer: any): boolean => {
+    if (isCrossArea) return true;
+    if (!hasScopeAccess) return false;
+    if (!customer) return false;
+    const cAreaId = customer.area_id !== undefined && customer.area_id !== null ? Number(customer.area_id) : null;
+    if (isNationalNsmWithoutAreaLimit) {
+      return true;
+    }
+    if (!isAreaAllowed(cAreaId)) return false;
+    const cSubId =
+      customer.sub_area_id !== undefined && customer.sub_area_id !== null
+        ? Number(customer.sub_area_id)
+        : null;
+    if (isSubAreaRestricted && cSubId && !allowedSubAreaIdSet.has(cSubId)) {
+      return false;
+    }
+    return true;
+  };
+
+  const scopedAreas = (rawAreas || [])
+    .filter((a: any) => Boolean(a.is_active) && isAreaAllowed(Number(a.id)))
+    .map((a: any) => ({
+      id: Number(a.id),
+      code: a.code || '',
+      name: a.name || '',
+      description: a.description || '',
+      isActive: Boolean(a.is_active),
+    }));
+
+  const scopedSubAreas = (rawSubAreas || [])
+    .filter(
+      (sa: any) =>
+        Boolean(sa.is_active) &&
+        isAreaAllowed(Number(sa.area_id)) &&
+        (!isSubAreaRestricted || allowedSubAreaIdSet.has(Number(sa.id)))
+    )
+    .map((sa: any) => ({
+      id: Number(sa.id),
+      areaId: Number(sa.area_id),
+      areaCode: sa.areas?.code || areaById.get(Number(sa.area_id))?.code || '',
+      areaName: sa.areas?.name || areaById.get(Number(sa.area_id))?.name || '',
+      code: sa.code || '',
+      name: sa.name || '',
+      description: sa.description || '',
+      isActive: Boolean(sa.is_active),
+    }));
+
+  const areaNamesLabel = scopedAreas.map((a) => a.name).filter(Boolean).join(', ');
+  const subAreaNamesLabel = isSubAreaRestricted
+    ? Array.from(allowedSubAreaIdSet)
+        .map((sid) => subAreaById.get(sid)?.name)
+        .filter(Boolean)
+        .join(', ')
+    : '';
+
+  const scopeDescription = isCrossArea
+    ? isSuperAdmin
+      ? 'Lintas Semua Wilayah (Super Admin)'
+      : 'Lintas Semua Wilayah'
+    : !hasScopeAccess
+    ? 'Belum ada penugasan Area atau Tim Bawahan'
+    : isNationalNsmWithoutAreaLimit
+    ? `Seluruh Area Aktif (Cakupan Nasional ${effectiveRole})`
+    : subAreaNamesLabel
+    ? `Area: ${areaNamesLabel || '-'} · Sub Area: ${subAreaNamesLabel}`
+    : `Area Cakupan: ${areaNamesLabel || '-'} (${nooTree.subordinateUserIds.size} tim bawahan)`;
+
+  return {
+    viewerId,
+    viewerRank,
+    effectiveRole,
+    isSuperAdmin,
+    isManagementRole,
+    isCrossArea,
+    isNationalNsmWithoutAreaLimit,
+    hasScopeAccess,
+    isSubAreaRestricted,
+    allowedAreaIdSet,
+    allowedSubAreaIdSet,
+    subordinateUserIds: nooTree.subordinateUserIds,
+    scopedAreas,
+    scopedSubAreas,
+    areaById,
+    subAreaById,
+    isAreaAllowed,
+    isSubAreaAllowed,
+    isCustomerInScope,
+    scopeDescription,
+  };
+}
+
+function createEmptyMetricBucket() {
+  return {
+    amount: 0,
+    packQty: 0,
+    ctnOrderQty: 0,
+    packOrderQty: 0,
+    weightGrams: 0,
+    weightKg: 0,
+    weightTons: 0,
+  };
+}
+
+function buildAreaAndStoreSummary(params: {
+  scopedUsers: Array<{
+    id: number;
+    fullName: string;
+    role: string;
+    employeeCategory: string;
+    areaId: number | null;
+    areaName: string | null;
+    areaIds: number[];
+    subAreaId: number | null;
+    subAreaName: string | null;
+  }>;
+  rawAreas: any[];
+  rawCustomers?: any[];
+  rawInvoices?: any[];
+  rawTargets?: any[];
+  productMap: Map<number, any>;
+  attendanceVisits: any[];
+  dailyReports: any[];
+  salesRepReports: any[];
+  collectionReports: any[];
+  absenceReports: any[];
+  salesRows: any[];
+  periodDays: number;
+  filterAreaId?: number | null;
+  filterSubAreaId?: number | null;
+  transactionTypeFilter?: string;
+}) {
+  const {
+    scopedUsers,
+    rawAreas,
+    rawCustomers = [],
+    rawInvoices = [],
+    rawTargets = [],
+    productMap,
+    attendanceVisits,
+    dailyReports,
+    salesRepReports,
+    collectionReports,
+    absenceReports,
+    salesRows,
+    periodDays,
+    filterAreaId,
+    filterSubAreaId,
+    transactionTypeFilter = 'all',
+  } = params;
+
+  const areaById = new Map<number, any>();
+  for (const a of rawAreas || []) areaById.set(Number(a.id), a);
+  const userById = new Map<number, (typeof scopedUsers)[number]>();
+  for (const u of scopedUsers) userById.set(Number(u.id), u);
+
+  // ===== 1. AREA RECAP SUMMARY =====
+  const areaEntryMap = new Map<
+    string,
+    {
+      areaId: number | null;
+      areaCode: string;
+      areaName: string;
+      memberIds: Set<number>;
+      hadirMembers: Set<number>;
+      iscMembers: Set<number>;
+      liburMembers: Set<number>;
+      hadirUserDates: Set<string>;
+      izinDays: number;
+      sakitDays: number;
+      cutiDays: number;
+      liburDays: number;
+      sellIn: ReturnType<typeof createEmptyMetricBucket>;
+      sellOut: ReturnType<typeof createEmptyMetricBucket>;
+      collectionCount: number;
+      totalCollectedAmount: number;
+      totalCollectionRemaining: number;
+      targetAmount: number;
+      targetTons: number;
+    }
+  >();
+
+  const ensureAreaEntry = (areaId: number | null, areaNameFallback?: string | null) => {
+    const aid = areaId && Number(areaId) > 0 ? Number(areaId) : null;
+    const areaMeta = aid ? areaById.get(aid) : null;
+    const key = aid ? String(aid) : 'none';
+    let entry = areaEntryMap.get(key);
+    if (!entry) {
+      entry = {
+        areaId: aid,
+        areaCode: String(areaMeta?.code || ''),
+        areaName: String(areaMeta?.name || areaNameFallback || (aid ? `Area #${aid}` : 'Tanpa Area')),
+        memberIds: new Set<number>(),
+        hadirMembers: new Set<number>(),
+        iscMembers: new Set<number>(),
+        liburMembers: new Set<number>(),
+        hadirUserDates: new Set<string>(),
+        izinDays: 0,
+        sakitDays: 0,
+        cutiDays: 0,
+        liburDays: 0,
+        sellIn: createEmptyMetricBucket(),
+        sellOut: createEmptyMetricBucket(),
+        collectionCount: 0,
+        totalCollectedAmount: 0,
+        totalCollectionRemaining: 0,
+        targetAmount: 0,
+        targetTons: 0,
+      };
+      areaEntryMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  for (const u of scopedUsers) {
+    const targetAid =
+      filterAreaId && u.areaIds.includes(filterAreaId)
+        ? filterAreaId
+        : u.areaId || u.areaIds[0] || null;
+    const entry = ensureAreaEntry(targetAid, u.areaName);
+    entry.memberIds.add(u.id);
+  }
+
+  for (const v of attendanceVisits) {
+    const uid = Number(v.userId ?? v.user_id ?? 0);
+    const u = userById.get(uid);
+    const aid = v.areaId ?? v.area_id ?? u?.areaId ?? u?.areaIds[0] ?? null;
+    if (filterAreaId && Number(aid || 0) !== filterAreaId) continue;
+    const entry = ensureAreaEntry(aid, v.areaName ?? v.area_name ?? u?.areaName);
+    entry.hadirMembers.add(uid);
+    const dk = String(v.dateKey ?? v.date_key ?? '');
+    if (dk) entry.hadirUserDates.add(`${uid}:${dk}`);
+  }
+
+  for (const ab of absenceReports) {
+    const uid = Number(ab.userId ?? ab.user_id ?? 0);
+    const u = userById.get(uid);
+    const aid = ab.areaId ?? ab.area_id ?? u?.areaId ?? u?.areaIds[0] ?? null;
+    if (filterAreaId && Number(aid || 0) !== filterAreaId) continue;
+    const entry = ensureAreaEntry(aid, ab.areaName ?? ab.area_name ?? u?.areaName);
+    const abType = String(ab.absenceType ?? ab.absence_type ?? '');
+    if (abType === 'Libur') {
+      entry.liburDays += 1;
+      entry.liburMembers.add(uid);
+    } else if (abType === 'Sakit') {
+      entry.sakitDays += 1;
+      entry.iscMembers.add(uid);
+    } else if (abType === 'Cuti') {
+      entry.cutiDays += 1;
+      entry.iscMembers.add(uid);
+    } else if (abType === 'Izin') {
+      entry.izinDays += 1;
+      entry.iscMembers.add(uid);
+    }
+  }
+
+  // Exact Sell In / Sell Out amounts & weights from salesRows (already filtered by area/subarea/tx/role)
+  for (const s of salesRows) {
+    const uid = Number(s.userId ?? s.user_id ?? 0);
+    const u = userById.get(uid);
+    const aid = s.areaId ?? s.area_id ?? u?.areaId ?? u?.areaIds[0] ?? null;
+    if (filterAreaId && Number(aid || 0) !== filterAreaId) continue;
+    const entry = ensureAreaEntry(aid, s.areaName ?? s.area_name ?? u?.areaName);
+    const txType = (s.transactionType ?? s.transaction_type ?? 'sell_in') === 'sell_out' ? 'sell_out' : 'sell_in';
+    const bucket = txType === 'sell_out' ? entry.sellOut : entry.sellIn;
+    const qty = Number(s.quantity || 0);
+    const amt = Number(s.totalAmount ?? s.total_amount ?? 0);
+    const pid = Number(s.productId ?? s.product_id ?? 0);
+    const prod = pid ? productMap.get(pid) : null;
+    const grams = qty * Number(s.gramasiGrams ?? s.gramasi_grams ?? prod?.gramasi_grams ?? 0);
+    const orderUnit = String(s.orderUnit ?? s.order_unit ?? '').toLowerCase();
+    const orderQty = Number(s.orderQty ?? s.order_qty ?? 0);
+
+    bucket.amount += amt;
+    bucket.packQty += qty;
+    bucket.weightGrams += grams;
+    if ((orderUnit === 'ctn' || orderUnit === 'dus') && orderQty > 0) {
+      bucket.ctnOrderQty += orderQty;
+    } else if (orderQty > 0) {
+      bucket.packOrderQty += orderQty;
+    } else {
+      bucket.packOrderQty += qty;
+    }
+  }
+
+  for (const c of collectionReports) {
+    const uid = Number(c.userId ?? c.user_id ?? 0);
+    const u = userById.get(uid);
+    const aid = c.areaId ?? c.area_id ?? u?.areaId ?? u?.areaIds[0] ?? null;
+    if (filterAreaId && Number(aid || 0) !== filterAreaId) continue;
+    const entry = ensureAreaEntry(aid, c.areaName ?? c.area_name ?? u?.areaName);
+    entry.collectionCount += 1;
+    entry.totalCollectedAmount += Number(c.collectedAmount ?? c.collected_amount ?? 0);
+    entry.totalCollectionRemaining += Number(c.remainingAmount ?? c.remaining_amount ?? 0);
+  }
+
+  for (const t of rawTargets) {
+    const uid = Number(t.user_id || 0);
+    const u = userById.get(uid);
+    if (!u) continue;
+    const aid = u.areaId ?? u.areaIds[0] ?? null;
+    if (filterAreaId && Number(aid || 0) !== filterAreaId) continue;
+    const entry = ensureAreaEntry(aid, u.areaName);
+    entry.targetAmount += Number(t.target_amount || 0);
+    entry.targetTons += Number(t.target_tons || 0);
+  }
+
+  const totalAreaDays = Math.max(1, periodDays || 1);
+  const areaSummary = Array.from(areaEntryMap.values())
+    .filter((e) => !filterAreaId || e.areaId === filterAreaId)
+    .map((e) => {
+      e.sellIn.weightKg = gramsToKg(e.sellIn.weightGrams);
+      e.sellIn.weightTons = gramsToTons(e.sellIn.weightGrams);
+      e.sellOut.weightKg = gramsToKg(e.sellOut.weightGrams);
+      e.sellOut.weightTons = gramsToTons(e.sellOut.weightGrams);
+
+      const memberCount = e.memberIds.size;
+      const hadirMembers = e.hadirMembers.size;
+      const izinSakitCutiMembers = e.iscMembers.size;
+      const liburMembers = e.liburMembers.size;
+      const accountedMembers = new Set([...e.hadirMembers, ...e.iscMembers, ...e.liburMembers]).size;
+      const alphaMembers = Math.max(0, memberCount - accountedMembers);
+
+      const hadirDays = e.hadirUserDates.size;
+      const izinSakitCutiDays = e.izinDays + e.sakitDays + e.cutiDays;
+      const expectedPersonDays = memberCount * totalAreaDays;
+      const alphaDays = Math.max(0, expectedPersonDays - (hadirDays + izinSakitCutiDays + e.liburDays));
+      const attendanceDenom = Math.max(1, hadirDays + izinSakitCutiDays + alphaDays);
+      const attendancePct =
+        memberCount > 0 ? Math.min(100, Math.round((hadirDays / attendanceDenom) * 1000) / 10) : 0;
+
+      const totalAmount = e.sellIn.amount + e.sellOut.amount;
+      const totalPackQty = e.sellIn.packQty + e.sellOut.packQty;
+      const totalCtnOrderQty = e.sellIn.ctnOrderQty + e.sellOut.ctnOrderQty;
+      const totalPackOrderQty = e.sellIn.packOrderQty + e.sellOut.packOrderQty;
+      const totalWeightGrams = e.sellIn.weightGrams + e.sellOut.weightGrams;
+      const totalWeightKg = gramsToKg(totalWeightGrams);
+      const totalWeightTons = gramsToTons(totalWeightGrams);
+
+      const targetPctAmount =
+        e.targetAmount > 0 ? Math.round((totalAmount / e.targetAmount) * 1000) / 10 : null;
+      const targetPctTonnage =
+        e.targetTons > 0 ? Math.round((totalWeightTons / e.targetTons) * 1000) / 10 : null;
+      const targetAchievementPct = targetPctAmount ?? targetPctTonnage;
+
+      return {
+        areaId: e.areaId,
+        areaCode: e.areaCode,
+        areaName: e.areaName,
+        memberCount,
+        hadirMembers,
+        izinSakitCutiMembers,
+        liburMembers,
+        alphaMembers,
+        hadirDays,
+        izinDays: e.izinDays,
+        sakitDays: e.sakitDays,
+        cutiDays: e.cutiDays,
+        liburDays: e.liburDays,
+        izinSakitCutiDays,
+        alphaDays,
+        attendancePct,
+        sellIn: e.sellIn,
+        sellOut: e.sellOut,
+        totalAmount,
+        totalPackQty,
+        totalCtnOrderQty,
+        totalPackOrderQty,
+        totalWeightGrams,
+        totalWeightKg,
+        totalWeightTons,
+        collectionCount: e.collectionCount,
+        totalCollectedAmount: e.totalCollectedAmount,
+        totalCollectionRemaining: e.totalCollectionRemaining,
+        targetAmount: e.targetAmount,
+        targetTons: e.targetTons,
+        targetActualAmount: totalAmount,
+        targetActualTons: totalWeightTons,
+        targetPctAmount,
+        targetPctTonnage,
+        targetAchievementPct,
+        targetSourceLabel:
+          e.targetAmount > 0 || e.targetTons > 0
+            ? 'Akumulasi Target Personil Area'
+            : 'Belum ada target area terpasang',
+      };
+    })
+    .sort((a, b) => b.totalAmount - a.totalAmount || a.areaName.localeCompare(b.areaName));
+
+  // ===== 2. STORE / CUSTOMER RECAP SUMMARY =====
+  const custById = new Map<number, any>();
+  const custByNormName = new Map<string, any>();
+  const normName = (v: unknown) =>
+    String(v || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+
+  for (const c of rawCustomers || []) {
+    custById.set(Number(c.id), c);
+    const nk = normName(c.name);
+    if (nk && !custByNormName.has(nk)) custByNormName.set(nk, c);
+  }
+
+  const invoiceTotalsByCustId = new Map<number, { total: number; remaining: number }>();
+  for (const inv of rawInvoices || []) {
+    const cid = Number(inv.customer_id || 0);
+    if (!cid) continue;
+    const prev = invoiceTotalsByCustId.get(cid) || { total: 0, remaining: 0 };
+    prev.total += Number(inv.total_amount || 0);
+    prev.remaining += Number(inv.remaining_amount || 0);
+    invoiceTotalsByCustId.set(cid, prev);
+  }
+
+  const genericLocationSkip = new Set([
+    '',
+    '-',
+    'absen masuk lapangan',
+    'absen pulang lapangan',
+    'kantor / lapangan',
+  ]);
+
+  const storeMap = new Map<
+    string,
+    {
+      storeKey: string;
+      customerId: number | null;
+      customerCode: string;
+      storeName: string;
+      customerPhone: string;
+      customerAddress: string;
+      areaId: number | null;
+      areaName: string;
+      subAreaId: number | null;
+      subAreaName: string | null;
+      visitCount: number;
+      attendanceVisitCount: number;
+      dailyReportCount: number;
+      salesRepReportCount: number;
+      collectionVisitCount: number;
+      lastVisitAt: string | null;
+      lastVisitDateKey: string | null;
+      handledByMap: Map<number, { userId: number; fullName: string; userRole: any; employeeCategory: any }>;
+      sellIn: ReturnType<typeof createEmptyMetricBucket>;
+      sellOut: ReturnType<typeof createEmptyMetricBucket>;
+      totalCollectedAmount: number;
+      totalInvoiceAmountFromCol: number;
+      totalRemainingAmountFromCol: number;
+      collectionCount: number;
+      latestPaymentStatus: string;
+      latestPaymentAt: string | null;
+    }
+  >();
+
+  const ensureStore = (opts: {
+    customerId?: number | null;
+    rawName?: string | null;
+    areaId?: number | null;
+    areaName?: string | null;
+    subAreaId?: number | null;
+    subAreaName?: string | null;
+    customerCode?: string | null;
+    customerPhone?: string | null;
+    customerAddress?: string | null;
+  }) => {
+    const cid = opts.customerId && Number(opts.customerId) > 0 ? Number(opts.customerId) : null;
+    const rawStr = String(opts.rawName || '').trim();
+    const nk = normName(rawStr);
+    if (!cid && genericLocationSkip.has(nk)) return null;
+
+    const masterCust =
+      (cid ? custById.get(cid) : null) || (nk ? custByNormName.get(nk) : null) || null;
+    const resolvedCid = masterCust ? Number(masterCust.id) : cid;
+    const resolvedName = String(rawStr || masterCust?.name || '').trim();
+    const resolvedKey = resolvedCid ? `cust:${resolvedCid}` : `name:${normName(resolvedName)}`;
+    if (!resolvedName || resolvedKey === 'name:') return null;
+
+    let entry = storeMap.get(resolvedKey);
+    const resolvedAid =
+      opts.areaId ??
+      (masterCust?.area_id ? Number(masterCust.area_id) : null);
+    const resolvedSubId =
+      opts.subAreaId ??
+      (masterCust?.sub_area_id ? Number(masterCust.sub_area_id) : null);
+
+    if (!entry) {
+      entry = {
+        storeKey: resolvedKey,
+        customerId: resolvedCid,
+        customerCode: String(opts.customerCode || masterCust?.code || ''),
+        storeName: resolvedName,
+        customerPhone: String(opts.customerPhone || masterCust?.phone || ''),
+        customerAddress: String(opts.customerAddress || masterCust?.address || ''),
+        areaId: resolvedAid,
+        areaName: String(
+          opts.areaName ||
+            masterCust?.areas?.name ||
+            (resolvedAid ? areaById.get(resolvedAid)?.name : '') ||
+            '-'
+        ),
+        subAreaId: resolvedSubId,
+        subAreaName:
+          opts.subAreaName ||
+          masterCust?.sub_areas?.name ||
+          null,
+        visitCount: 0,
+        attendanceVisitCount: 0,
+        dailyReportCount: 0,
+        salesRepReportCount: 0,
+        collectionVisitCount: 0,
+        lastVisitAt: null,
+        lastVisitDateKey: null,
+        handledByMap: new Map(),
+        sellIn: createEmptyMetricBucket(),
+        sellOut: createEmptyMetricBucket(),
+        totalCollectedAmount: 0,
+        totalInvoiceAmountFromCol: 0,
+        totalRemainingAmountFromCol: 0,
+        collectionCount: 0,
+        latestPaymentStatus: 'Belum Ada Tagihan',
+        latestPaymentAt: null,
+      };
+      storeMap.set(resolvedKey, entry);
+    }
+    return entry;
+  };
+
+  const touchStoreVisit = (
+    entry: NonNullable<ReturnType<typeof ensureStore>>,
+    uid: number,
+    iso: string | null | undefined,
+    dateKey: string | null | undefined
+  ) => {
+    entry.visitCount += 1;
+    if (iso && (!entry.lastVisitAt || iso > entry.lastVisitAt)) {
+      entry.lastVisitAt = iso;
+      if (dateKey) entry.lastVisitDateKey = dateKey;
+    } else if (dateKey && (!entry.lastVisitDateKey || dateKey > entry.lastVisitDateKey)) {
+      entry.lastVisitDateKey = dateKey;
+    }
+    const u = userById.get(uid);
+    if (u && !entry.handledByMap.has(uid)) {
+      entry.handledByMap.set(uid, {
+        userId: u.id,
+        fullName: u.fullName,
+        userRole: u.role as any,
+        employeeCategory: u.employeeCategory as any,
+      });
+    }
+  };
+
+  const applyLineItemToBucket = (
+    entry: NonNullable<ReturnType<typeof ensureStore>>,
+    it: any,
+    fallbackTx: 'sell_in' | 'sell_out'
+  ) => {
+    const txType: 'sell_in' | 'sell_out' =
+      (it.transactionType || it.transaction_type || fallbackTx) === 'sell_out'
+        ? 'sell_out'
+        : 'sell_in';
+    if (transactionTypeFilter === 'sell_in' && txType !== 'sell_in') return;
+    if (transactionTypeFilter === 'sell_out' && txType !== 'sell_out') return;
+    const bucket = txType === 'sell_out' ? entry.sellOut : entry.sellIn;
+
+    const pid = Number(it.productId ?? it.product_id ?? 0);
+    const prod = pid ? productMap.get(pid) : null;
+    const orderUnit = String(it.orderUnit ?? it.order_unit ?? 'pack').toLowerCase();
+    const rawQty = Number(it.quantity ?? it.qty ?? 0);
+    const ppc = Number(it.packsPerCarton ?? it.packs_per_carton ?? prod?.packs_per_carton ?? 0);
+    const eqPacks =
+      Number(it.equivalentPacks ?? it.equivalent_packs ?? 0) ||
+      ((orderUnit === 'ctn' || orderUnit === 'dus') && ppc > 0 ? rawQty * ppc : rawQty);
+    const unitPrice = Number(it.unitPrice ?? it.unit_price ?? prod?.unit_price ?? 0);
+    const amt = Number(it.totalAmount ?? it.total_amount ?? 0) || Math.round(eqPacks * unitPrice);
+    const grams = eqPacks * Number(it.gramasiGrams ?? it.gramasi_grams ?? prod?.gramasi_grams ?? 0);
+
+    bucket.amount += amt;
+    bucket.packQty += eqPacks;
+    bucket.weightGrams += grams;
+    if ((orderUnit === 'ctn' || orderUnit === 'dus') && rawQty > 0) {
+      bucket.ctnOrderQty += rawQty;
+    } else {
+      bucket.packOrderQty += eqPacks;
+    }
+  };
+
+  for (const v of attendanceVisits) {
+    const uid = Number(v.userId ?? v.user_id ?? 0);
+    const u = userById.get(uid);
+    const entry = ensureStore({
+      rawName: v.clientName ?? v.client_name,
+      areaId: v.areaId ?? v.area_id ?? u?.areaId,
+      areaName: v.areaName ?? v.area_name ?? u?.areaName,
+      subAreaId: v.subAreaId ?? v.sub_area_id ?? u?.subAreaId,
+      subAreaName: v.subAreaName ?? v.sub_area_name ?? u?.subAreaName,
+    });
+    if (!entry) continue;
+    entry.attendanceVisitCount += 1;
+    touchStoreVisit(entry, uid, v.capturedAt ?? v.captured_at, v.dateKey ?? v.date_key);
+  }
+
+  for (const d of dailyReports) {
+    const uid = Number(d.userId ?? d.user_id ?? 0);
+    const u = userById.get(uid);
+    const name = d.reportType === 'event' ? d.eventName || d.clientName : d.clientName;
+    const entry = ensureStore({
+      rawName: name,
+      areaId: d.areaId ?? u?.areaId,
+      areaName: d.areaName ?? u?.areaName,
+      subAreaId: d.subAreaId ?? u?.subAreaId,
+      subAreaName: d.subAreaName ?? u?.subAreaName,
+    });
+    if (!entry) continue;
+    entry.dailyReportCount += 1;
+    touchStoreVisit(entry, uid, d.reportedAt, d.dateKey);
+    const items = Array.isArray(d.salesItems) ? d.salesItems : [];
+    const defaultTx: 'sell_in' | 'sell_out' = d.transactionType === 'sell_in' ? 'sell_in' : 'sell_out';
+    for (const it of items) applyLineItemToBucket(entry, it, defaultTx);
+  }
+
+  for (const sr of salesRepReports) {
+    const uid = Number(sr.userId ?? sr.user_id ?? 0);
+    const u = userById.get(uid);
+    const name = sr.subType === 'noo' ? sr.outletName || sr.clientName : sr.clientName;
+    const entry = ensureStore({
+      customerId: sr.customerId,
+      rawName: name,
+      areaId: sr.areaId ?? u?.areaId,
+      areaName: sr.customerAreaName || sr.areaName || u?.areaName,
+      subAreaId: sr.subAreaId ?? u?.subAreaId,
+      subAreaName: sr.customerSubAreaName || sr.subAreaName || u?.subAreaName,
+      customerCode: sr.customerCode,
+      customerPhone: sr.customerPhone,
+      customerAddress: sr.customerAddress,
+    });
+    if (!entry) continue;
+    entry.salesRepReportCount += 1;
+    touchStoreVisit(entry, uid, sr.reportedAt, sr.dateKey);
+    if (sr.subType === 'po') {
+      const items = Array.isArray(sr.poItems) ? sr.poItems : [];
+      for (const it of items) applyLineItemToBucket(entry, it, 'sell_in');
+    }
+  }
+
+  for (const c of collectionReports) {
+    const uid = Number(c.userId ?? c.user_id ?? 0);
+    const u = userById.get(uid);
+    const entry = ensureStore({
+      customerId: c.customerId ?? c.customer_id,
+      rawName: c.customerName ?? c.customer_name,
+      areaId: c.areaId ?? c.area_id ?? u?.areaId,
+      areaName: c.areaName ?? c.area_name ?? u?.areaName,
+      subAreaId: c.subAreaId ?? c.sub_area_id ?? u?.subAreaId,
+      subAreaName: c.subAreaName ?? c.sub_area_name ?? u?.subAreaName,
+    });
+    if (!entry) continue;
+    entry.collectionVisitCount += 1;
+    entry.collectionCount += 1;
+    entry.totalCollectedAmount += Number(c.collectedAmount ?? c.collected_amount ?? 0);
+    entry.totalInvoiceAmountFromCol += Number(c.invoiceTotal ?? c.invoice_total ?? 0);
+    entry.totalRemainingAmountFromCol += Number(c.remainingAmount ?? c.remaining_amount ?? 0);
+    const visitedIso = c.visitedAt ?? c.visited_at ?? null;
+    if (visitedIso && (!entry.latestPaymentAt || visitedIso > entry.latestPaymentAt)) {
+      entry.latestPaymentAt = visitedIso;
+      entry.latestPaymentStatus = String(c.visitStatus ?? c.visit_status ?? 'Tercatat');
+    }
+    touchStoreVisit(entry, uid, visitedIso, c.dateKey ?? c.date_key);
+  }
+
+  // Include direct sales rows not mirrored from daily_report or sales_rep_po
+  for (const s of salesRows) {
+    const src = String(s.sourceType ?? s.source_type ?? 'direct');
+    if (src === 'daily_report' || src === 'sales_rep_po') continue;
+    const uid = Number(s.userId ?? s.user_id ?? 0);
+    const u = userById.get(uid);
+    const entry = ensureStore({
+      rawName: s.clientName ?? s.client_name,
+      areaId: s.areaId ?? s.area_id ?? u?.areaId,
+      areaName: s.areaName ?? s.area_name ?? u?.areaName,
+      subAreaId: s.subAreaId ?? s.sub_area_id ?? u?.subAreaId,
+      subAreaName: s.subAreaName ?? s.sub_area_name ?? u?.subAreaName,
+    });
+    if (!entry) continue;
+    touchStoreVisit(entry, uid, s.reportedAt ?? s.reported_at, s.dateKey ?? s.date_key);
+    applyLineItemToBucket(entry, s, (s.transactionType ?? s.transaction_type) === 'sell_out' ? 'sell_out' : 'sell_in');
+  }
+
+  const storeSummary = Array.from(storeMap.values())
+    .filter((st) => {
+      if (filterAreaId && st.areaId && st.areaId !== filterAreaId) return false;
+      if (filterSubAreaId && st.subAreaId && st.subAreaId !== filterSubAreaId) return false;
+      return true;
+    })
+    .map((st) => {
+      st.sellIn.weightKg = gramsToKg(st.sellIn.weightGrams);
+      st.sellIn.weightTons = gramsToTons(st.sellIn.weightGrams);
+      st.sellOut.weightKg = gramsToKg(st.sellOut.weightGrams);
+      st.sellOut.weightTons = gramsToTons(st.sellOut.weightGrams);
+
+      const invMeta = st.customerId ? invoiceTotalsByCustId.get(st.customerId) : null;
+      const totalInvoiceAmount = invMeta ? invMeta.total : st.totalInvoiceAmountFromCol;
+      const totalRemainingAmount = invMeta ? invMeta.remaining : st.totalRemainingAmountFromCol;
+      const latestPaymentStatus =
+        st.collectionCount > 0
+          ? st.latestPaymentStatus
+          : totalInvoiceAmount > 0 && totalRemainingAmount <= 0
+          ? 'Lunas'
+          : totalRemainingAmount > 0
+          ? 'Belum Lunas'
+          : 'Belum Ada Tagihan';
+
+      const totalAmount = st.sellIn.amount + st.sellOut.amount;
+      const totalPackQty = st.sellIn.packQty + st.sellOut.packQty;
+      const totalCtnOrderQty = st.sellIn.ctnOrderQty + st.sellOut.ctnOrderQty;
+      const totalPackOrderQty = st.sellIn.packOrderQty + st.sellOut.packOrderQty;
+      const totalWeightGrams = st.sellIn.weightGrams + st.sellOut.weightGrams;
+
+      return {
+        storeKey: st.storeKey,
+        customerId: st.customerId,
+        customerCode: st.customerCode,
+        storeName: st.storeName,
+        customerPhone: st.customerPhone,
+        customerAddress: st.customerAddress,
+        areaId: st.areaId,
+        areaName: st.areaName,
+        subAreaId: st.subAreaId,
+        subAreaName: st.subAreaName,
+        visitCount: st.visitCount,
+        attendanceVisitCount: st.attendanceVisitCount,
+        dailyReportCount: st.dailyReportCount,
+        salesRepReportCount: st.salesRepReportCount,
+        collectionVisitCount: st.collectionVisitCount,
+        lastVisitAt: st.lastVisitAt,
+        lastVisitDateKey: st.lastVisitDateKey,
+        handledByUsers: Array.from(st.handledByMap.values()),
+        sellIn: st.sellIn,
+        sellOut: st.sellOut,
+        totalAmount,
+        totalPackQty,
+        totalCtnOrderQty,
+        totalPackOrderQty,
+        totalWeightGrams,
+        totalWeightKg: gramsToKg(totalWeightGrams),
+        totalWeightTons: gramsToTons(totalWeightGrams),
+        totalInvoiceAmount,
+        totalCollectedAmount: st.totalCollectedAmount,
+        totalRemainingAmount,
+        collectionCount: st.collectionCount,
+        latestPaymentStatus,
+        latestPaymentAt: st.latestPaymentAt,
+      };
+    })
+    .sort((a, b) => b.totalAmount - a.totalAmount || b.visitCount - a.visitCount);
+
+  return { areaSummary, storeSummary };
+}
+
 async function loadNooMetaFallbackMap(supabase: any): Promise<Record<string, NooChecklistMeta>> {
   try {
     const { data } = await supabase
@@ -1365,6 +2234,110 @@ async function saveAbsenceApprovalMetaEntry(
   } catch {
     // Non-fatal fallback persistence
   }
+}
+
+const CUSTOMER_EXTRA_META_SETTINGS_KEY = 'customer_extra_meta_json';
+
+interface CustomerExtraMeta {
+  outletType?: string;
+  terminDays?: number | null;
+  creditLimit?: number | null;
+}
+
+async function loadCustomerExtraMetaMap(
+  supabase: any
+): Promise<Record<string, CustomerExtraMeta>> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', CUSTOMER_EXTRA_META_SETTINGS_KEY)
+      .maybeSingle();
+    const parsed = safeJsonParse<Record<string, CustomerExtraMeta>>(data?.value, {});
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveCustomerExtraMetaEntries(
+  supabase: any,
+  entries: Record<string, CustomerExtraMeta>
+): Promise<void> {
+  const keys = Object.keys(entries || {});
+  if (keys.length === 0) return;
+  try {
+    const current = await loadCustomerExtraMetaMap(supabase);
+    for (const k of keys) {
+      const incoming = entries[k];
+      if (!incoming) continue;
+      current[k] = {
+        ...(current[k] || {}),
+        ...(incoming.outletType !== undefined
+          ? { outletType: String(incoming.outletType || '').trim() }
+          : {}),
+        ...(incoming.terminDays !== undefined
+          ? {
+              terminDays:
+                incoming.terminDays !== null && Number.isFinite(Number(incoming.terminDays))
+                  ? Math.max(0, Math.round(Number(incoming.terminDays)))
+                  : null,
+            }
+          : {}),
+        ...(incoming.creditLimit !== undefined
+          ? {
+              creditLimit:
+                incoming.creditLimit !== null && Number.isFinite(Number(incoming.creditLimit))
+                  ? Math.max(0, Math.round(Number(incoming.creditLimit)))
+                  : null,
+            }
+          : {}),
+      };
+    }
+    await supabase.from('app_settings').upsert({
+      key: CUSTOMER_EXTRA_META_SETTINGS_KEY,
+      value: JSON.stringify(current),
+    });
+  } catch {
+    // Non-fatal fallback persistence
+  }
+}
+
+function mapCustomerRow(
+  c: any,
+  extraMetaMap?: Record<string, CustomerExtraMeta>,
+  areaNameOverride?: string | null,
+  subAreaNameOverride?: string | null,
+  invoiceAgg?: { unpaidCount: number; totalRemaining: number } | null
+) {
+  const meta = extraMetaMap ? extraMetaMap[String(c.id)] : undefined;
+  return {
+    id: Number(c.id),
+    code: String(c.code || ''),
+    name: String(c.name || ''),
+    phone: String(c.phone || ''),
+    address: String(c.address || ''),
+    areaId: c.area_id ? Number(c.area_id) : null,
+    areaName: c.areas?.name || areaNameOverride || null,
+    subAreaId: c.sub_area_id ? Number(c.sub_area_id) : null,
+    subAreaName: c.sub_areas?.name || subAreaNameOverride || null,
+    outletType: String(c.outlet_type ?? meta?.outletType ?? '').trim(),
+    terminDays:
+      c.termin_days !== undefined && c.termin_days !== null
+        ? Number(c.termin_days)
+        : meta?.terminDays ?? null,
+    creditLimit:
+      c.credit_limit !== undefined && c.credit_limit !== null
+        ? Number(c.credit_limit)
+        : meta?.creditLimit ?? null,
+    isActive: Boolean(c.is_active),
+    ...(invoiceAgg
+      ? {
+          unpaidCount: invoiceAgg.unpaidCount,
+          totalRemaining: invoiceAgg.totalRemaining,
+        }
+      : {}),
+  };
 }
 
 function resolveAbsenceApprovalFromRow(
@@ -2213,7 +3186,14 @@ export async function handleSupabaseApiRequest<T>(
     let nooHierarchyHistory: ReturnType<typeof resolveNooHierarchyScope> | null = null;
     const scopeUserMap = new Map<
       number,
-      { id: number; fullName: string; phone: string; role: string; employeeCategory: string }
+      {
+        id: number;
+        fullName: string;
+        phone: string;
+        role: string;
+        employeeCategory: string;
+        leaderName: string | null;
+      }
     >();
     scopeUserMap.set(Number(user.id), {
       id: Number(user.id),
@@ -2221,6 +3201,7 @@ export async function handleSupabaseApiRequest<T>(
       phone: user.phone,
       role: user.role,
       employeeCategory: user.employeeCategory,
+      leaderName: user.leaderName || null,
     });
     let historyTeamMembers: Array<{
       id: number;
@@ -2252,6 +3233,7 @@ export async function handleSupabaseApiRequest<T>(
           phone: u.phone,
           role: u.role,
           employeeCategory: u.employeeCategory,
+          leaderName: u.leaderName || null,
         });
       }
 
@@ -2402,6 +3384,7 @@ export async function handleSupabaseApiRequest<T>(
           role: ownerId === Number(user.id) ? user.role : 'Karyawan',
           employeeCategory:
             ownerId === Number(user.id) ? user.employeeCategory : 'Sales Representatif',
+          leaderName: ownerId === Number(user.id) ? user.leaderName || null : null,
         }
       );
     };
@@ -2548,6 +3531,7 @@ export async function handleSupabaseApiRequest<T>(
         userPhone: owner.phone,
         userRole: owner.role,
         employeeCategory: owner.employeeCategory,
+        leaderName: owner.leaderName ?? null,
         areaId: sr.area_id ? Number(sr.area_id) : null,
         areaName: sr.area_name || null,
         subAreaId: sr.sub_area_id ? Number(sr.sub_area_id) : null,
@@ -3237,28 +4221,93 @@ export async function handleSupabaseApiRequest<T>(
 
   // 7. CUSTOMERS
   if (pathname === '/api/customers' && method === 'GET') {
-    const { data, error } = await supabase.from('customers').select('*, areas(name), sub_areas(name)').order('name', { ascending: true });
-    if (error) throw new ApiError(error.message, 400);
+    const [custRes, extraMetaMap, unpaidInvRes] = await Promise.all([
+      supabase
+        .from('customers')
+        .select('*, areas(name), sub_areas(name)')
+        .order('name', { ascending: true }),
+      loadCustomerExtraMetaMap(supabase),
+      supabase
+        .from('invoices')
+        .select('customer_id, remaining_amount')
+        .gt('remaining_amount', 0),
+    ]);
+    if (custRes.error) throw new ApiError(custRes.error.message, 400);
+
+    const invAggByCust = new Map<number, { unpaidCount: number; totalRemaining: number }>();
+    for (const inv of unpaidInvRes.data || []) {
+      const cid = Number(inv.customer_id);
+      if (!cid) continue;
+      const cur = invAggByCust.get(cid) || { unpaidCount: 0, totalRemaining: 0 };
+      cur.unpaidCount += 1;
+      cur.totalRemaining += Number(inv.remaining_amount || 0);
+      invAggByCust.set(cid, cur);
+    }
+
     return {
-      customers: (data || []).map((c: any) => ({
-        id: c.id,
-        code: c.code,
-        name: c.name,
-        phone: c.phone,
-        address: c.address,
-        areaId: c.area_id,
-        areaName: c.areas?.name || null,
-        subAreaId: c.sub_area_id,
-        subAreaName: c.sub_areas?.name || null,
-        isActive: c.is_active,
-      })),
+      customers: (custRes.data || []).map((c: any) =>
+        mapCustomerRow(
+          c,
+          extraMetaMap,
+          null,
+          null,
+          invAggByCust.get(Number(c.id)) || { unpaidCount: 0, totalRemaining: 0 }
+        )
+      ),
     } as T;
   }
 
   if (pathname === '/api/sales-rep/customers' && method === 'GET') {
-    const { data, error } = await supabase.from('customers').select('*, areas(name), sub_areas(name)').eq('is_active', true).order('name', { ascending: true });
-    if (error) throw new ApiError(error.message, 400);
-    return { customers: data || [] } as T;
+    const viewer = await verifySessionUser(authToken);
+    if (!viewer) throw new ApiError('Unauthorized', 401);
+
+    const [custRes, usersRes, areasRes, subAreasRes, roleOverrides, extraMetaMap] = await Promise.all([
+      supabase
+        .from('customers')
+        .select('*, areas(name), sub_areas(name)')
+        .eq('is_active', true)
+        .order('name', { ascending: true }),
+      supabase
+        .from('users')
+        .select('id, full_name, phone, role, employee_category, leader_id, area_id, sub_area_id, area_ids_json, is_active'),
+      supabase.from('areas').select('*').order('name', { ascending: true }),
+      supabase.from('sub_areas').select('*, areas(code, name)').order('name', { ascending: true }),
+      loadUserRoleOverrides(supabase),
+      loadCustomerExtraMetaMap(supabase),
+    ]);
+    if (custRes.error) throw new ApiError(custRes.error.message, 400);
+
+    const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverrides);
+    const scope = resolveSalesRepHierarchyScope(
+      viewer,
+      rawUsers,
+      areasRes.data || [],
+      subAreasRes.data || []
+    );
+
+    const mappedCustomers = (custRes.data || [])
+      .filter((c: any) => scope.isCustomerInScope(c))
+      .map((c: any) =>
+        mapCustomerRow(
+          c,
+          extraMetaMap,
+          c.area_id ? scope.areaById.get(Number(c.area_id))?.name || null : null,
+          c.sub_area_id ? scope.subAreaById.get(Number(c.sub_area_id))?.name || null : null
+        )
+      );
+
+    return {
+      customers: mappedCustomers,
+      scopedAreas: scope.scopedAreas,
+      scopedSubAreas: scope.scopedSubAreas,
+      scopeInfo: {
+        isCrossArea: scope.isCrossArea,
+        isManagementRole: scope.isManagementRole,
+        hasScopeAccess: scope.hasScopeAccess,
+        isSubAreaRestricted: scope.isSubAreaRestricted,
+        scopeDescription: scope.scopeDescription,
+      },
+    } as T;
   }
 
   // 8. USERS (ADMIN)
@@ -3497,6 +4546,9 @@ export async function handleSupabaseApiRequest<T>(
       areasRes,
       subAreasRes,
       productsRes,
+      customersRes,
+      invoicesRes,
+      targetsRes,
       attendanceRes,
       dailyRes,
       salesRes,
@@ -3508,6 +4560,9 @@ export async function handleSupabaseApiRequest<T>(
       supabase.from('areas').select('*').order('name', { ascending: true }),
       supabase.from('sub_areas').select('*, areas(code, name)').order('name', { ascending: true }),
       supabase.from('products').select('id, sku, name, category, unit, unit_price, packs_per_carton, gramasi_grams'),
+      supabase.from('customers').select('id, code, name, phone, address, area_id, sub_area_id, is_active, areas(name), sub_areas(name)'),
+      supabase.from('invoices').select('id, customer_id, total_amount, paid_amount, remaining_amount'),
+      supabase.from('sales_targets').select('*'),
       supabase.from('attendance_visits').select('*').gte('date_key', startDate).lte('date_key', endDate),
       supabase.from('daily_reports').select('*').gte('date_key', startDate).lte('date_key', endDate),
       supabase.from('sales_reports').select('*').gte('date_key', startDate).lte('date_key', endDate),
@@ -3516,7 +4571,8 @@ export async function handleSupabaseApiRequest<T>(
       supabase.from('absence_reports').select('*').or(`and(date_key.gte.${startDate},date_key.lte.${endDate}),and(start_date.lte.${endDate},end_date.gte.${startDate})`),
     ]);
 
-    const rawUsers = usersRes.data || [];
+    const roleOverridesWa = await loadUserRoleOverrides(supabase);
+    const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverridesWa);
     const rawAreas = areasRes.data || [];
     const areaMap = new Map(rawAreas.map((a: any) => [Number(a.id), a]));
     const productMap = new Map((productsRes.data || []).map((p: any) => [Number(p.id), p]));
@@ -3574,6 +4630,8 @@ export async function handleSupabaseApiRequest<T>(
       if (specificUserIds && specificUserIds.size > 0 && !specificUserIds.has(u.id)) return false;
       return true;
     });
+
+    const filteredUserIdSet = new Set(filteredUsers.map((u) => u.id));
 
     const startDt = new Date(startDate);
     const endDt = new Date(endDate);
@@ -3725,11 +4783,11 @@ export async function handleSupabaseApiRequest<T>(
     };
 
     const totalSellInAmt = employeesData.reduce((sum, e) => sum + e.sellIn.amount, 0);
-    const totalSellInQty = employeesData.reduce((sum, e) => sum + e.sellIn.qty, 0);
+    const totalSellInQty = employeesData.reduce((sum, e) => sum + e.sellIn.packQty, 0);
     const totalSellInGrams = employeesData.reduce((sum, e) => sum + (e.sellIn.weightKg * 1000), 0);
 
     const totalSellOutAmt = employeesData.reduce((sum, e) => sum + e.sellOut.amount, 0);
-    const totalSellOutQty = employeesData.reduce((sum, e) => sum + e.sellOut.qty, 0);
+    const totalSellOutQty = employeesData.reduce((sum, e) => sum + e.sellOut.packQty, 0);
     const totalSellOutGrams = employeesData.reduce((sum, e) => sum + (e.sellOut.weightKg * 1000), 0);
 
     const totalAmount = totalSellInAmt + totalSellOutAmt;
@@ -3768,6 +4826,75 @@ export async function handleSupabaseApiRequest<T>(
       totalCollectedAmount,
     };
 
+    const waSummaryData = buildAreaAndStoreSummary({
+      scopedUsers: filteredUsers,
+      rawAreas,
+      rawCustomers: customersRes.data || [],
+      rawInvoices: invoicesRes.data || [],
+      rawTargets: targetsRes.data || [],
+      productMap,
+      attendanceVisits: (attendanceRes.data || []).filter((v: any) =>
+        filteredUserIdSet.has(Number(v.user_id))
+      ),
+      dailyReports: (dailyRes.data || [])
+        .filter((d: any) => filteredUserIdSet.has(Number(d.user_id)))
+        .map((d: any) => ({
+          userId: Number(d.user_id),
+          reportType: d.report_type,
+          transactionType: d.transaction_type || 'sell_out',
+          dateKey: d.date_key,
+          clientName: d.client_name || '',
+          eventName: d.event_name || '',
+          areaId: d.area_id ? Number(d.area_id) : null,
+          areaName: d.area_name || null,
+          subAreaId: d.sub_area_id ? Number(d.sub_area_id) : null,
+          subAreaName: d.sub_area_name || null,
+          salesItems: safeJsonParse<any[]>(d.sales_items_json, []),
+          reportedAt: d.reported_at,
+        })),
+      salesRepReports: (salesRepRes.data || [])
+        .filter((sr: any) => filteredUserIdSet.has(Number(sr.user_id)))
+        .map((sr: any) => ({
+          userId: Number(sr.user_id),
+          subType: sr.sub_type,
+          dateKey: sr.date_key,
+          clientName: sr.client_name || '',
+          outletName: sr.outlet_name || '',
+          customerId: sr.customer_id ? Number(sr.customer_id) : null,
+          customerCode: sr.customer_code || '',
+          customerPhone: sr.customer_phone || '',
+          customerAddress: sr.customer_address || '',
+          customerAreaName: sr.customer_area_name || '',
+          customerSubAreaName: sr.customer_sub_area_name || '',
+          areaId: sr.area_id ? Number(sr.area_id) : null,
+          areaName: sr.area_name || null,
+          subAreaId: sr.sub_area_id ? Number(sr.sub_area_id) : null,
+          subAreaName: sr.sub_area_name || null,
+          poItems: safeJsonParse<any[]>(sr.po_items_json, []),
+          reportedAt: sr.reported_at,
+        })),
+      collectionReports: (collectionRes.data || []).filter((c: any) =>
+        filteredUserIdSet.has(Number(c.user_id))
+      ),
+      absenceReports: (absenceRes.data || []).filter((a: any) =>
+        filteredUserIdSet.has(Number(a.user_id))
+      ),
+      salesRows: (salesRes.data || []).filter((s: any) => {
+        if (!filteredUserIdSet.has(Number(s.user_id))) return false;
+        if (transactionTypeFilter === 'sell_in' && (s.transaction_type || 'sell_in') !== 'sell_in') {
+          return false;
+        }
+        if (transactionTypeFilter === 'sell_out' && (s.transaction_type || 'sell_in') !== 'sell_out') {
+          return false;
+        }
+        return true;
+      }),
+      periodDays: totalDays,
+      filterAreaId,
+      filterSubAreaId,
+      transactionTypeFilter,
+    });
+
     const areaLabel = filterAreaId ? areaMap.get(filterAreaId)?.name || 'Area Terpilih' : 'Semua Area / Nasional';
     const subAreaLabel = filterSubAreaId ? 'Sub Area Terpilih' : 'Semua Sub Area';
     const categoryLabel = filterCategory || 'Semua Jabatan/Peran';
@@ -3793,8 +4920,8 @@ export async function handleSupabaseApiRequest<T>(
       availableEmployees,
       attendanceSummary,
       salesSummary,
-      areaSummary: [],
-      storeSummary: [],
+      areaSummary: waSummaryData.areaSummary,
+      storeSummary: waSummaryData.storeSummary,
       groups: [],
       employees: employeesData,
     };
@@ -3825,6 +4952,7 @@ export async function handleSupabaseApiRequest<T>(
     const filterStatus = (searchParams.get('status') || '').trim();
     const filterReportType = (searchParams.get('reportType') || '').trim();
     const filterTransactionType = (searchParams.get('transactionType') || '').trim();
+    const filterRole = (searchParams.get('role') || '').trim();
     const sortBy = (searchParams.get('sortBy') || 'latest').trim();
 
     const [
@@ -3832,6 +4960,9 @@ export async function handleSupabaseApiRequest<T>(
       areasRes,
       subAreasRes,
       productsRes,
+      customersRes,
+      invoicesRes,
+      targetsRes,
       attendanceRes,
       todayAttendanceRes,
       dailyRes,
@@ -3851,6 +4982,9 @@ export async function handleSupabaseApiRequest<T>(
       supabase.from('areas').select('*').order('name', { ascending: true }),
       supabase.from('sub_areas').select('*, areas(code, name)').order('name', { ascending: true }),
       supabase.from('products').select('id, sku, name, category, unit, unit_price, packs_per_carton, gramasi_grams'),
+      supabase.from('customers').select('id, code, name, phone, address, area_id, sub_area_id, is_active, areas(name), sub_areas(name)'),
+      supabase.from('invoices').select('id, customer_id, total_amount, paid_amount, remaining_amount'),
+      supabase.from('sales_targets').select('*'),
       supabase
         .from('attendance_visits')
         .select('*')
@@ -3991,6 +5125,7 @@ export async function handleSupabaseApiRequest<T>(
       const u = userById.get(uid);
       if (filterUserId && uid !== filterUserId) return false;
       if (filterLeaderId && u?.leaderId !== filterLeaderId) return false;
+      if (filterRole && u?.role !== filterRole) return false;
       if (filterAreaId) {
         const matchesRecArea = recAreaId ? Number(recAreaId) === filterAreaId : false;
         const matchesUserArea = u
@@ -4029,6 +5164,15 @@ export async function handleSupabaseApiRequest<T>(
       if (!userMatchesFilters(Number(s.user_id), s.area_id, s.sub_area_id)) return false;
       if (filterTransactionType && filterTransactionType !== 'all') {
         if ((s.transaction_type || 'sell_in') !== filterTransactionType) return false;
+      }
+      if (filterReportType) {
+        if (filterReportType === 'sales_rep' || filterReportType === 'sales_po') {
+          if ((s.source_type || 'direct') !== 'sales_rep_po') return false;
+        } else if (['spg_stay', 'spg_mobile', 'event'].includes(filterReportType)) {
+          if ((s.source_type || '') !== filterReportType) return false;
+        } else {
+          return false;
+        }
       }
       return true;
     });
@@ -4093,6 +5237,7 @@ export async function handleSupabaseApiRequest<T>(
     }
 
     const filteredAttendance = scopedAttendance.filter((v: any) => {
+      if (filterReportType && filterReportType !== 'attendance') return false;
       if (filterStatus && (v.visit_status || '') !== filterStatus) return false;
       return true;
     });
@@ -4150,7 +5295,10 @@ export async function handleSupabaseApiRequest<T>(
     // Map daily reports
     const filteredDaily = rawDaily.filter((d: any) => {
       if (!userMatchesFilters(Number(d.user_id), d.area_id, d.sub_area_id)) return false;
-      if (filterReportType && d.report_type !== filterReportType) return false;
+      if (filterReportType) {
+        if (!['spg_stay', 'spg_mobile', 'event'].includes(filterReportType)) return false;
+        if (d.report_type !== filterReportType) return false;
+      }
       if (filterTransactionType && filterTransactionType !== 'all') {
         if ((d.transaction_type || 'sell_out') !== filterTransactionType) return false;
       }
@@ -4219,6 +5367,14 @@ export async function handleSupabaseApiRequest<T>(
     const nooHierarchyAdmin = resolveNooHierarchyScope(viewer, rawUsers);
     const filteredSalesRep = rawSalesRep.filter((sr: any) => {
       if (!userMatchesFilters(Number(sr.user_id), sr.area_id, sr.sub_area_id)) return false;
+      if (filterReportType) {
+        if (filterReportType === 'sales_po' && sr.sub_type !== 'po') return false;
+        if (filterReportType === 'sales_offer' && sr.sub_type !== 'penawaran') return false;
+        if (filterReportType === 'sales_noo' && sr.sub_type !== 'noo') return false;
+        if (!['sales_rep', 'sales_po', 'sales_offer', 'sales_noo'].includes(filterReportType)) {
+          return false;
+        }
+      }
       if (sr.sub_type === 'noo' && !nooHierarchyAdmin.canViewCreator(Number(sr.user_id))) {
         return false;
       }
@@ -4301,9 +5457,10 @@ export async function handleSupabaseApiRequest<T>(
     });
 
     // Map collection reports
-    const filteredCollection = rawCollection.filter((cr: any) =>
-      userMatchesFilters(Number(cr.user_id), cr.area_id, cr.sub_area_id)
-    );
+    const filteredCollection = rawCollection.filter((cr: any) => {
+      if (filterReportType && filterReportType !== 'collector') return false;
+      return userMatchesFilters(Number(cr.user_id), cr.area_id, cr.sub_area_id);
+    });
 
     const collectionReports = filteredCollection.map((cr: any) => {
       const uid = Number(cr.user_id);
@@ -4348,9 +5505,10 @@ export async function handleSupabaseApiRequest<T>(
     });
 
     // Map absence reports
-    const filteredAbsence = rawAbsence.filter((ab: any) =>
-      userMatchesFilters(Number(ab.user_id), ab.area_id, ab.sub_area_id)
-    );
+    const filteredAbsence = rawAbsence.filter((ab: any) => {
+      if (filterReportType && filterReportType !== 'absence') return false;
+      return userMatchesFilters(Number(ab.user_id), ab.area_id, ab.sub_area_id);
+    });
 
     const absenceApprovalMetaMapAdmin = parseAbsenceApprovalMetaFromSettings(
       settingsMap.get(ABSENCE_APPROVAL_META_SETTINGS_KEY)
@@ -4420,7 +5578,12 @@ export async function handleSupabaseApiRequest<T>(
         id: Number(s.id),
         userId: uid,
         userName: u?.fullName || `User #${uid}`,
+        userRole: u?.role || 'Karyawan',
+        employeeCategory: u?.employeeCategory || 'Sales Representatif',
+        areaId: s.area_id ? Number(s.area_id) : u?.areaId || null,
         areaName: s.area_name || u?.areaName || null,
+        subAreaId: s.sub_area_id ? Number(s.sub_area_id) : u?.subAreaId || null,
+        subAreaName: s.sub_area_name || u?.subAreaName || null,
         dateKey: s.date_key,
         productSku: s.product_sku || '',
         productName: s.product_name || '',
@@ -4432,6 +5595,7 @@ export async function handleSupabaseApiRequest<T>(
         appliedUnitPrice: Number(s.applied_unit_price || s.unit_price || 0),
         totalAmount: Number(s.total_amount || 0),
         clientName: s.client_name || '',
+        notes: s.notes || '',
         reportedAt: s.reported_at,
         sourceType: s.source_type || 'direct',
         transactionType: (s.transaction_type || 'sell_in') as 'sell_in' | 'sell_out',
@@ -4491,6 +5655,7 @@ export async function handleSupabaseApiRequest<T>(
       if (u.role === 'Super Admin') return false;
       if (filterUserId && u.id !== filterUserId) return false;
       if (filterLeaderId && u.leaderId !== filterLeaderId) return false;
+      if (filterRole && u.role !== filterRole) return false;
       if (filterAreaId && u.areaId !== filterAreaId && !u.areaIds.includes(filterAreaId)) return false;
       if (filterSubAreaId && u.subAreaId !== filterSubAreaId) return false;
       return true;
@@ -4663,7 +5828,28 @@ export async function handleSupabaseApiRequest<T>(
 
     const leaderSpgReports = (leaderSpgRes.rows || []).filter((r) => {
       if (r.dateKey < startDate || r.dateKey > endDate) return false;
+      if (filterReportType && filterReportType !== 'spg_stay') return false;
       return userMatchesFilters(r.userId, r.areaId, null);
+    });
+
+    const viewerScope = resolveSalesRepHierarchyScope(viewer, rawUsers, rawAreas, rawSubAreas);
+    const { areaSummary, storeSummary } = buildAreaAndStoreSummary({
+      scopedUsers: filteredScopedUsers,
+      rawAreas,
+      rawCustomers: customersRes.data || [],
+      rawInvoices: invoicesRes.data || [],
+      rawTargets: targetsRes.data || [],
+      productMap,
+      attendanceVisits: records,
+      dailyReports,
+      salesRepReports,
+      collectionReports,
+      absenceReports,
+      salesRows,
+      periodDays,
+      filterAreaId,
+      filterSubAreaId,
+      transactionTypeFilter: filterTransactionType || 'all',
     });
 
     return {
@@ -4728,12 +5914,15 @@ export async function handleSupabaseApiRequest<T>(
       absenceReports,
       leaderSpgReports,
       salesRows,
-      scopeAreas: viewerRank >= 5 ? mappedAreas : mappedAreas.filter((a) => viewerAreaIds.includes(a.id)),
-      scopeSubAreas: viewerRank >= 5 ? mappedSubAreas : mappedSubAreas.filter((sa) => viewerAreaIds.includes(sa.areaId)),
+      scopeAreas: viewerRank >= 5 ? mappedAreas : mappedAreas.filter((a) => viewerScope.isAreaAllowed(a.id)),
+      scopeSubAreas:
+        viewerRank >= 5
+          ? mappedSubAreas
+          : mappedSubAreas.filter((sa) => viewerScope.isSubAreaAllowed(sa.id, sa.areaId)),
       scopeUsers: scopedUsers,
       scopeLeaders,
-      areaSummary: [],
-      storeSummary: [],
+      areaSummary,
+      storeSummary,
     } as T;
   }
 
@@ -5255,41 +6444,429 @@ export async function handleSupabaseApiRequest<T>(
     return { ok: true } as T;
   }
 
-  // 12. CUSTOMERS (POST, PUT)
+  // 12. CUSTOMERS (POST, PUT, BULK IMPORT)
   if (pathname === '/api/customers' && method === 'POST') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
-    const { code, name, phone, address, areaId, subAreaId } = bodyObj || {};
-    const { data, error } = await supabase.from('customers').insert({
-      code: String(code || '').trim().toUpperCase() || `CUST-${Date.now()}`,
-      name: String(name || '').trim(),
-      phone: phone || '',
-      address: address || '',
-      area_id: areaId ? Number(areaId) : null,
-      sub_area_id: subAreaId ? Number(subAreaId) : null,
-      is_active: true,
-    }).select().single();
+    const {
+      code,
+      name,
+      phone,
+      address,
+      areaId,
+      subAreaId,
+      outletType,
+      terminDays,
+      creditLimit,
+      isActive,
+    } = bodyObj || {};
+
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
+      throw new ApiError('Nama customer / toko wajib diisi.', 400);
+    }
+    const rawPhone = String(phone || '').trim();
+    if (rawPhone) {
+      const digits = rawPhone.replace(/\D/g, '');
+      if (/[^0-9+\-\s().]/.test(rawPhone) || digits.length < 8 || digits.length > 15) {
+        throw new ApiError('Format nomor HP tidak valid (8–15 digit angka).', 400);
+      }
+    }
+
+    let resolvedAreaId = areaId ? Number(areaId) : null;
+    const resolvedSubAreaId = subAreaId ? Number(subAreaId) : null;
+    const userRank = getRoleRank(user.role);
+    if (userRank >= 2 && userRank <= 5) {
+      const [usersRes, areasRes, subAreasRes, roleOverrides] = await Promise.all([
+        fetchAllSafeUsers(supabase),
+        supabase.from('areas').select('*'),
+        supabase.from('sub_areas').select('*, areas(code, name)'),
+        loadUserRoleOverrides(supabase),
+      ]);
+      const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverrides);
+      const scope = resolveSalesRepHierarchyScope(
+        user,
+        rawUsers,
+        areasRes.data || [],
+        subAreasRes.data || []
+      );
+      if (!scope.hasScopeAccess) {
+        throw new ApiError('Anda tidak memiliki penugasan Area untuk menambahkan customer.', 403);
+      }
+      if (!resolvedAreaId && !scope.isNationalNsmWithoutAreaLimit && scope.scopedAreas.length > 0) {
+        if (scope.scopedAreas.length === 1) {
+          resolvedAreaId = Number(scope.scopedAreas[0].id);
+        } else {
+          throw new ApiError('Area / wilayah customer wajib dipilih sesuai cakupan Anda.', 400);
+        }
+      }
+      if (resolvedAreaId && !scope.isAreaAllowed(resolvedAreaId)) {
+        throw new ApiError('Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+      if (resolvedSubAreaId && !scope.isSubAreaAllowed(resolvedSubAreaId, resolvedAreaId)) {
+        throw new ApiError('Sub Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+    }
+
+    const cleanCode = String(code || '').trim().toUpperCase();
+    if (cleanCode) {
+      const { data: existingByCode } = await supabase
+        .from('customers')
+        .select('id, name')
+        .ilike('code', cleanCode)
+        .maybeSingle();
+      if (existingByCode) {
+        throw new ApiError(
+          `Kode customer "${cleanCode}" sudah digunakan oleh "${existingByCode.name}".`,
+          400
+        );
+      }
+    }
+
+    const generatedCode =
+      cleanCode || `CUST-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+
+    const { data, error } = await supabase
+      .from('customers')
+      .insert({
+        code: generatedCode,
+        name: cleanName,
+        phone: rawPhone,
+        address: String(address || '').trim(),
+        area_id: resolvedAreaId,
+        sub_area_id: resolvedSubAreaId,
+        is_active: isActive !== undefined ? Boolean(isActive) : true,
+      })
+      .select('*, areas(name), sub_areas(name)')
+      .single();
     if (error) throw new ApiError(error.message, 400);
-    return { customer: data } as T;
+
+    const extraMetaPayload: CustomerExtraMeta = {
+      outletType: outletType !== undefined ? String(outletType || '').trim() : '',
+      terminDays:
+        terminDays !== undefined && terminDays !== null && terminDays !== ''
+          ? Math.max(0, Math.round(Number(terminDays)))
+          : null,
+      creditLimit:
+        creditLimit !== undefined && creditLimit !== null && creditLimit !== ''
+          ? Math.max(0, Math.round(Number(creditLimit)))
+          : null,
+    };
+    await saveCustomerExtraMetaEntries(supabase, {
+      [String(data.id)]: extraMetaPayload,
+    });
+    dispatchMonitoringUpdated('customers');
+
+    return {
+      customer: mapCustomerRow(data, { [String(data.id)]: extraMetaPayload }),
+    } as T;
+  }
+
+  if (pathname === '/api/customers/bulk-import' && method === 'POST') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+    const incomingRows = Array.isArray(bodyObj?.rows) ? bodyObj.rows : [];
+    if (incomingRows.length === 0) {
+      throw new ApiError('Tidak ada baris customer yang dikirim untuk diimpor.', 400);
+    }
+
+    const [custRes, usersRes, areasRes, subAreasRes, roleOverrides] = await Promise.all([
+      supabase.from('customers').select('*'),
+      fetchAllSafeUsers(supabase),
+      supabase.from('areas').select('*'),
+      supabase.from('sub_areas').select('*, areas(code, name)'),
+      loadUserRoleOverrides(supabase),
+    ]);
+    if (custRes.error) throw new ApiError(custRes.error.message, 400);
+
+    const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverrides);
+    const scope = resolveSalesRepHierarchyScope(
+      user,
+      rawUsers,
+      areasRes.data || [],
+      subAreasRes.data || []
+    );
+    const userRank = getRoleRank(user.role);
+    const isRestrictedMgmt = userRank >= 2 && userRank <= 5;
+    if (isRestrictedMgmt && !scope.hasScopeAccess) {
+      throw new ApiError('Anda belum memiliki penugasan Area untuk mengimpor Master Customer.', 403);
+    }
+
+    const existingList = custRes.data || [];
+    const existingById = new Map<number, any>(existingList.map((c: any) => [Number(c.id), c]));
+    const existingCodeSet = new Set<string>(
+      existingList.map((c: any) => String(c.code || '').trim().toUpperCase()).filter(Boolean)
+    );
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    const failedRows: Array<{ rowNumber: number; name: string; reason: string }> = [];
+    const extraMetaUpdates: Record<string, CustomerExtraMeta> = {};
+
+    for (let idx = 0; idx < incomingRows.length; idx++) {
+      const r = incomingRows[idx] || {};
+      const rowNum = Number(r.rowNumber || idx + 1);
+      const mode = r.mode === 'update' ? 'update' : r.mode === 'skip' ? 'skip' : 'create';
+      if (mode === 'skip') {
+        skippedCount += 1;
+        continue;
+      }
+
+      const cleanName = String(r.name || '').trim();
+      if (!cleanName) {
+        failedRows.push({ rowNumber: rowNum, name: cleanName || '(Kosong)', reason: 'Nama customer wajib diisi.' });
+        continue;
+      }
+
+      const rawPhone = String(r.phone || '').trim();
+      if (rawPhone) {
+        const digits = rawPhone.replace(/\D/g, '');
+        if (/[^0-9+\-\s().]/.test(rawPhone) || digits.length < 8 || digits.length > 15) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Format nomor HP tidak valid.' });
+          continue;
+        }
+      }
+
+      let areaIdVal = r.areaId ? Number(r.areaId) : null;
+      const subAreaIdVal = r.subAreaId ? Number(r.subAreaId) : null;
+
+      if (isRestrictedMgmt) {
+        if (!areaIdVal && !scope.isNationalNsmWithoutAreaLimit && scope.scopedAreas.length === 1) {
+          areaIdVal = Number(scope.scopedAreas[0].id);
+        }
+        if (!areaIdVal && !scope.isNationalNsmWithoutAreaLimit && scope.scopedAreas.length > 0) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Area customer wajib diisi sesuai cakupan Anda.' });
+          continue;
+        }
+        if (areaIdVal && !scope.isAreaAllowed(areaIdVal)) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Area berada di luar cakupan hirarki Anda.' });
+          continue;
+        }
+        if (subAreaIdVal && !scope.isSubAreaAllowed(subAreaIdVal, areaIdVal)) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Sub Area berada di luar cakupan hirarki Anda.' });
+          continue;
+        }
+      }
+
+      const extraMeta: CustomerExtraMeta = {
+        outletType: r.outletType !== undefined ? String(r.outletType || '').trim() : '',
+        terminDays:
+          r.terminDays !== undefined && r.terminDays !== null && r.terminDays !== ''
+            ? Math.max(0, Math.round(Number(r.terminDays)))
+            : null,
+        creditLimit:
+          r.creditLimit !== undefined && r.creditLimit !== null && r.creditLimit !== ''
+            ? Math.max(0, Math.round(Number(r.creditLimit)))
+            : null,
+      };
+
+      if (mode === 'update' && r.existingCustomerId) {
+        const targetId = Number(r.existingCustomerId);
+        const existingRow = existingById.get(targetId);
+        if (!existingRow) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Customer target update tidak ditemukan.' });
+          continue;
+        }
+        if (isRestrictedMgmt && !scope.isCustomerInScope(existingRow)) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Customer target berada di luar cakupan hirarki Anda.' });
+          continue;
+        }
+        const updatePayload: any = {
+          name: cleanName,
+          phone: rawPhone,
+          address: String(r.address || '').trim(),
+          area_id: areaIdVal,
+          sub_area_id: subAreaIdVal,
+          is_active: r.isActive !== undefined ? Boolean(r.isActive) : true,
+        };
+        const cleanCode = String(r.code || '').trim().toUpperCase();
+        if (cleanCode && cleanCode !== String(existingRow.code || '').trim().toUpperCase()) {
+          if (existingCodeSet.has(cleanCode)) {
+            failedRows.push({ rowNumber: rowNum, name: cleanName, reason: `Kode "${cleanCode}" sudah dipakai customer lain.` });
+            continue;
+          }
+          updatePayload.code = cleanCode;
+          existingCodeSet.add(cleanCode);
+        }
+        const { error: updErr } = await supabase
+          .from('customers')
+          .update(updatePayload)
+          .eq('id', targetId);
+        if (updErr) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: updErr.message || 'Gagal update customer.' });
+          continue;
+        }
+        extraMetaUpdates[String(targetId)] = extraMeta;
+        updatedCount += 1;
+      } else {
+        let cleanCode = String(r.code || '').trim().toUpperCase();
+        if (cleanCode && existingCodeSet.has(cleanCode)) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: `Kode "${cleanCode}" sudah terdaftar.` });
+          continue;
+        }
+        if (!cleanCode) {
+          let seq = 1;
+          do {
+            cleanCode = `CUST-${Date.now().toString(36).toUpperCase()}-${(idx + seq).toString().padStart(3, '0')}`;
+            seq += 1;
+          } while (existingCodeSet.has(cleanCode));
+        }
+        existingCodeSet.add(cleanCode);
+
+        const { data: inserted, error: insErr } = await supabase
+          .from('customers')
+          .insert({
+            code: cleanCode,
+            name: cleanName,
+            phone: rawPhone,
+            address: String(r.address || '').trim(),
+            area_id: areaIdVal,
+            sub_area_id: subAreaIdVal,
+            is_active: r.isActive !== undefined ? Boolean(r.isActive) : true,
+          })
+          .select('id')
+          .single();
+        if (insErr || !inserted) {
+          failedRows.push({ rowNumber: rowNum, name: cleanName, reason: insErr?.message || 'Gagal menyimpan customer baru.' });
+          continue;
+        }
+        extraMetaUpdates[String(inserted.id)] = extraMeta;
+        createdCount += 1;
+      }
+    }
+
+    if (Object.keys(extraMetaUpdates).length > 0) {
+      await saveCustomerExtraMetaEntries(supabase, extraMetaUpdates);
+    }
+    if (createdCount > 0 || updatedCount > 0) {
+      dispatchMonitoringUpdated('customers');
+    }
+
+    return {
+      createdCount,
+      updatedCount,
+      skippedCount,
+      failedRows,
+    } as T;
   }
 
   if (pathname.startsWith('/api/customers/') && method === 'PUT') {
     const user = await verifySessionUser(authToken);
     if (!user) throw new ApiError('Unauthorized', 401);
     const custId = Number(pathname.split('/').pop());
-    const { code, name, phone, address, areaId, subAreaId, isActive } = bodyObj || {};
+    const {
+      code,
+      name,
+      phone,
+      address,
+      areaId,
+      subAreaId,
+      outletType,
+      terminDays,
+      creditLimit,
+      isActive,
+    } = bodyObj || {};
+
+    const { data: existingCust, error: existErr } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', custId)
+      .maybeSingle();
+    if (existErr || !existingCust) {
+      throw new ApiError('Data customer tidak ditemukan.', 404);
+    }
+
+    const userRank = getRoleRank(user.role);
+    if (userRank >= 2 && userRank <= 5) {
+      const [usersRes, areasRes, subAreasRes, roleOverrides] = await Promise.all([
+        fetchAllSafeUsers(supabase),
+        supabase.from('areas').select('*'),
+        supabase.from('sub_areas').select('*, areas(code, name)'),
+        loadUserRoleOverrides(supabase),
+      ]);
+      const rawUsers = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverrides);
+      const scope = resolveSalesRepHierarchyScope(
+        user,
+        rawUsers,
+        areasRes.data || [],
+        subAreasRes.data || []
+      );
+      if (!scope.isCustomerInScope(existingCust)) {
+        throw new ApiError('Customer ini berada di luar cakupan hirarki Anda.', 403);
+      }
+      const nextAreaId = areaId !== undefined ? (areaId ? Number(areaId) : null) : existingCust.area_id;
+      const nextSubAreaId =
+        subAreaId !== undefined ? (subAreaId ? Number(subAreaId) : null) : existingCust.sub_area_id;
+      if (nextAreaId && !scope.isAreaAllowed(Number(nextAreaId))) {
+        throw new ApiError('Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+      if (nextSubAreaId && !scope.isSubAreaAllowed(Number(nextSubAreaId), nextAreaId ? Number(nextAreaId) : null)) {
+        throw new ApiError('Sub Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+    }
+
     const updatePayload: any = {};
-    if (code !== undefined) updatePayload.code = String(code).trim().toUpperCase();
-    if (name !== undefined) updatePayload.name = String(name).trim();
-    if (phone !== undefined) updatePayload.phone = phone;
-    if (address !== undefined) updatePayload.address = address;
+    if (code !== undefined) {
+      const cleanCode = String(code).trim().toUpperCase();
+      if (cleanCode && cleanCode !== String(existingCust.code || '').trim().toUpperCase()) {
+        const { data: dupCode } = await supabase
+          .from('customers')
+          .select('id, name')
+          .ilike('code', cleanCode)
+          .neq('id', custId)
+          .maybeSingle();
+        if (dupCode) {
+          throw new ApiError(`Kode customer "${cleanCode}" sudah digunakan oleh "${dupCode.name}".`, 400);
+        }
+      }
+      updatePayload.code = cleanCode || existingCust.code;
+    }
+    if (name !== undefined) {
+      const cleanName = String(name).trim();
+      if (!cleanName) throw new ApiError('Nama customer / toko wajib diisi.', 400);
+      updatePayload.name = cleanName;
+    }
+    if (phone !== undefined) updatePayload.phone = String(phone || '').trim();
+    if (address !== undefined) updatePayload.address = String(address || '').trim();
     if (areaId !== undefined) updatePayload.area_id = areaId ? Number(areaId) : null;
     if (subAreaId !== undefined) updatePayload.sub_area_id = subAreaId ? Number(subAreaId) : null;
     if (isActive !== undefined) updatePayload.is_active = Boolean(isActive);
 
-    const { data, error } = await supabase.from('customers').update(updatePayload).eq('id', custId).select().single();
+    const { data, error } = await supabase
+      .from('customers')
+      .update(updatePayload)
+      .eq('id', custId)
+      .select('*, areas(name), sub_areas(name)')
+      .single();
     if (error) throw new ApiError(error.message, 400);
-    return { customer: data } as T;
+
+    if (outletType !== undefined || terminDays !== undefined || creditLimit !== undefined) {
+      await saveCustomerExtraMetaEntries(supabase, {
+        [String(custId)]: {
+          ...(outletType !== undefined ? { outletType: String(outletType || '').trim() } : {}),
+          ...(terminDays !== undefined
+            ? {
+                terminDays:
+                  terminDays !== null && terminDays !== ''
+                    ? Math.max(0, Math.round(Number(terminDays)))
+                    : null,
+              }
+            : {}),
+          ...(creditLimit !== undefined
+            ? {
+                creditLimit:
+                  creditLimit !== null && creditLimit !== ''
+                    ? Math.max(0, Math.round(Number(creditLimit)))
+                    : null,
+              }
+            : {}),
+        },
+      });
+    }
+    const extraMetaMap = await loadCustomerExtraMetaMap(supabase);
+    dispatchMonitoringUpdated('customers');
+    return { customer: mapCustomerRow(data, extraMetaMap) } as T;
   }
 
   // 13. PRODUCTS PUT
@@ -5751,6 +7328,8 @@ export async function handleSupabaseApiRequest<T>(
       customerCode,
       customerPhone,
       customerAddress,
+      areaId,
+      subAreaId,
       offerNotes,
       offerStatus,
       followUpDate,
@@ -5778,6 +7357,26 @@ export async function handleSupabaseApiRequest<T>(
     const reportedIso = reportedAt ? new Date(reportedAt).toISOString() : new Date().toISOString();
     const dKey = dateKey || getJakartaDateKey(reportedIso);
 
+    const [usersRes, areasRes, subAreasRes, roleOverrides] = await Promise.all([
+      fetchAllSafeUsers(supabase),
+      supabase.from('areas').select('*'),
+      supabase.from('sub_areas').select('*, areas(code, name)'),
+      loadUserRoleOverrides(supabase),
+    ]);
+    const rawUsersForScope = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverrides);
+    const scope = resolveSalesRepHierarchyScope(
+      user,
+      rawUsersForScope,
+      areasRes.data || [],
+      subAreasRes.data || []
+    );
+    if (!scope.hasScopeAccess) {
+      throw new ApiError(
+        'Anda belum memiliki penugasan Area atau tim bawahan untuk membuat PO/Penawaran/NOO.',
+        403
+      );
+    }
+
     const rawItems = Array.isArray(items) ? items : [];
     const productIds = Array.from(
       new Set(rawItems.map((i: any) => Number(i.productId)).filter((id: number) => Number.isInteger(id) && id > 0))
@@ -5788,6 +7387,14 @@ export async function handleSupabaseApiRequest<T>(
       for (const p of prodRows || []) prodMap.set(Number(p.id), p);
     }
 
+    const resolvedSubType = subType || 'penawaran';
+    if (resolvedSubType === 'po' && (!customerId || !Number.isInteger(Number(customerId)) || Number(customerId) <= 0)) {
+      throw new ApiError(
+        'Purchase Order (PO) wajib memilih Customer / Toko yang terdaftar di Master Customer. Daftarkan data customer terlebih dahulu jika belum ada.',
+        400
+      );
+    }
+
     let resolvedCustomer: any = null;
     if (customerId) {
       const { data: cust } = await supabase
@@ -5796,6 +7403,75 @@ export async function handleSupabaseApiRequest<T>(
         .eq('id', Number(customerId))
         .maybeSingle();
       resolvedCustomer = cust;
+      if (!resolvedCustomer) {
+        throw new ApiError('Customer / toko tidak ditemukan.', 404);
+      }
+      if (resolvedSubType === 'po' && resolvedCustomer.is_active === false) {
+        throw new ApiError(
+          'Customer yang dipilih berstatus Nonaktif dan tidak dapat digunakan untuk membuat PO baru.',
+          400
+        );
+      }
+      if (!scope.isCustomerInScope(resolvedCustomer)) {
+        throw new ApiError(
+          'Customer / toko yang dipilih berada di luar cakupan area & hirarki Anda.',
+          403
+        );
+      }
+    }
+
+    const reqAreaId =
+      areaId !== undefined && areaId !== null && areaId !== '' ? Number(areaId) : null;
+    const reqSubAreaId =
+      subAreaId !== undefined && subAreaId !== null && subAreaId !== '' ? Number(subAreaId) : null;
+
+    if (reqAreaId !== null && Number.isInteger(reqAreaId) && reqAreaId > 0) {
+      if (!scope.isAreaAllowed(reqAreaId)) {
+        throw new ApiError('Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+      if (resolvedCustomer?.area_id && Number(resolvedCustomer.area_id) !== reqAreaId) {
+        throw new ApiError('Area yang dipilih tidak sesuai dengan wilayah customer.', 400);
+      }
+    }
+    if (reqSubAreaId !== null && Number.isInteger(reqSubAreaId) && reqSubAreaId > 0) {
+      const subMeta = scope.subAreaById.get(reqSubAreaId);
+      if (!subMeta) {
+        throw new ApiError('Sub Area yang dipilih tidak ditemukan.', 400);
+      }
+      const parentAid =
+        reqAreaId ??
+        (resolvedCustomer?.area_id ? Number(resolvedCustomer.area_id) : Number(subMeta.area_id));
+      if (Number(subMeta.area_id) !== parentAid) {
+        throw new ApiError('Sub Area tidak sesuai dengan Area yang dipilih.', 400);
+      }
+      if (!scope.isSubAreaAllowed(reqSubAreaId, parentAid)) {
+        throw new ApiError('Sub Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+    }
+
+    const custAreaId = resolvedCustomer?.area_id ? Number(resolvedCustomer.area_id) : null;
+    const custSubAreaId = resolvedCustomer?.sub_area_id ? Number(resolvedCustomer.sub_area_id) : null;
+    const fallbackMgmtAreaId =
+      user.areaId && scope.isAreaAllowed(user.areaId)
+        ? user.areaId
+        : scope.scopedAreas[0]?.id ?? null;
+    const resolvedAreaId =
+      custAreaId ?? reqAreaId ?? (scope.isManagementRole ? fallbackMgmtAreaId : user.areaId ?? null);
+    const resolvedAreaName =
+      resolvedCustomer?.areas?.name ||
+      (resolvedAreaId ? scope.areaById.get(resolvedAreaId)?.name : '') ||
+      (resolvedAreaId === user.areaId ? user.areaName || '' : '');
+    const resolvedSubAreaId =
+      custSubAreaId ?? reqSubAreaId ?? (resolvedAreaId === user.areaId ? user.subAreaId ?? null : null);
+    const resolvedSubAreaName =
+      resolvedCustomer?.sub_areas?.name ||
+      (resolvedSubAreaId ? scope.subAreaById.get(resolvedSubAreaId)?.name : '') ||
+      (resolvedSubAreaId === user.subAreaId ? user.subAreaName || '' : '');
+
+    if (scope.isManagementRole && !scope.isNationalNsmWithoutAreaLimit && resolvedAreaId) {
+      if (!scope.isAreaAllowed(resolvedAreaId)) {
+        throw new ApiError('Wilayah transaksi berada di luar cakupan hirarki Anda.', 403);
+      }
     }
 
     const enrichedPoItems = rawItems
@@ -5867,7 +7543,6 @@ export async function handleSupabaseApiRequest<T>(
       }
     }
 
-    const resolvedSubType = subType || 'penawaran';
     const nooChecklistMeta: NooChecklistMeta = {
       formFilled: Boolean(formFilled),
       ktpCompleted: Boolean(ktpCompleted),
@@ -5887,13 +7562,16 @@ export async function handleSupabaseApiRequest<T>(
       lat: lat !== undefined && lat !== null ? Number(lat) : null,
       lng: lng !== undefined && lng !== null ? Number(lng) : null,
       accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
-      client_name: clientName || resolvedCustomer?.name || '',
+      client_name:
+        resolvedSubType === 'po' && resolvedCustomer?.name
+          ? resolvedCustomer.name
+          : clientName || resolvedCustomer?.name || '',
       customer_id: customerId ? Number(customerId) : null,
       customer_code: customerCode || resolvedCustomer?.code || '',
       customer_phone: customerPhone || resolvedCustomer?.phone || '',
       customer_address: customerAddress || resolvedCustomer?.address || '',
-      customer_area_name: resolvedCustomer?.areas?.name || user.areaName || '',
-      customer_sub_area_name: resolvedCustomer?.sub_areas?.name || user.subAreaName || '',
+      customer_area_name: resolvedCustomer?.areas?.name || resolvedAreaName || '',
+      customer_sub_area_name: resolvedCustomer?.sub_areas?.name || resolvedSubAreaName || '',
       offer_notes: offerNotes || '',
       offer_status: offerStatus || '',
       follow_up_date: followUpDate || '',
@@ -5909,10 +7587,10 @@ export async function handleSupabaseApiRequest<T>(
       notes: notes || '',
       field_notes: fieldNotes || '',
       photos_json: JSON.stringify(uploadedPhotos),
-      area_id: user.areaId,
-      area_name: user.areaName || '',
-      sub_area_id: user.subAreaId,
-      sub_area_name: user.subAreaName || '',
+      area_id: resolvedAreaId,
+      area_name: resolvedAreaName,
+      sub_area_id: resolvedSubAreaId,
+      sub_area_name: resolvedSubAreaName,
       reported_at: reportedIso,
     };
 
@@ -5971,10 +7649,10 @@ export async function handleSupabaseApiRequest<T>(
           outletPhone: String(outletPhone || '').trim(),
           outletType: String(outletType || '').trim(),
           outletPotential: String(outletPotential || '').trim(),
-          areaId: user.areaId ?? null,
-          areaName: user.areaName || '',
-          subAreaId: user.subAreaId ?? null,
-          subAreaName: user.subAreaName || '',
+          areaId: resolvedAreaId,
+          areaName: resolvedAreaName,
+          subAreaId: resolvedSubAreaId,
+          subAreaName: resolvedSubAreaName,
           lat: lat !== undefined && lat !== null ? Number(lat) : null,
           lng: lng !== undefined && lng !== null ? Number(lng) : null,
           accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : null,
@@ -6027,10 +7705,10 @@ export async function handleSupabaseApiRequest<T>(
         date_key: dKey,
         source_type: 'sales_rep_po',
         transaction_type: 'sell_in',
-        area_id: user.areaId,
-        area_name: user.areaName || '',
-        sub_area_id: user.subAreaId,
-        sub_area_name: user.subAreaName || '',
+        area_id: resolvedAreaId,
+        area_name: resolvedAreaName,
+        sub_area_id: resolvedSubAreaId,
+        sub_area_name: resolvedSubAreaName,
         reported_at: reportedIso,
       }));
       await supabase.from('sales_reports').insert(salesRows);
@@ -6575,6 +8253,8 @@ export async function handleSupabaseApiRequest<T>(
       customerCode,
       customerPhone,
       customerAddress,
+      areaId,
+      subAreaId,
       offerNotes,
       offerStatus,
       followUpDate,
@@ -6601,6 +8281,23 @@ export async function handleSupabaseApiRequest<T>(
     const nowIso = new Date().toISOString();
     const resolvedSubType = ['penawaran', 'po', 'noo'].includes(subType) ? subType : existing.sub_type;
 
+    const [usersRes, areasRes, subAreasRes, roleOverrides] = await Promise.all([
+      fetchAllSafeUsers(supabase),
+      supabase.from('areas').select('*'),
+      supabase.from('sub_areas').select('*, areas(code, name)'),
+      loadUserRoleOverrides(supabase),
+    ]);
+    const rawUsersForScope = applyRoleOverridesToRawUsers(usersRes.data || [], roleOverrides);
+    const scope = resolveSalesRepHierarchyScope(
+      user,
+      rawUsersForScope,
+      areasRes.data || [],
+      subAreasRes.data || []
+    );
+    if (!scope.hasScopeAccess) {
+      throw new ApiError('Anda tidak memiliki cakupan Area atau tim bawahan untuk merevisi laporan ini.', 403);
+    }
+
     const rawItems = Array.isArray(items) ? items : [];
     const productIds = Array.from(
       new Set(rawItems.map((i: any) => Number(i.productId)).filter((id: number) => Number.isInteger(id) && id > 0))
@@ -6611,15 +8308,104 @@ export async function handleSupabaseApiRequest<T>(
       for (const p of prodRows || []) prodMap.set(Number(p.id), p);
     }
 
+    const effectivePoCustomerId =
+      customerId !== undefined ? customerId : existing.customer_id;
+    if (
+      resolvedSubType === 'po' &&
+      (!effectivePoCustomerId ||
+        !Number.isInteger(Number(effectivePoCustomerId)) ||
+        Number(effectivePoCustomerId) <= 0)
+    ) {
+      throw new ApiError(
+        'Purchase Order (PO) wajib memilih Customer / Toko yang terdaftar di Master Customer.',
+        400
+      );
+    }
+
     let resolvedCustomer: any = null;
-    if (customerId) {
+    if (effectivePoCustomerId) {
       const { data: cust } = await supabase
         .from('customers')
         .select('*, areas(name), sub_areas(name)')
-        .eq('id', Number(customerId))
+        .eq('id', Number(effectivePoCustomerId))
         .maybeSingle();
       resolvedCustomer = cust;
+      if (!resolvedCustomer) {
+        throw new ApiError('Customer / toko tidak ditemukan.', 404);
+      }
+      if (
+        resolvedSubType === 'po' &&
+        resolvedCustomer.is_active === false &&
+        Number(effectivePoCustomerId) !== Number(existing.customer_id || 0)
+      ) {
+        throw new ApiError(
+          'Customer yang dipilih berstatus Nonaktif dan tidak dapat digunakan untuk PO.',
+          400
+        );
+      }
+      if (!scope.isCustomerInScope(resolvedCustomer)) {
+        throw new ApiError(
+          'Customer / toko yang dipilih berada di luar cakupan area & hirarki Anda.',
+          403
+        );
+      }
     }
+
+    const reqAreaId =
+      areaId !== undefined && areaId !== null && areaId !== '' ? Number(areaId) : null;
+    const reqSubAreaId =
+      subAreaId !== undefined && subAreaId !== null && subAreaId !== '' ? Number(subAreaId) : null;
+
+    if (reqAreaId !== null && Number.isInteger(reqAreaId) && reqAreaId > 0) {
+      if (!scope.isAreaAllowed(reqAreaId)) {
+        throw new ApiError('Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+      if (resolvedCustomer?.area_id && Number(resolvedCustomer.area_id) !== reqAreaId) {
+        throw new ApiError('Area yang dipilih tidak sesuai dengan wilayah customer.', 400);
+      }
+    }
+    if (reqSubAreaId !== null && Number.isInteger(reqSubAreaId) && reqSubAreaId > 0) {
+      const subMeta = scope.subAreaById.get(reqSubAreaId);
+      if (!subMeta) {
+        throw new ApiError('Sub Area yang dipilih tidak ditemukan.', 400);
+      }
+      const parentAid =
+        reqAreaId ??
+        (resolvedCustomer?.area_id
+          ? Number(resolvedCustomer.area_id)
+          : Number(subMeta.area_id));
+      if (Number(subMeta.area_id) !== parentAid) {
+        throw new ApiError('Sub Area tidak sesuai dengan Area yang dipilih.', 400);
+      }
+      if (!scope.isSubAreaAllowed(reqSubAreaId, parentAid)) {
+        throw new ApiError('Sub Area yang dipilih berada di luar cakupan hirarki Anda.', 403);
+      }
+    }
+
+    const custAreaId = resolvedCustomer?.area_id ? Number(resolvedCustomer.area_id) : null;
+    const custSubAreaId = resolvedCustomer?.sub_area_id ? Number(resolvedCustomer.sub_area_id) : null;
+    const resolvedAreaId =
+      custAreaId ?? reqAreaId ?? (existing.area_id ? Number(existing.area_id) : user.areaId ?? null);
+    const resolvedAreaName =
+      resolvedCustomer?.areas?.name ||
+      (resolvedAreaId ? scope.areaById.get(resolvedAreaId)?.name : '') ||
+      existing.area_name ||
+      user.areaName ||
+      '';
+    const resolvedSubAreaId =
+      custSubAreaId ??
+      reqSubAreaId ??
+      (reqAreaId && reqAreaId !== Number(existing.area_id || 0)
+        ? null
+        : existing.sub_area_id
+        ? Number(existing.sub_area_id)
+        : null);
+    const resolvedSubAreaName =
+      resolvedCustomer?.sub_areas?.name ||
+      (resolvedSubAreaId ? scope.subAreaById.get(resolvedSubAreaId)?.name : '') ||
+      (resolvedSubAreaId && resolvedSubAreaId === Number(existing.sub_area_id || 0)
+        ? existing.sub_area_name || ''
+        : '');
 
     const enrichedPoItems = rawItems
       .map((it: any) => {
@@ -6729,16 +8515,31 @@ export async function handleSupabaseApiRequest<T>(
       lat: lat !== undefined && lat !== null ? Number(lat) : existing.lat,
       lng: lng !== undefined && lng !== null ? Number(lng) : existing.lng,
       accuracy: accuracy !== undefined && accuracy !== null ? Number(accuracy) : existing.accuracy,
-      client_name: clientName !== undefined ? String(clientName) : existing.client_name,
-      customer_id: customerId !== undefined ? (customerId ? Number(customerId) : null) : existing.customer_id,
+      client_name:
+        resolvedSubType === 'po' && resolvedCustomer?.name
+          ? resolvedCustomer.name
+          : clientName !== undefined
+          ? String(clientName)
+          : existing.client_name,
+      customer_id:
+        customerId !== undefined
+          ? customerId
+            ? Number(customerId)
+            : null
+          : existing.customer_id,
       customer_code:
         customerCode !== undefined ? String(customerCode) : resolvedCustomer?.code ?? existing.customer_code,
       customer_phone:
         customerPhone !== undefined ? String(customerPhone) : resolvedCustomer?.phone ?? existing.customer_phone,
       customer_address:
         customerAddress !== undefined ? String(customerAddress) : resolvedCustomer?.address ?? existing.customer_address,
-      customer_area_name: resolvedCustomer?.areas?.name ?? existing.customer_area_name,
-      customer_sub_area_name: resolvedCustomer?.sub_areas?.name ?? existing.customer_sub_area_name,
+      customer_area_name: resolvedCustomer?.areas?.name ?? (resolvedAreaName || existing.customer_area_name),
+      customer_sub_area_name:
+        resolvedCustomer?.sub_areas?.name ?? (resolvedSubAreaName || existing.customer_sub_area_name),
+      area_id: resolvedAreaId,
+      area_name: resolvedAreaName,
+      sub_area_id: resolvedSubAreaId,
+      sub_area_name: resolvedSubAreaName,
       offer_notes: offerNotes !== undefined ? String(offerNotes) : existing.offer_notes,
       offer_status: offerStatus !== undefined ? String(offerStatus) : existing.offer_status,
       follow_up_date: followUpDate !== undefined ? String(followUpDate) : existing.follow_up_date,
@@ -6864,10 +8665,10 @@ export async function handleSupabaseApiRequest<T>(
           outletPhone: String(baseUpdate.outlet_phone || '').trim(),
           outletType: String(baseUpdate.outlet_type || '').trim(),
           outletPotential: String(baseUpdate.outlet_potential || '').trim(),
-          areaId: existing.area_id ? Number(existing.area_id) : user.areaId ?? null,
-          areaName: existing.area_name || user.areaName || '',
-          subAreaId: existing.sub_area_id ? Number(existing.sub_area_id) : user.subAreaId ?? null,
-          subAreaName: existing.sub_area_name || user.subAreaName || '',
+          areaId: resolvedAreaId,
+          areaName: resolvedAreaName,
+          subAreaId: resolvedSubAreaId,
+          subAreaName: resolvedSubAreaName,
           lat: baseUpdate.lat !== undefined && baseUpdate.lat !== null ? Number(baseUpdate.lat) : null,
           lng: baseUpdate.lng !== undefined && baseUpdate.lng !== null ? Number(baseUpdate.lng) : null,
           accuracy: baseUpdate.accuracy !== undefined && baseUpdate.accuracy !== null ? Number(baseUpdate.accuracy) : null,
@@ -6930,10 +8731,10 @@ export async function handleSupabaseApiRequest<T>(
           date_key: existing.date_key,
           source_type: 'sales_rep_po',
           transaction_type: 'sell_in',
-          area_id: existing.area_id,
-          area_name: existing.area_name || '',
-          sub_area_id: existing.sub_area_id,
-          sub_area_name: existing.sub_area_name || '',
+          area_id: resolvedAreaId,
+          area_name: resolvedAreaName,
+          sub_area_id: resolvedSubAreaId,
+          sub_area_name: resolvedSubAreaName,
           reported_at: existing.reported_at,
         }));
         await supabase.from('sales_reports').insert(salesRows);
@@ -7559,42 +9360,60 @@ export async function handleSupabaseApiRequest<T>(
 
       const userSalesRep = (salesRepRes.data || [])
         .filter((sr: any) => Number(sr.user_id) === uid)
-        .map((sr: any) => ({
-          id: Number(sr.id),
-          userId: uid,
-          userName: sub.fullName,
-          subType: sr.sub_type,
-          transactionType: sr.transaction_type || 'sell_in',
-          dateKey: sr.date_key,
-          lat: sr.lat !== null && sr.lat !== undefined ? Number(sr.lat) : null,
-          lng: sr.lng !== null && sr.lng !== undefined ? Number(sr.lng) : null,
-          accuracy: sr.accuracy !== null && sr.accuracy !== undefined ? Number(sr.accuracy) : null,
-          clientName: sr.client_name || '',
-          offerNotes: sr.offer_notes || '',
-          offerStatus: sr.offer_status || '',
-          followUpDate: sr.follow_up_date || '',
-          poItems: safeJsonParse<any[]>(sr.po_items_json, []),
-          poTotalQty: Number(sr.po_total_qty || 0),
-          poTotalAmount: Number(sr.po_total_amount || 0),
-          outletName: sr.outlet_name || '',
-          outletAddress: sr.outlet_address || '',
-          outletOwner: sr.outlet_owner || '',
-          outletPhone: sr.outlet_phone || '',
-          outletType: sr.outlet_type || '',
-          outletPotential: sr.outlet_potential || '',
-          notes: sr.notes || '',
-          fieldNotes: sr.field_notes || '',
-          photos: safeJsonParse<any[]>(sr.photos_json, [])
-            .map((ph: any) => {
-              const fn = typeof ph === 'string' ? ph : ph?.photoFilename || ph?.filename || '';
-              const explicitUrl = typeof ph === 'object' ? String(ph?.photoUrl || '').trim() : '';
-              const resolvedUrl = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : resolveStorageUrl(fn);
-              return { photoFilename: fn, photoUrl: resolvedUrl, capturedAt: sr.reported_at };
-            })
-            .filter((p) => Boolean(p.photoUrl)),
-          adminAttachments: attachmentsByTarget.get(`sales_rep:${sr.id}`) || [],
-          reportedAt: sr.reported_at,
-        }));
+        .map((sr: any) => {
+          const leaderName = rawU?.leader_id
+            ? rawUserById.get(Number(rawU.leader_id))?.full_name || null
+            : null;
+          return {
+            id: Number(sr.id),
+            userId: uid,
+            userName: sub.fullName,
+            userRole: sub.role,
+            employeeCategory: sub.employeeCategory,
+            leaderName,
+            areaId: sr.area_id ? Number(sr.area_id) : sub.areaId || null,
+            areaName: sr.area_name || sub.areaName || null,
+            subAreaId: sr.sub_area_id ? Number(sr.sub_area_id) : rawU?.sub_area_id ? Number(rawU.sub_area_id) : null,
+            subAreaName: sr.sub_area_name || rawU?.sub_area_name || null,
+            subType: sr.sub_type,
+            transactionType: sr.transaction_type || 'sell_in',
+            dateKey: sr.date_key,
+            lat: sr.lat !== null && sr.lat !== undefined ? Number(sr.lat) : null,
+            lng: sr.lng !== null && sr.lng !== undefined ? Number(sr.lng) : null,
+            accuracy: sr.accuracy !== null && sr.accuracy !== undefined ? Number(sr.accuracy) : null,
+            clientName: sr.client_name || '',
+            customerId: sr.customer_id ? Number(sr.customer_id) : null,
+            customerCode: sr.customer_code || '',
+            customerPhone: sr.customer_phone || '',
+            customerAddress: sr.customer_address || '',
+            customerAreaName: sr.customer_area_name || '',
+            customerSubAreaName: sr.customer_sub_area_name || '',
+            offerNotes: sr.offer_notes || '',
+            offerStatus: sr.offer_status || '',
+            followUpDate: sr.follow_up_date || '',
+            poItems: safeJsonParse<any[]>(sr.po_items_json, []),
+            poTotalQty: Number(sr.po_total_qty || 0),
+            poTotalAmount: Number(sr.po_total_amount || 0),
+            outletName: sr.outlet_name || '',
+            outletAddress: sr.outlet_address || '',
+            outletOwner: sr.outlet_owner || '',
+            outletPhone: sr.outlet_phone || '',
+            outletType: sr.outlet_type || '',
+            outletPotential: sr.outlet_potential || '',
+            notes: sr.notes || '',
+            fieldNotes: sr.field_notes || '',
+            photos: safeJsonParse<any[]>(sr.photos_json, [])
+              .map((ph: any) => {
+                const fn = typeof ph === 'string' ? ph : ph?.photoFilename || ph?.filename || '';
+                const explicitUrl = typeof ph === 'object' ? String(ph?.photoUrl || '').trim() : '';
+                const resolvedUrl = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : resolveStorageUrl(fn);
+                return { photoFilename: fn, photoUrl: resolvedUrl, capturedAt: sr.reported_at };
+              })
+              .filter((p) => Boolean(p.photoUrl)),
+            adminAttachments: attachmentsByTarget.get(`sales_rep:${sr.id}`) || [],
+            reportedAt: sr.reported_at,
+          };
+        });
 
       const userCollections = (colRes.data || [])
         .filter((cr: any) => Number(cr.user_id) === uid)

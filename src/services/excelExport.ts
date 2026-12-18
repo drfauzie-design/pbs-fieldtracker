@@ -3,6 +3,7 @@ import {
   AttendanceDailyLogRow,
   AttendanceRecapSummaryRow,
   EmployeeRecapResponse,
+  getRoleDisplayLabel,
   NOO_REGISTRATION_STATUS_LABELS,
   NooOutlet,
   SpreadingCustomer,
@@ -107,6 +108,7 @@ export function downloadMonitoringExcel(params: {
       'No',
       'Nama Karyawan',
       'Jabatan/Peran',
+      'Role Pembuat',
       'Area',
       'Sub Area',
       'Sell In Qty (pack)',
@@ -123,7 +125,7 @@ export function downloadMonitoringExcel(params: {
   ];
 
   if (safeEmpSummaries.length === 0) {
-    sheet1Aoa.push([1, 'Belum ada data karyawan pada periode ini', '-', '-', '-', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    sheet1Aoa.push([1, 'Belum ada data karyawan pada periode ini', '-', '-', '-', '-', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   } else {
     safeEmpSummaries.forEach((e, idx) => {
       const siQty = safeNum(e?.sellInQty);
@@ -134,11 +136,13 @@ export function downloadMonitoringExcel(params: {
       const soAmt = safeNum(e?.sellOutAmount);
       const totalAmt = safeNum(e?.totalSalesAmount) || siAmt + soAmt;
       const totalGrams = safeNum(e?.totalWeightGrams) || siGrams + soGrams;
+      const creatorRoleLabel = e?.userRole ? getRoleDisplayLabel(e.userRole) : '-';
 
       sheet1Aoa.push([
         idx + 1,
         safeText(e?.userName),
         safeText(e?.employeeCategory),
+        safeText(creatorRoleLabel),
         safeText(e?.areaName),
         safeText(e?.subAreaName),
         siQty,
@@ -157,14 +161,15 @@ export function downloadMonitoringExcel(params: {
 
   const ws1 = XLSX.utils.aoa_to_sheet(sheet1Aoa);
   ws1['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 14 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 14 } },
-    { s: { r: 2, c: 0 }, e: { r: 2, c: 14 } },
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 15 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 15 } },
+    { s: { r: 2, c: 0 }, e: { r: 2, c: 15 } },
   ];
   ws1['!cols'] = [
     { wch: 5 },
     { wch: 24 },
     { wch: 18 },
+    { wch: 20 },
     { wch: 18 },
     { wch: 18 },
     { wch: 16 },
@@ -191,6 +196,7 @@ export function downloadMonitoringExcel(params: {
       'Jam (WIB)',
       'Nama Karyawan',
       'Jabatan/Peran',
+      'Role Pembuat',
       'Area',
       'Sub Area',
       'Jenis Transaksi',
@@ -222,6 +228,7 @@ export function downloadMonitoringExcel(params: {
       '-',
       '-',
       '-',
+      '-',
       0,
       0,
       0,
@@ -233,12 +240,14 @@ export function downloadMonitoringExcel(params: {
       const packQty = safeNum(r?.packQty ?? r?.quantity);
       const weightGrams = safeNum(r?.weightGrams);
       const totalAmount = safeNum(r?.totalAmount);
+      const creatorRoleLabel = r?.userRole ? getRoleDisplayLabel(r.userRole) : '-';
       sheet2Aoa.push([
         idx + 1,
         formatDateKeyIndo(r?.dateKey || ''),
         formatTimeWibClient(r?.reportedAt),
         safeText(r?.userName),
         safeText(r?.employeeCategory),
+        safeText(creatorRoleLabel),
         safeText(r?.areaName),
         safeText(r?.subAreaName),
         r?.transactionType === 'sell_out' ? 'SELL OUT' : 'SELL IN',
@@ -258,9 +267,9 @@ export function downloadMonitoringExcel(params: {
 
   const ws2 = XLSX.utils.aoa_to_sheet(sheet2Aoa);
   ws2['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 17 } },
-    { s: { r: 1, c: 0 }, e: { r: 1, c: 17 } },
-    { s: { r: 2, c: 0 }, e: { r: 2, c: 17 } },
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 18 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 18 } },
+    { s: { r: 2, c: 0 }, e: { r: 2, c: 18 } },
   ];
   ws2['!cols'] = [
     { wch: 5 },
@@ -268,6 +277,7 @@ export function downloadMonitoringExcel(params: {
     { wch: 11 },
     { wch: 22 },
     { wch: 18 },
+    { wch: 20 },
     { wch: 16 },
     { wch: 16 },
     { wch: 14 },
@@ -340,7 +350,14 @@ export function downloadMonitoringExcel(params: {
     safeStoreSummaryRows.forEach((st, idx) => {
       const handledByText = Array.isArray(st?.handledByUsers)
         ? st.handledByUsers
-            .map((u: any) => `${u?.fullName || ''} (${u?.employeeCategory || ''})`)
+            .map((u: any) => {
+              const roleText = u?.userRole ? getRoleDisplayLabel(u.userRole) : '';
+              const meta =
+                roleText && roleText !== u?.employeeCategory
+                  ? `${roleText} · ${u?.employeeCategory || ''}`
+                  : u?.employeeCategory || roleText || '';
+              return meta ? `${u?.fullName || ''} (${meta})` : `${u?.fullName || ''}`;
+            })
             .filter(Boolean)
             .join(', ')
         : '-';
