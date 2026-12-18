@@ -4380,34 +4380,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {/* Dedicated Attendance & Daily Report Reminder Panel (SPG/SPB · SMD · Event) */}
-          <FieldComplianceReminderPanel
-            monitoring={monitoring}
-            startDate={startDate}
-            endDate={endDate}
-            filterAreaId={filterAreaId}
-            filterSubAreaId={filterSubAreaId}
-            filterLeaderId={filterLeaderId}
-            filterUserId={filterUserId}
-            filterReportType={filterReportType}
-            filterStatus={filterStatus}
-            areas={effectiveAreas}
-            subAreas={effectiveSubAreas}
-            leaders={filterLeadersList}
-            collapsed={collapsedSections.reminder}
-            onToggleCollapse={() => toggleMonitoringSection('reminder')}
-            onResetNarrowingFilters={() =>
-              startFilterTransition(() => {
-                setFilterReportType('');
-                setFilterStatus('');
-              })
-            }
-            onSelectEmployeeFilter={(uid) =>
-              startFilterTransition(() =>
-                setFilterUserId((prev) => (prev === uid ? '' : uid))
-              )
-            }
-            onShowFeedback={(type, text) => setFeedback({ type, text })}
-          />
+          {!(() => {
+            const roleLower = String(currentUser.role || '').toLowerCase();
+            return (
+              getRoleRank(currentUser.role) >= 3 ||
+              roleLower.includes('asm') ||
+              roleLower.includes('rsm') ||
+              roleLower.includes('nsm') ||
+              roleLower.includes('hrd') ||
+              roleLower.includes('super') ||
+              roleLower.includes('admin') ||
+              roleLower.includes('national') ||
+              roleLower.includes('regional') ||
+              roleLower.includes('area sales')
+            );
+          })() && (
+            <FieldComplianceReminderPanel
+              monitoring={monitoring}
+              startDate={startDate}
+              endDate={endDate}
+              filterAreaId={filterAreaId}
+              filterSubAreaId={filterSubAreaId}
+              filterLeaderId={filterLeaderId}
+              filterUserId={filterUserId}
+              filterReportType={filterReportType}
+              filterStatus={filterStatus}
+              areas={effectiveAreas}
+              subAreas={effectiveSubAreas}
+              leaders={filterLeadersList}
+              collapsed={collapsedSections.reminder}
+              onToggleCollapse={() => toggleMonitoringSection('reminder')}
+              onResetNarrowingFilters={() =>
+                startFilterTransition(() => {
+                  setFilterReportType('');
+                  setFilterStatus('');
+                })
+              }
+              onSelectEmployeeFilter={(uid) =>
+                startFilterTransition(() =>
+                  setFilterUserId((prev) => (prev === uid ? '' : uid))
+                )
+              }
+              onShowFeedback={(type, text) => setFeedback({ type, text })}
+            />
+          )}
 
           {/* Unified Area & Store Recap Switcher */}
           <div className="space-y-3 sm:space-y-4">
@@ -4557,752 +4573,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               />
             )}
           </div>
-
-          {/* Filter & Export / Purge Bar */}
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
-            <div
-              className={`flex flex-wrap items-center justify-between gap-2 ${
-                showMonitoringFilterBar
-                  ? 'mb-3 border-b border-slate-100 dark:border-slate-800 pb-2.5'
-                  : ''
-              }`}
-            >
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
-                  <SlidersHorizontal className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
-                  <span>Filter &amp; Ekspor Data Monitoring</span>
-                </div>
-                {!showMonitoringFilterBar && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold text-slate-600 dark:text-slate-300 tabular-nums">
-                    {formatDateID(startDate)}
-                    {startDate !== endDate ? ` – ${formatDateID(endDate)}` : ''}
-                  </span>
-                )}
-                {activeMonitoringFilterCount > 0 && (
-                  <span className="inline-flex items-center rounded-md border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 px-2 py-0.5 text-[10px] sm:text-[11px] font-extrabold text-orange-700 dark:text-orange-300 whitespace-nowrap">
-                    {activeMonitoringFilterCount} filter aktif
-                  </span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                {showMonitoringFilterBar && (
-                  <span className="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
-                    Sesuaikan rentang tanggal, wilayah, peran, atau ekspor laporan
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowMonitoringFilterBar((prev) => !prev)}
-                  aria-expanded={showMonitoringFilterBar}
-                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
-                    showMonitoringFilterBar
-                      ? 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 dark:hover:text-amber-300'
-                      : 'border-orange-500 bg-orange-600 text-white hover:bg-orange-700 shadow-2xs'
-                  }`}
-                >
-                  {showMonitoringFilterBar ? (
-                    <>
-                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
-                      <span>Sembunyikan Filter</span>
-                      <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                    </>
-                  ) : (
-                    <>
-                      <Eye className="h-3.5 w-3.5 shrink-0" />
-                      <span>Tampilkan Filter &amp; Ekspor</span>
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {!showMonitoringFilterBar &&
-              (monitoring?.storageStatus?.status === 'critical' ||
-                settingsData?.storageStatus?.status === 'critical') && (
-                <div className="mt-2.5 storage-banner-critical rounded-xl border-2 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2 font-extrabold">
-                    <HardDrive className="h-4 w-4 text-yellow-300 shrink-0" />
-                    <span>
-                      Kapasitas Foto Kritis (
-                      {(monitoring?.storageStatus || settingsData?.storageStatus)?.usagePct.toFixed(1)}
-                      %)
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowMonitoringFilterBar(true)}
-                    className="underline underline-offset-2 font-extrabold text-[11px] cursor-pointer"
-                  >
-                    Kelola / Hapus Foto
-                  </button>
-                </div>
-              )}
-
-            {showMonitoringFilterBar && (
-              <>
-            <div className="grid grid-cols-2 gap-2 sm:gap-2.5 lg:grid-cols-5">
-              {/* Baris 1: Tanggal Mulai | Tanggal Akhir */}
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Tanggal Mulai
-                </label>
-                <input
-                  type="date"
-                  value={draftStartDate}
-                  onChange={(e) => setDraftStartDate(e.target.value)}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                />
-              </div>
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Tanggal Akhir
-                </label>
-                <input
-                  type="date"
-                  value={draftEndDate}
-                  onChange={(e) => setDraftEndDate(e.target.value)}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                />
-              </div>
-
-              {/* Baris 2: Area / Wilayah | Sub Area / Cakupan */}
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Area / Wilayah
-                </label>
-                <select
-                  value={filterAreaId}
-                  onChange={(e) => {
-                    const nextArea = e.target.value;
-                    startFilterTransition(() => {
-                      setFilterAreaId(nextArea);
-                      if (
-                        filterSubAreaId &&
-                        nextArea &&
-                        !effectiveSubAreas.some(
-                          (sa) =>
-                            String(sa.id) === String(filterSubAreaId) &&
-                            String(sa.areaId) === String(nextArea)
-                        )
-                      ) {
-                        setFilterSubAreaId('');
-                      }
-                    });
-                  }}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  <option value="">Semua Area</option>
-                  {effectiveAreas.map((a) => (
-                    <option key={a.id} value={String(a.id)}>
-                      {a.name}{!a.isActive ? ' (Nonaktif)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Sub Area / Cakupan
-                </label>
-                <select
-                  value={filterSubAreaId}
-                  disabled={effectiveSubAreas.length === 0}
-                  onChange={(e) => startFilterTransition(() => setFilterSubAreaId(e.target.value))}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
-                >
-                  <option value="">
-                    {effectiveSubAreas.length === 0
-                      ? 'Belum ada Sub Area'
-                      : filterAreaId
-                      ? 'Semua Sub Area (Area)'
-                      : 'Semua Sub Area'}
-                  </option>
-                  {filterSubAreaCandidates.map((sa) => (
-                    <option key={sa.id} value={String(sa.id)}>
-                      {!filterAreaId && sa.areaName ? `${sa.areaName} › ` : ''}
-                      {sa.name}
-                      {!sa.isActive ? ' (Nonaktif)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Baris 3: Jenis Laporan | Jenis Transaksi (Sell In / Out) */}
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Jenis Laporan
-                </label>
-                <select
-                  value={filterReportType}
-                  onChange={(e) => startFilterTransition(() => setFilterReportType(e.target.value))}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  <option value="">Semua Jenis Laporan</option>
-                  <option value="attendance">Absensi &amp; Kunjungan</option>
-                  <option value="sales_rep">Sales Representatif (Semua)</option>
-                  <option value="sales_po">Sales Rep — PO</option>
-                  <option value="sales_offer">Sales Rep — Penawaran</option>
-                  <option value="sales_noo">Sales Rep — NOO</option>
-                  <option value="spg_stay">Laporan SPG/SPB</option>
-                  <option value="spg_mobile">Laporan SMD / Lapangan</option>
-                  <option value="event">Laporan Event</option>
-                  <option value="collector">Laporan Kolektor</option>
-                  <option value="absence">Tidak Masuk Kerja</option>
-                </select>
-              </div>
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Jenis Transaksi (Sell In / Out)
-                </label>
-                <select
-                  value={filterTransactionType}
-                  onChange={(e) =>
-                    startFilterTransition(() =>
-                      setFilterTransactionType(e.target.value as 'all' | 'sell_in' | 'sell_out')
-                    )
-                  }
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  <option value="all">Semua (Sell In &amp; Out)</option>
-                  <option value="sell_in">Hanya Sell In</option>
-                  <option value="sell_out">Hanya Sell Out</option>
-                </select>
-              </div>
-
-              {/* Baris 4: Nama Karyawan | Leader / Atasan */}
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Nama Karyawan
-                </label>
-                <select
-                  value={filterUserId}
-                  onChange={(e) => startFilterTransition(() => setFilterUserId(e.target.value))}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  <option value="">Semua Karyawan</option>
-                  {fieldEmployeesList.map((u) => (
-                    <option key={u.id} value={String(u.id)}>
-                      {u.fullName} ({u.employeeCategory || getRoleDisplayLabel(u.role)}){u.areaName ? ` · ${u.areaName}` : ''}{u.subAreaName ? ` › ${u.subAreaName}` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Leader / Atasan
-                </label>
-                <select
-                  value={filterLeaderId}
-                  onChange={(e) => startFilterTransition(() => setFilterLeaderId(e.target.value))}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  <option value="">Semua Tim</option>
-                  {filterLeadersList.map((l) => (
-                    <option key={l.id} value={String(l.id)}>
-                      {l.fullName} ({getRoleDisplayLabel(l.role)}){l.areaName ? ` · Area ${l.areaName}` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Baris 5: Status Aktivitas | Urutkan (Per Karyawan) */}
-              <div className="min-w-0">
-                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
-                  Status Aktivitas
-                </label>
-                <select
-                  value={filterStatus}
-                  onChange={(e) => startFilterTransition(() => setFilterStatus(e.target.value))}
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  <option value="">Semua Status</option>
-                  <option value="Check-In">Check-In</option>
-                  <option value="Check-Out">Check-Out</option>
-                  <option value="Selesai">Selesai</option>
-                  <option value="Tertunda">Tertunda</option>
-                  <option value="Butuh Tindak Lanjut">Butuh Tindak Lanjut</option>
-                  <option value="PO">PO</option>
-                  <option value="NOO">NOO</option>
-                  <option value="Diajukan">Penawaran: Diajukan</option>
-                  <option value="Negosiasi">Penawaran: Negosiasi</option>
-                  <option value="Tertarik / Follow-Up">Penawaran: Follow-Up</option>
-                  <option value="Deal">Penawaran: Deal</option>
-                  <option value="Ditolak">Penawaran: Ditolak</option>
-                  <option value="Bayar Lunas">Bayar Lunas</option>
-                  <option value="Bayar Sebagian">Bayar Sebagian</option>
-                  <option value="Janji Bayar">Janji Bayar</option>
-                  <option value="Toko Tutup">Toko Tutup</option>
-                  <option value="Gagal Tagih">Gagal Tagih</option>
-                  <option value="Libur">Libur</option>
-                  <option value="Sakit">Sakit</option>
-                  <option value="Izin">Izin</option>
-                  <option value="Cuti">Cuti</option>
-                </select>
-              </div>
-              <div className="min-w-0">
-                <label
-                  htmlFor="monitoring-sort-select"
-                  className="flex items-center gap-1 text-[11px] sm:text-xs font-bold text-slate-700 min-w-0"
-                >
-                  <ArrowUpDown className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-orange-600 shrink-0" />
-                  <span className="truncate">Urutkan (Per Karyawan)</span>
-                </label>
-                <select
-                  id="monitoring-sort-select"
-                  value={sortBy}
-                  onChange={(e) =>
-                    startFilterTransition(() => setSortBy(e.target.value as MonitoringSortBy))
-                  }
-                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-orange-300 bg-orange-50/40 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
-                >
-                  {MONITORING_SORT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Compact Action & Export Buttons */}
-            {/* Compact Photo Storage Usage Indicator Bar */}
-            {(() => {
-              const st = monitoring?.storageStatus || settingsData?.storageStatus;
-              if (!st) return null;
-              const barPct = Math.min(100, Math.max(0, st.usagePct));
-              const isCritical = st.status === 'critical';
-              const isWarning = st.status === 'warning';
-              return (
-                <div
-                  className={`mt-3 rounded-xl border px-3.5 py-2.5 ${
-                    isCritical
-                      ? 'storage-banner-critical border-2'
-                      : isWarning
-                      ? 'storage-banner-warning border-2'
-                      : 'border-slate-200 bg-slate-50/90'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <HardDrive
-                        className={`h-4 w-4 shrink-0 ${
-                          isCritical
-                            ? 'text-yellow-300'
-                            : isWarning
-                            ? 'text-amber-600'
-                            : 'text-sky-600'
-                        }`}
-                      />
-                      <span className="font-extrabold">
-                        Kapasitas Penyimpanan Foto
-                      </span>
-                      <span
-                        className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide ${
-                          isCritical
-                            ? 'bg-red-950/70 text-yellow-200 border border-red-400/60'
-                            : isWarning
-                            ? 'bg-amber-600 text-white'
-                            : 'bg-emerald-600 text-white'
-                        }`}
-                      >
-                        {isCritical
-                          ? 'Kritis ≥90%'
-                          : isWarning
-                          ? 'Waspada ≥75%'
-                          : 'Aman'}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
-                      <span>
-                        {st.usedMb.toFixed(2)} MB / {st.quotaMb.toLocaleString('id-ID')} MB ({st.usagePct.toFixed(1)}%)
-                      </span>
-                      <span className="opacity-60">·</span>
-                      <span>{st.totalPhotos.toLocaleString('id-ID')} foto tersimpan</span>
-                      {st.source === 'db_estimate' && (
-                        <span className="font-sans text-[10px] opacity-80">(estimasi)</span>
-                      )}
-                      {isSuperAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('targets')}
-                          className="ml-1 underline underline-offset-2 font-sans text-[11px] font-extrabold cursor-pointer"
-                        >
-                          Atur Kuota
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-700/80">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        isCritical
-                          ? 'bg-yellow-300'
-                          : isWarning
-                          ? 'bg-amber-500'
-                          : 'bg-emerald-500'
-                      }`}
-                      style={{ width: `${Math.max(barPct, st.totalPhotos > 0 ? 2 : 0)}%` }}
-                    />
-                  </div>
-                </div>
-              );
-            })()}
-
-            <div
-              className={`mt-3 grid gap-1.5 sm:gap-2 border-t border-slate-200 pt-3 sm:flex sm:flex-wrap sm:items-center ${
-                isSuperAdmin ? 'grid-cols-3' : 'grid-cols-2'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setWaInitialRecapMode('combined');
-                  setWaInitialAreaId(filterAreaId);
-                  setWaInitialSubAreaId(filterSubAreaId);
-                  setWaInitialStoreDetailMode('detail');
-                  setWaInitialStoreSearch('');
-                  setShowWaReportModal(true);
-                }}
-                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap transition"
-              >
-                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  <span className="sm:hidden">Laporan WA</span>
-                  <span className="hidden sm:inline">Buat Laporan WA</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                disabled={exportingExcel}
-                onClick={handleDownloadMonitoringExcel}
-                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-800 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-emerald-900 disabled:opacity-60 whitespace-nowrap transition"
-              >
-                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  {exportingExcel ? (
-                    'Excel...'
-                  ) : (
-                    <>
-                      <span className="sm:hidden">Excel</span>
-                      <span className="hidden sm:inline">Unduh Excel (.xlsx)</span>
-                    </>
-                  )}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleDownloadCsv}
-                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap transition"
-              >
-                <Download className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                <span>
-                  <span className="sm:hidden">CSV</span>
-                  <span className="hidden sm:inline">Unduh CSV</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                disabled={zipping}
-                onClick={handleDownloadZip}
-                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-orange-600 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-orange-700 disabled:opacity-60 whitespace-nowrap transition"
-              >
-                <FolderArchive className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  {zipping ? (
-                    'ZIP...'
-                  ) : (
-                    <>
-                      <span className="sm:hidden">Foto ZIP</span>
-                      <span className="hidden sm:inline">Unduh Foto (ZIP)</span>
-                    </>
-                  )}
-                </span>
-              </button>
-
-              {isSuperAdmin && (
-                <div className="col-span-2 sm:col-span-1 flex items-center gap-1.5 sm:ml-auto">
-                  <button
-                    type="button"
-                    disabled={totalFilteredMonitoringPhotos === 0}
-                    onClick={() => setPurgeModalMode('photos_only')}
-                    title={
-                      totalFilteredMonitoringPhotos === 0
-                        ? 'Tidak ada lampiran foto pada data terfilter'
-                        : `Hapus ${totalFilteredMonitoringPhotos} lampiran foto saja (data laporan tetap aman)`
-                    }
-                    className="flex-1 sm:flex-none inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-amber-500 bg-amber-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition"
-                  >
-                    <ImageOff className="h-3.5 w-3.5 shrink-0" />
-                    <span>Hapus Foto ({totalFilteredMonitoringPhotos})</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={totalFilteredMonitoringRecords === 0}
-                    onClick={() => setPurgeModalMode('all')}
-                    title="Hapus permanen seluruh data laporan terfilter beserta fotonya"
-                    className="flex-1 sm:flex-none inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-red-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>Hapus Data</span>
-                  </button>
-                </div>
-              )}
-            </div>
-              </>
-            )}
-
-            {/* Monitoring Table */}
-            <div className="mt-4 overflow-x-auto rounded-xl border border-slate-200">
-              <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
-                <thead className="bg-slate-900 text-white">
-                  <tr>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Nama Karyawan</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">
-                      Waktu (In / Out)
-                    </th>
-                    <th className="px-3.5 py-3 font-bold">Lokasi / Klien</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Status Kehadiran</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Foto &amp; Lampiran</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">GPS &amp; Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-white">
-                  {loadingMonitoring && !monitoring ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        Memuat data monitoring...
-                      </td>
-                    </tr>
-                  ) : !displayedRecords.length ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        Tidak ada catatan kehadiran atau kunjungan pada filter tanggal ini.
-                      </td>
-                    </tr>
-                  ) : (
-                    (showAllAttendanceRows
-                      ? displayedRecords
-                      : displayedRecords.slice(0, 60)
-                    ).map((r) => {
-                      const displayLocation =
-                        String(r.clientName || '').trim() || 'Absen Masuk Lapangan';
-                      return (
-                      <tr key={r.id} className="hover:bg-slate-50">
-                        <td className="px-3.5 py-3 align-top">
-                          <div className="font-bold text-slate-950">
-                            <ClickableEmployeeName
-                              userId={r.userId}
-                              name={r.userName}
-                              startDate={startDate}
-                              endDate={endDate}
-                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
-                              className="font-bold"
-                            />
-                          </div>
-                          <div className="text-xs text-slate-600">
-                            {r.employeeCategory || r.userRole}
-                            {r.leaderName ? ` · SPV: ${r.leaderName}` : ''}
-                          </div>
-                          {(r.areaName || r.subAreaName) && (
-                            <div className="mt-0.5 text-[11px] font-semibold text-blue-800">
-                              {r.areaName || ''}
-                              {r.subAreaName ? ` › ${r.subAreaName}` : ''}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
-                          <div>{formatDateID(r.dateKey)}</div>
-                          <div>
-                            In: <strong className="text-emerald-700">{r.checkInTime ? formatTimeWIB(r.checkInTime) : '-'}</strong>
-                          </div>
-                          <div>
-                            Out: <strong className="text-blue-700">{r.checkOutTime ? formatTimeWIB(r.checkOutTime) : '-'}</strong>
-                          </div>
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top max-w-[220px]">
-                          <div className="font-bold text-slate-900">
-                            <ClickableStoreName
-                              name={displayLocation}
-                              startDate={startDate}
-                              endDate={endDate}
-                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
-                              className="font-bold text-left"
-                            />
-                          </div>
-                          {r.notes && (
-                            <p className="mt-0.5 text-xs text-slate-600 line-clamp-2">{r.notes}</p>
-                          )}
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-bold text-xs ${r.statusColor || 'text-slate-800 bg-slate-100'}`}
-                          >
-                            {r.visitStatus}
-                          </span>
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top">
-                          {!r.photoUrl && !r.adminAttachments?.length ? (
-                            <span className="text-xs text-slate-400">-</span>
-                          ) : (
-                            <div className="flex flex-wrap gap-1.5 max-w-[140px]">
-                              {r.photoUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: r.photoUrl,
-                                      title: `${r.userName} · ${displayLocation}`,
-                                      subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
-                                      notes: r.notes,
-                                      lat: r.lat,
-                                      lng: r.lng,
-                                    })
-                                  }
-                                  className="group relative h-11 w-11 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-600"
-                                  title="Klik untuk memperbesar foto"
-                                >
-                                  <img
-                                    src={r.photoUrl}
-                                    alt={displayLocation}
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
-                              )}
-                              {r.adminAttachments?.map((att: any) => (
-                                <button
-                                  key={`att-${att.id}`}
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: att.photoUrl,
-                                      title: `Lampiran Admin · ${r.userName}`,
-                                      subtitle: formatDateTimeWIB(att.createdAt),
-                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                    })
-                                  }
-                                  className="h-11 w-11 overflow-hidden rounded-lg border-2 border-amber-500"
-                                  title={att.note || 'Lampiran Admin'}
-                                >
-                                  <img
-                                    src={att.photoUrl}
-                                    alt="Lampiran Admin"
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top whitespace-nowrap space-y-1.5">
-                          <div>
-                            <a
-                              href={`https://www.google.com/maps?q=${r.lat},${r.lng}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-900 hover:border-orange-600 hover:text-orange-700"
-                            >
-                              <ExternalLink className="h-3.5 w-3.5 text-orange-600" />
-                              <span>Maps</span>
-                            </a>
-                          </div>
-                          {isSuperAdmin && (
-                            <div className="space-y-1.5">
-                              <div>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openAttachmentModal(
-                                      'attendance',
-                                      r.id,
-                                      `${r.userName} · ${r.visitStatus} (${formatDateID(r.dateKey)})`
-                                    )
-                                  }
-                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                                >
-                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                  <span>+ Foto Form ({r.adminAttachments?.length ?? 0})</span>
-                                </button>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1">
-                                {(Boolean(r.photoUrl) || (r.adminAttachments?.length ?? 0) > 0) && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setConfirmItemDelete({
-                                        mode: 'photo',
-                                        targetType: 'attendance',
-                                        targetId: r.id,
-                                        label: `${r.userName} · ${displayLocation}`,
-                                        photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
-                                      })
-                                    }
-                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
-                                    title="Hapus foto saja (data absensi tetap tersimpan)"
-                                  >
-                                    <ImageOff className="h-3 w-3 shrink-0" />
-                                    <span>Hapus Foto</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setConfirmItemDelete({
-                                      mode: 'data',
-                                      targetType: 'attendance',
-                                      targetId: r.id,
-                                      label: `${r.userName} · ${displayLocation}`,
-                                      photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
-                                    })
-                                  }
-                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
-                                  title="Hapus seluruh data absensi/kunjungan ini"
-                                >
-                                  <Trash2 className="h-3 w-3 shrink-0" />
-                                  <span>Hapus Data</span>
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-            {displayedRecords.length > 60 && (
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
-                <span>
-                  Menampilkan{' '}
-                  <strong className="text-slate-950">
-                    {showAllAttendanceRows ? displayedRecords.length : 60}
-                  </strong>{' '}
-                  dari <strong className="text-slate-950">{displayedRecords.length}</strong> catatan absensi.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowAllAttendanceRows((v) => !v)}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-bold text-slate-900 hover:bg-slate-100"
-                >
-                  {showAllAttendanceRows
-                    ? 'Ringkas ke 60 Baris Terbaru'
-                    : `Tampilkan Semua (${displayedRecords.length})`}
-                </button>
-              </div>
-            )}
-          </section>
 
           {/* Per-Employee Activity & Omzet Recap */}
           <section
@@ -7029,6 +6299,763 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
             </>
+            )}
+          </section>
+
+          {/* Filter & Export / Purge Bar (Bottom) */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 ${
+                showMonitoringFilterBar
+                  ? 'mb-3 border-b border-slate-100 dark:border-slate-800 pb-2.5'
+                  : ''
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-orange-600 dark:text-amber-400 shrink-0" />
+                  <span>Filter &amp; Ekspor Data Monitoring</span>
+                </div>
+                {!showMonitoringFilterBar && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                    {formatDateID(startDate)}
+                    {startDate !== endDate ? ` – ${formatDateID(endDate)}` : ''}
+                  </span>
+                )}
+                {activeMonitoringFilterCount > 0 && (
+                  <span className="inline-flex items-center rounded-md border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 px-2 py-0.5 text-[10px] sm:text-[11px] font-extrabold text-orange-700 dark:text-orange-300 whitespace-nowrap">
+                    {activeMonitoringFilterCount} filter aktif
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {showMonitoringFilterBar && (
+                  <span className="hidden md:inline text-[11px] text-slate-500 dark:text-slate-400">
+                    Sesuaikan rentang tanggal, wilayah, peran, atau ekspor laporan
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowMonitoringFilterBar((prev) => !prev)}
+                  aria-expanded={showMonitoringFilterBar}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                    showMonitoringFilterBar
+                      ? 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 dark:hover:text-amber-300'
+                      : 'border-orange-500 bg-orange-600 text-white hover:bg-orange-700 shadow-2xs'
+                  }`}
+                >
+                  {showMonitoringFilterBar ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                      <span>Sembunyikan Filter</span>
+                      <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                      <span>Tampilkan Filter &amp; Ekspor</span>
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {!showMonitoringFilterBar &&
+              (monitoring?.storageStatus?.status === 'critical' ||
+                settingsData?.storageStatus?.status === 'critical') && (
+                <div className="mt-2.5 storage-banner-critical rounded-xl border-2 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-extrabold">
+                    <HardDrive className="h-4 w-4 text-yellow-300 shrink-0" />
+                    <span>
+                      Kapasitas Foto Kritis (
+                      {(monitoring?.storageStatus || settingsData?.storageStatus)?.usagePct.toFixed(1)}
+                      %)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMonitoringFilterBar(true)}
+                    className="underline underline-offset-2 font-extrabold text-[11px] cursor-pointer"
+                  >
+                    Kelola / Hapus Foto
+                  </button>
+                </div>
+              )}
+
+            {showMonitoringFilterBar && (
+              <>
+            <div className="grid grid-cols-2 gap-2 sm:gap-2.5 lg:grid-cols-5">
+              {/* Baris 1: Tanggal Mulai | Tanggal Akhir */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Tanggal Mulai
+                </label>
+                <input
+                  type="date"
+                  value={draftStartDate}
+                  onChange={(e) => setDraftStartDate(e.target.value)}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                />
+              </div>
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Tanggal Akhir
+                </label>
+                <input
+                  type="date"
+                  value={draftEndDate}
+                  onChange={(e) => setDraftEndDate(e.target.value)}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                />
+              </div>
+
+              {/* Baris 2: Area / Wilayah | Sub Area / Cakupan */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Area / Wilayah
+                </label>
+                <select
+                  value={filterAreaId}
+                  onChange={(e) => {
+                    const nextArea = e.target.value;
+                    startFilterTransition(() => {
+                      setFilterAreaId(nextArea);
+                      if (
+                        filterSubAreaId &&
+                        nextArea &&
+                        !effectiveSubAreas.some(
+                          (sa) =>
+                            String(sa.id) === String(filterSubAreaId) &&
+                            String(sa.areaId) === String(nextArea)
+                        )
+                      ) {
+                        setFilterSubAreaId('');
+                      }
+                    });
+                  }}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Area</option>
+                  {effectiveAreas.map((a) => (
+                    <option key={a.id} value={String(a.id)}>
+                      {a.name}{!a.isActive ? ' (Nonaktif)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Sub Area / Cakupan
+                </label>
+                <select
+                  value={filterSubAreaId}
+                  disabled={effectiveSubAreas.length === 0}
+                  onChange={(e) => startFilterTransition(() => setFilterSubAreaId(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
+                >
+                  <option value="">
+                    {effectiveSubAreas.length === 0
+                      ? 'Belum ada Sub Area'
+                      : filterAreaId
+                      ? 'Semua Sub Area (Area)'
+                      : 'Semua Sub Area'}
+                  </option>
+                  {filterSubAreaCandidates.map((sa) => (
+                    <option key={sa.id} value={String(sa.id)}>
+                      {!filterAreaId && sa.areaName ? `${sa.areaName} › ` : ''}
+                      {sa.name}
+                      {!sa.isActive ? ' (Nonaktif)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Baris 3: Jenis Laporan | Jenis Transaksi (Sell In / Out) */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Jenis Laporan
+                </label>
+                <select
+                  value={filterReportType}
+                  onChange={(e) => startFilterTransition(() => setFilterReportType(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Jenis Laporan</option>
+                  <option value="attendance">Absensi &amp; Kunjungan</option>
+                  <option value="sales_rep">Sales Representatif (Semua)</option>
+                  <option value="sales_po">Sales Rep — PO</option>
+                  <option value="sales_offer">Sales Rep — Penawaran</option>
+                  <option value="sales_noo">Sales Rep — NOO</option>
+                  <option value="spg_stay">Laporan SPG/SPB</option>
+                  <option value="spg_mobile">Laporan SMD / Lapangan</option>
+                  <option value="event">Laporan Event</option>
+                  <option value="collector">Laporan Kolektor</option>
+                  <option value="absence">Tidak Masuk Kerja</option>
+                </select>
+              </div>
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Jenis Transaksi (Sell In / Out)
+                </label>
+                <select
+                  value={filterTransactionType}
+                  onChange={(e) =>
+                    startFilterTransition(() =>
+                      setFilterTransactionType(e.target.value as 'all' | 'sell_in' | 'sell_out')
+                    )
+                  }
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="all">Semua (Sell In &amp; Out)</option>
+                  <option value="sell_in">Hanya Sell In</option>
+                  <option value="sell_out">Hanya Sell Out</option>
+                </select>
+              </div>
+
+              {/* Baris 4: Nama Karyawan | Leader / Atasan */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Nama Karyawan
+                </label>
+                <select
+                  value={filterUserId}
+                  onChange={(e) => startFilterTransition(() => setFilterUserId(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Karyawan</option>
+                  {fieldEmployeesList.map((u) => (
+                    <option key={u.id} value={String(u.id)}>
+                      {u.fullName} ({u.employeeCategory || getRoleDisplayLabel(u.role)}){u.areaName ? ` · ${u.areaName}` : ''}{u.subAreaName ? ` › ${u.subAreaName}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Leader / Atasan
+                </label>
+                <select
+                  value={filterLeaderId}
+                  onChange={(e) => startFilterTransition(() => setFilterLeaderId(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Tim</option>
+                  {filterLeadersList.map((l) => (
+                    <option key={l.id} value={String(l.id)}>
+                      {l.fullName} ({getRoleDisplayLabel(l.role)}){l.areaName ? ` · Area ${l.areaName}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Baris 5: Status Aktivitas | Urutkan (Per Karyawan) */}
+              <div className="min-w-0">
+                <label className="block text-[11px] sm:text-xs font-bold text-slate-700 truncate">
+                  Status Aktivitas
+                </label>
+                <select
+                  value={filterStatus}
+                  onChange={(e) => startFilterTransition(() => setFilterStatus(e.target.value))}
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-slate-300 bg-white px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  <option value="">Semua Status</option>
+                  <option value="Check-In">Check-In</option>
+                  <option value="Check-Out">Check-Out</option>
+                  <option value="Selesai">Selesai</option>
+                  <option value="Tertunda">Tertunda</option>
+                  <option value="Butuh Tindak Lanjut">Butuh Tindak Lanjut</option>
+                  <option value="PO">PO</option>
+                  <option value="NOO">NOO</option>
+                  <option value="Diajukan">Penawaran: Diajukan</option>
+                  <option value="Negosiasi">Penawaran: Negosiasi</option>
+                  <option value="Tertarik / Follow-Up">Penawaran: Follow-Up</option>
+                  <option value="Deal">Penawaran: Deal</option>
+                  <option value="Ditolak">Penawaran: Ditolak</option>
+                  <option value="Bayar Lunas">Bayar Lunas</option>
+                  <option value="Bayar Sebagian">Bayar Sebagian</option>
+                  <option value="Janji Bayar">Janji Bayar</option>
+                  <option value="Toko Tutup">Toko Tutup</option>
+                  <option value="Gagal Tagih">Gagal Tagih</option>
+                  <option value="Libur">Libur</option>
+                  <option value="Sakit">Sakit</option>
+                  <option value="Izin">Izin</option>
+                  <option value="Cuti">Cuti</option>
+                </select>
+              </div>
+              <div className="min-w-0">
+                <label
+                  htmlFor="monitoring-sort-select"
+                  className="flex items-center gap-1 text-[11px] sm:text-xs font-bold text-slate-700 min-w-0"
+                >
+                  <ArrowUpDown className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-orange-600 shrink-0" />
+                  <span className="truncate">Urutkan (Per Karyawan)</span>
+                </label>
+                <select
+                  id="monitoring-sort-select"
+                  value={sortBy}
+                  onChange={(e) =>
+                    startFilterTransition(() => setSortBy(e.target.value as MonitoringSortBy))
+                  }
+                  className="mt-1 w-full min-h-[38px] sm:min-h-[42px] rounded-xl border border-orange-300 bg-orange-50/40 px-2 sm:px-3 text-xs sm:text-sm font-semibold text-slate-950 focus:border-orange-600 focus:outline-none"
+                >
+                  {MONITORING_SORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Compact Action & Export Buttons */}
+            {/* Compact Photo Storage Usage Indicator Bar */}
+            {(() => {
+              const st = monitoring?.storageStatus || settingsData?.storageStatus;
+              if (!st) return null;
+              const barPct = Math.min(100, Math.max(0, st.usagePct));
+              const isCritical = st.status === 'critical';
+              const isWarning = st.status === 'warning';
+              return (
+                <div
+                  className={`mt-3 rounded-xl border px-3.5 py-2.5 ${
+                    isCritical
+                      ? 'storage-banner-critical border-2'
+                      : isWarning
+                      ? 'storage-banner-warning border-2'
+                      : 'border-slate-200 bg-slate-50/90'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <HardDrive
+                        className={`h-4 w-4 shrink-0 ${
+                          isCritical
+                            ? 'text-yellow-300'
+                            : isWarning
+                            ? 'text-amber-600'
+                            : 'text-sky-600'
+                        }`}
+                      />
+                      <span className="font-extrabold">
+                        Kapasitas Penyimpanan Foto
+                      </span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide ${
+                          isCritical
+                            ? 'bg-red-950/70 text-yellow-200 border border-red-400/60'
+                            : isWarning
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-emerald-600 text-white'
+                        }`}
+                      >
+                        {isCritical
+                          ? 'Kritis ≥90%'
+                          : isWarning
+                          ? 'Waspada ≥75%'
+                          : 'Aman'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] font-bold tabular-nums">
+                      <span>
+                        {st.usedMb.toFixed(2)} MB / {st.quotaMb.toLocaleString('id-ID')} MB ({st.usagePct.toFixed(1)}%)
+                      </span>
+                      <span className="opacity-60">·</span>
+                      <span>{st.totalPhotos.toLocaleString('id-ID')} foto tersimpan</span>
+                      {st.source === 'db_estimate' && (
+                        <span className="font-sans text-[10px] opacity-80">(estimasi)</span>
+                      )}
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('targets')}
+                          className="ml-1 underline underline-offset-2 font-sans text-[11px] font-extrabold cursor-pointer"
+                        >
+                          Atur Kuota
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-700/80">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        isCritical
+                          ? 'bg-yellow-300'
+                          : isWarning
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                      }`}
+                      style={{ width: `${Math.max(barPct, st.totalPhotos > 0 ? 2 : 0)}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div
+              className={`mt-3 grid gap-1.5 sm:gap-2 border-t border-slate-200 pt-3 sm:flex sm:flex-wrap sm:items-center ${
+                isSuperAdmin ? 'grid-cols-3' : 'grid-cols-2'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setWaInitialRecapMode('combined');
+                  setWaInitialAreaId(filterAreaId);
+                  setWaInitialSubAreaId(filterSubAreaId);
+                  setWaInitialStoreDetailMode('detail');
+                  setWaInitialStoreSearch('');
+                  setShowWaReportModal(true);
+                }}
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-extrabold text-white hover:bg-emerald-700 whitespace-nowrap transition"
+              >
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  <span className="sm:hidden">Laporan WA</span>
+                  <span className="hidden sm:inline">Buat Laporan WA</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportingExcel}
+                onClick={handleDownloadMonitoringExcel}
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-emerald-800 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-emerald-900 disabled:opacity-60 whitespace-nowrap transition"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {exportingExcel ? (
+                    'Excel...'
+                  ) : (
+                    <>
+                      <span className="sm:hidden">Excel</span>
+                      <span className="hidden sm:inline">Unduh Excel (.xlsx)</span>
+                    </>
+                  )}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadCsv}
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-slate-800 whitespace-nowrap transition"
+              >
+                <Download className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span>
+                  <span className="sm:hidden">CSV</span>
+                  <span className="hidden sm:inline">Unduh CSV</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={zipping}
+                onClick={handleDownloadZip}
+                className="inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-orange-600 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-orange-700 disabled:opacity-60 whitespace-nowrap transition"
+              >
+                <FolderArchive className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {zipping ? (
+                    'ZIP...'
+                  ) : (
+                    <>
+                      <span className="sm:hidden">Foto ZIP</span>
+                      <span className="hidden sm:inline">Unduh Foto (ZIP)</span>
+                    </>
+                  )}
+                </span>
+              </button>
+
+              {isSuperAdmin && (
+                <div className="col-span-2 sm:col-span-1 flex items-center gap-1.5 sm:ml-auto">
+                  <button
+                    type="button"
+                    disabled={totalFilteredMonitoringPhotos === 0}
+                    onClick={() => setPurgeModalMode('photos_only')}
+                    title={
+                      totalFilteredMonitoringPhotos === 0
+                        ? 'Tidak ada lampiran foto pada data terfilter'
+                        : `Hapus ${totalFilteredMonitoringPhotos} lampiran foto saja (data laporan tetap aman)`
+                    }
+                    className="flex-1 sm:flex-none inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-amber-500 bg-amber-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition"
+                  >
+                    <ImageOff className="h-3.5 w-3.5 shrink-0" />
+                    <span>Hapus Foto ({totalFilteredMonitoringPhotos})</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={totalFilteredMonitoringRecords === 0}
+                    onClick={() => setPurgeModalMode('all')}
+                    title="Hapus permanen seluruh data laporan terfilter beserta fotonya"
+                    className="flex-1 sm:flex-none inline-flex min-h-[36px] sm:min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-white hover:bg-red-700 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Hapus Data</span>
+                  </button>
+                </div>
+              )}
+            </div>
+              </>
+            )}
+          </section>
+
+          {/* Monitoring Table (Bottom) */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
+                Monitoring Absensi &amp; Kunjungan Lapangan
+              </h2>
+              <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums">
+                · {displayedRecords.length} catatan
+              </span>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
+                <thead className="bg-slate-900 text-white">
+                  <tr>
+                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Nama Karyawan</th>
+                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">
+                      Waktu (In / Out)
+                    </th>
+                    <th className="px-3.5 py-3 font-bold">Lokasi / Klien</th>
+                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Status Kehadiran</th>
+                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Foto &amp; Lampiran</th>
+                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">GPS &amp; Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {loadingMonitoring && !monitoring ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                        Memuat data monitoring...
+                      </td>
+                    </tr>
+                  ) : !displayedRecords.length ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                        Tidak ada catatan kehadiran atau kunjungan pada filter tanggal ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    (showAllAttendanceRows
+                      ? displayedRecords
+                      : displayedRecords.slice(0, 60)
+                    ).map((r) => {
+                      const displayLocation =
+                        String(r.clientName || '').trim() || 'Absen Masuk Lapangan';
+                      return (
+                      <tr key={r.id} className="hover:bg-slate-50">
+                        <td className="px-3.5 py-3 align-top">
+                          <div className="font-bold text-slate-950">
+                            <ClickableEmployeeName
+                              userId={r.userId}
+                              name={r.userName}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold"
+                            />
+                          </div>
+                          <div className="text-xs text-slate-600">
+                            {r.employeeCategory || r.userRole}
+                            {r.leaderName ? ` · SPV: ${r.leaderName}` : ''}
+                          </div>
+                          {(r.areaName || r.subAreaName) && (
+                            <div className="mt-0.5 text-[11px] font-semibold text-blue-800">
+                              {r.areaName || ''}
+                              {r.subAreaName ? ` › ${r.subAreaName}` : ''}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="px-3.5 py-3 align-top font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
+                          <div>{formatDateID(r.dateKey)}</div>
+                          <div>
+                            In: <strong className="text-emerald-700">{r.checkInTime ? formatTimeWIB(r.checkInTime) : '-'}</strong>
+                          </div>
+                          <div>
+                            Out: <strong className="text-blue-700">{r.checkOutTime ? formatTimeWIB(r.checkOutTime) : '-'}</strong>
+                          </div>
+                        </td>
+
+                        <td className="px-3.5 py-3 align-top max-w-[220px]">
+                          <div className="font-bold text-slate-900">
+                            <ClickableStoreName
+                              name={displayLocation}
+                              startDate={startDate}
+                              endDate={endDate}
+                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                              className="font-bold text-left"
+                            />
+                          </div>
+                          {r.notes && (
+                            <p className="mt-0.5 text-xs text-slate-600 line-clamp-2">{r.notes}</p>
+                          )}
+                        </td>
+
+                        <td className="px-3.5 py-3 align-top whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-bold text-xs ${r.statusColor || 'text-slate-800 bg-slate-100'}`}
+                          >
+                            {r.visitStatus}
+                          </span>
+                        </td>
+
+                        <td className="px-3.5 py-3 align-top">
+                          {!r.photoUrl && !r.adminAttachments?.length ? (
+                            <span className="text-xs text-slate-400">-</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5 max-w-[140px]">
+                              {r.photoUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: r.photoUrl,
+                                      title: `${r.userName} · ${displayLocation}`,
+                                      subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
+                                      notes: r.notes,
+                                      lat: r.lat,
+                                      lng: r.lng,
+                                    })
+                                  }
+                                  className="group relative h-11 w-11 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-600"
+                                  title="Klik untuk memperbesar foto"
+                                >
+                                  <img
+                                    src={r.photoUrl}
+                                    alt={displayLocation}
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              )}
+                              {r.adminAttachments?.map((att: any) => (
+                                <button
+                                  key={`att-${att.id}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenPhoto({
+                                      url: att.photoUrl,
+                                      title: `Lampiran Admin · ${r.userName}`,
+                                      subtitle: formatDateTimeWIB(att.createdAt),
+                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                    })
+                                  }
+                                  className="h-11 w-11 overflow-hidden rounded-lg border-2 border-amber-500"
+                                  title={att.note || 'Lampiran Admin'}
+                                >
+                                  <img
+                                    src={att.photoUrl}
+                                    alt="Lampiran Admin"
+                                    loading="lazy"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="px-3.5 py-3 align-top whitespace-nowrap space-y-1.5">
+                          <div>
+                            <a
+                              href={`https://www.google.com/maps?q=${r.lat},${r.lng}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-900 hover:border-orange-600 hover:text-orange-700"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5 text-orange-600" />
+                              <span>Maps</span>
+                            </a>
+                          </div>
+                          {isSuperAdmin && (
+                            <div className="space-y-1.5">
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAttachmentModal(
+                                      'attendance',
+                                      r.id,
+                                      `${r.userName} · ${r.visitStatus} (${formatDateID(r.dateKey)})`
+                                    )
+                                  }
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
+                                >
+                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
+                                  <span>+ Foto Form ({r.adminAttachments?.length ?? 0})</span>
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {(Boolean(r.photoUrl) || (r.adminAttachments?.length ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmItemDelete({
+                                        mode: 'photo',
+                                        targetType: 'attendance',
+                                        targetId: r.id,
+                                        label: `${r.userName} · ${displayLocation}`,
+                                        photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
+                                      })
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                                    title="Hapus foto saja (data absensi tetap tersimpan)"
+                                  >
+                                    <ImageOff className="h-3 w-3 shrink-0" />
+                                    <span>Hapus Foto</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmItemDelete({
+                                      mode: 'data',
+                                      targetType: 'attendance',
+                                      targetId: r.id,
+                                      label: `${r.userName} · ${displayLocation}`,
+                                      photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
+                                    })
+                                  }
+                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                                  title="Hapus seluruh data absensi/kunjungan ini"
+                                >
+                                  <Trash2 className="h-3 w-3 shrink-0" />
+                                  <span>Hapus Data</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {displayedRecords.length > 60 && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
+                <span>
+                  Menampilkan{' '}
+                  <strong className="text-slate-950">
+                    {showAllAttendanceRows ? displayedRecords.length : 60}
+                  </strong>{' '}
+                  dari <strong className="text-slate-950">{displayedRecords.length}</strong> catatan absensi.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAllAttendanceRows((v) => !v)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-bold text-slate-900 hover:bg-slate-100"
+                >
+                  {showAllAttendanceRows
+                    ? 'Ringkas ke 60 Baris Terbaru'
+                    : `Tampilkan Semua (${displayedRecords.length})`}
+                </button>
+              </div>
             )}
           </section>
         </div>
