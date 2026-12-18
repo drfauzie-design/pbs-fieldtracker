@@ -43,6 +43,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import { formatDateTimeWIB, formatRupiah, getTodayDateKeyJakarta } from '../utils/format';
 import { CompressedPhotoResult } from '../utils/watermark';
 import { CameraCaptureModal } from './CameraCaptureModal';
@@ -1294,10 +1295,30 @@ export const LeaderSpgReportPanel: React.FC<LeaderSpgReportPanelProps> = ({
       resetForm();
       await Promise.all([loadWorkspace(dateKey), onSubmitted()]);
     } catch (err: any) {
-      onFeedback({
-        type: 'err',
-        text: err?.message || 'Gagal menyimpan Laporan Harian Leader SPG.',
-      });
+      if (!editingReportId && shouldTreatAsOfflineError(err)) {
+        enqueueOffline({
+          kind: 'leader_spg_daily_report',
+          label: `Laporan Harian Leader SPG (${dateKey})`,
+          payload,
+        });
+        onFeedback({
+          type: 'ok',
+          text: 'Koneksi bermasalah. Laporan Harian Leader SPG disimpan ke antrean offline.',
+        });
+        resetForm();
+      } else {
+        console.error('[LeaderSpgReportPanel] Gagal menyimpan laporan:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        onFeedback({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal menyimpan Laporan Harian Leader SPG.'}`,
+        });
+      }
     } finally {
       setSubmitting(false);
     }

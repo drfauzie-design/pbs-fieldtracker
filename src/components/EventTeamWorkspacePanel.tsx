@@ -60,6 +60,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import { compressImageFileClientSide, DAILY_PHOTO_STANDARD_LIMIT } from '../utils/watermark';
 import { AssistedSurveyInputPanel } from './AssistedSurveyInputPanel';
 
@@ -413,23 +414,18 @@ export const EventTeamWorkspacePanel: React.FC<EventTeamWorkspacePanelProps> = (
     };
 
     try {
-      if (!isOnline && enqueueOffline) {
-        const queued = await enqueueOffline({
+      if (!isOnline && !editingActivityId && enqueueOffline) {
+        await enqueueOffline({
           kind: 'event_activity',
-          id: editingActivityId ? String(editingActivityId) : `local-${Date.now()}`,
-          dateKey: actDateKey,
+          label: `Kegiatan Event: ${actTitle.trim()} (${actDateKey})`,
           payload,
-          createdAt: new Date().toISOString(),
-          retryCount: 0,
         });
-        if (queued) {
-          onFeedback?.({
-            type: 'ok',
-            text: 'Tersimpan dalam antrean offline. Akan disinkronkan otomatis saat kembali online.',
-          });
-          resetActivityForm();
-          return;
-        }
+        onFeedback?.({
+          type: 'ok',
+          text: 'Tersimpan dalam antrean offline. Akan disinkronkan otomatis saat kembali online.',
+        });
+        resetActivityForm();
+        return;
       }
 
       if (editingActivityId) {
@@ -448,7 +444,30 @@ export const EventTeamWorkspacePanel: React.FC<EventTeamWorkspacePanelProps> = (
       resetActivityForm();
       await loadDashboardData();
     } catch (err: any) {
-      onFeedback?.({ type: 'err', text: err?.message || 'Gagal menyimpan kegiatan event.' });
+      if (!editingActivityId && shouldTreatAsOfflineError(err) && enqueueOffline) {
+        enqueueOffline({
+          kind: 'event_activity',
+          label: `Kegiatan Event: ${actTitle.trim()} (${actDateKey})`,
+          payload,
+        });
+        onFeedback?.({
+          type: 'ok',
+          text: 'Koneksi bermasalah. Kegiatan event disimpan ke antrean offline.',
+        });
+        resetActivityForm();
+      } else {
+        console.error('[EventTeamWorkspacePanel] Gagal menyimpan kegiatan event:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        onFeedback?.({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal menyimpan kegiatan event.'}`,
+        });
+      }
     } finally {
       setSubmittingAct(false);
     }

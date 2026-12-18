@@ -27,6 +27,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import {
   formatDateTimeWIB,
   formatLineItemQtyText,
@@ -574,7 +575,7 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         await onSubmitted();
       }
     } catch (err: any) {
-      if (!editingReport && !err?.status) {
+      if (!editingReport && shouldTreatAsOfflineError(err)) {
         enqueueOffline({ kind: 'daily_report', payload, label });
         onFeedback({
           type: 'ok',
@@ -582,7 +583,17 @@ export const DailyReportPanels: React.FC<DailyReportPanelsProps> = ({
         });
         resetFn();
       } else {
-        onFeedback({ type: 'err', text: err.message || 'Gagal menyimpan laporan harian.' });
+        console.error('[DailyReportPanels] Gagal menyimpan laporan harian:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        onFeedback({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal menyimpan laporan harian.'}`,
+        });
       }
     } finally {
       setSubmitting(false);

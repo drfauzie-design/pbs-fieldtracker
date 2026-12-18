@@ -19,6 +19,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 
 interface AssistedSessionOption {
   id: number;
@@ -256,10 +257,33 @@ export const AssistedSurveyInputPanel: React.FC<AssistedSurveyInputPanelProps> =
       await loadContext();
       onSubmitted?.();
     } catch (err: any) {
-      onFeedback?.({
-        type: 'err',
-        text: err?.message || 'Gagal menyimpan jawaban kuesioner.',
-      });
+      if (shouldTreatAsOfflineError(err) && enqueueOffline) {
+        await enqueueOffline({
+          kind: 'event_survey_assisted',
+          payload,
+          label: `Kuesioner (${getSurveySourceLabel(mode)}) — ${payload.respondentName}`,
+        });
+        setLastSavedBanner(
+          `Koneksi bermasalah. Jawaban atas nama "${payload.respondentName}" masuk antrean offline.`
+        );
+        onFeedback?.({
+          type: 'ok',
+          text: 'Koneksi bermasalah. Kuesioner disimpan ke antrean offline.',
+        });
+        handleResetAnswersOnly();
+      } else {
+        console.error('[AssistedSurveyInputPanel] Gagal menyimpan kuesioner:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        onFeedback?.({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal menyimpan jawaban kuesioner.'}`,
+        });
+      }
     } finally {
       setSubmitting(false);
     }

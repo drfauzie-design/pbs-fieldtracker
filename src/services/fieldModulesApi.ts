@@ -5,6 +5,7 @@ import {
   resolveStorageUrl,
   uploadDataUrlWithPublicUrl,
 } from './supabaseHelpers';
+import { ApiError, isNetworkOrTimeoutError, toSupabaseHttpStatus } from '../utils/apiError';
 import {
   Announcement,
   AnnouncementApprovalStatus,
@@ -399,7 +400,12 @@ async function loadAllLeaderEvaluations(): Promise<{
   }
 
   if (error && !isMissingTableOrColumnError(error)) {
-    throw error;
+    if (isNetworkOrTimeoutError(error)) throw error;
+    throw new ApiError(error.message || 'Gagal memuat evaluasi tim.', toSupabaseHttpStatus(error, 400), {
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+    });
   }
 
   const fallbackList = await readAppSettingJson<LeaderSubordinateEvaluation[]>(
@@ -597,7 +603,12 @@ async function loadAllEventActivities(): Promise<{
     };
   }
   if (error && !isMissingTableOrColumnError(error)) {
-    throw error;
+    if (isNetworkOrTimeoutError(error)) throw error;
+    throw new ApiError(error.message || 'Gagal memuat kegiatan event.', toSupabaseHttpStatus(error, 400), {
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+    });
   }
 
   const fallback = await readAppSettingJson<EventActivityRecord[]>(
@@ -847,7 +858,12 @@ async function loadAllSurveyResponses(): Promise<{
   }
 
   if (error && !isMissingTableOrColumnError(error)) {
-    throw error;
+    if (isNetworkOrTimeoutError(error)) throw error;
+    throw new ApiError(error.message || 'Gagal memuat hasil survei.', toSupabaseHttpStatus(error, 400), {
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+    });
   }
 
   const fallback = await readAppSettingJson<EventSurveyResponse[]>(
@@ -920,7 +936,14 @@ async function saveEventMonthlyTarget(target: EventMonthlyTarget): Promise<Event
       { onConflict: 'month_key' }
     );
     if (!error) return target;
-    if (!isMissingTableOrColumnError(error)) throw error;
+    if (!isMissingTableOrColumnError(error)) {
+      if (isNetworkOrTimeoutError(error)) throw error;
+      throw new ApiError(error.message || 'Gagal memuat target bulanan event.', toSupabaseHttpStatus(error, 400), {
+        code: error.code,
+        details: error.details,
+        hint: error.hint,
+      });
+    }
   } catch (err: any) {
     if (!isMissingTableOrColumnError(err)) throw err;
   }
@@ -3103,10 +3126,22 @@ export async function loadAllLeaderSpgDailyReports(): Promise<{
       };
     }
     if (error && !isMissingTableOrColumnError(error)) {
-      throw error;
+      if (isNetworkOrTimeoutError(error)) throw error;
+      throw new ApiError(error.message || 'Gagal memuat laporan Leader SPG.', toSupabaseHttpStatus(error, 400), {
+        code: error.code,
+        details: error.details,
+        hint: error.hint,
+      });
     }
   } catch (err: any) {
-    if (!isMissingTableOrColumnError(err)) throw err;
+    if (err instanceof ApiError || isNetworkOrTimeoutError(err)) throw err;
+    if (!isMissingTableOrColumnError(err)) {
+      throw new ApiError(err?.message || 'Gagal memuat laporan Leader SPG.', toSupabaseHttpStatus(err, 400), {
+        code: err?.code,
+        details: err?.details,
+        hint: err?.hint,
+      });
+    }
   }
 
   const fb = await readAppSettingJson<LeaderSpgDailyReport[]>(LEADER_SPG_REPORTS_FALLBACK_KEY, []);

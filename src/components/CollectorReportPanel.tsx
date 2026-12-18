@@ -25,6 +25,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import {
   formatDateID,
   formatDateTimeWIB,
@@ -310,7 +311,7 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
         await Promise.all([loadMaster(), onSubmitted()]);
       }
     } catch (err: any) {
-      if (!editingReport && !err?.status) {
+      if (!editingReport && shouldTreatAsOfflineError(err)) {
         enqueueOffline({
           kind: 'collection',
           payload,
@@ -328,7 +329,17 @@ export const CollectorReportPanel: React.FC<CollectorReportPanelProps> = ({
         setFieldNotes('');
         setProofPhoto(null);
       } else {
-        onFeedback({ type: 'err', text: err.message || 'Gagal menyimpan laporan kolektor.' });
+        console.error('[CollectorReportPanel] Gagal menyimpan laporan kolektor:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        onFeedback({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal menyimpan laporan kolektor.'}`,
+        });
       }
     } finally {
       setSubmitting(false);

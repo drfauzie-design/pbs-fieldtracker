@@ -26,6 +26,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import { formatDateID, formatDateTimeWIB, getTodayDateKeyJakarta } from '../utils/format';
 
 interface DraftEvalRow {
@@ -305,16 +306,23 @@ export const LeaderSubordinateEvaluationPanel: React.FC<
       });
       await loadEvaluations();
     } catch (err: any) {
-      if (!err?.status && enqueueOffline) {
+      if (shouldTreatAsOfflineError(err) && enqueueOffline) {
         enqueueOffline({ kind: 'leader_evaluation', payload, label });
         onFeedback?.({
           type: 'ok',
           text: `Koneksi tersendat: ${label} disimpan ke antrean offline.`,
         });
       } else {
+        console.error('[LeaderSubordinateEvaluationPanel] Gagal menyimpan evaluasi tim:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
         onFeedback?.({
           type: 'err',
-          text: err?.message || 'Gagal menyimpan evaluasi tim.',
+          text: `${prefix}${err?.message || 'Gagal menyimpan evaluasi tim.'}`,
         });
       }
     } finally {

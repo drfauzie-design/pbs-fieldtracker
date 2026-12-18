@@ -196,13 +196,19 @@ export function useOfflineQueue(userId: number | null, onSynced?: () => void) {
           removeItemById(nextItem.id);
           syncedCount += 1;
         } catch (err: any) {
-          const status = Number(err?.status || 0);
+          const status = Number(err?.status ?? err?.statusCode ?? 0);
           const isPermanentClientError =
             status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
           if (isPermanentClientError) {
-            console.warn(
-              `[OfflineQueue] Item antrean "${nextItem.label}" ditolak (${status}) dan dihapus agar tidak menghambat sinkronisasi:`,
-              err?.message || ''
+            console.error(
+              `[OfflineQueue] Item antrean "${nextItem.label}" ditolak HTTP ${status} dan dihapus agar tidak menghambat sinkronisasi:`,
+              {
+                status,
+                message: err?.message || '',
+                code: err?.code,
+                details: err?.details,
+                hint: err?.hint,
+              }
             );
             removeItemById(nextItem.id);
             continue;

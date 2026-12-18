@@ -56,6 +56,7 @@ import {
   User,
 } from '../types';
 import { apiFetch, getAuthToken } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import {
   detectRollingDatePreset,
   formatDateID,
@@ -281,7 +282,15 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             setTaskHasDueToday(tasksRes.counts.jatuhTempoHariIni > 0);
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error('[FieldWorkspace] Gagal memuat ringkasan Catatan & Pengingat:', {
+            status: err?.status,
+            code: err?.code,
+            message: err?.message,
+            details: err?.details,
+            hint: err?.hint,
+          });
+        });
 
       if (isLeader) {
         const teamParams = new URLSearchParams();
@@ -744,7 +753,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         );
       }
     } catch (err: any) {
-      if (!err?.status) {
+      if (shouldTreatAsOfflineError(err)) {
         offline.enqueue({
           kind: 'attendance',
           payload,
@@ -762,7 +771,17 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
           text: 'Koneksi bermasalah. Disimpan sementara ke antrean offline.',
         });
       } else {
-        setFeedback({ type: 'err', text: err.message || 'Gagal mengirim data absen.' });
+        console.error('[FieldWorkspace] Gagal mengirim data absen:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        setFeedback({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal mengirim data absen.'}`,
+        });
       }
     } finally {
       setSubmittingAttendance(false);

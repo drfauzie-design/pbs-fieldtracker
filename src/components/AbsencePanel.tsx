@@ -19,6 +19,7 @@ import {
   User,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { shouldTreatAsOfflineError } from '../utils/apiError';
 import { formatDateID, formatTimeWIB, getTodayDateKeyJakarta } from '../utils/format';
 import { countTodayUploadedPhotos } from '../utils/watermark';
 import {
@@ -192,7 +193,7 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
         await onSubmitted();
       }
     } catch (err: any) {
-      if (!editingReport && !err?.status) {
+      if (!editingReport && shouldTreatAsOfflineError(err)) {
         enqueueOffline({
           kind: 'absence',
           payload,
@@ -206,7 +207,17 @@ export const AbsencePanel: React.FC<AbsencePanelProps> = ({
         setFieldNotes('');
         setProofPhoto(null);
       } else {
-        onFeedback({ type: 'err', text: err.message || 'Gagal mencatat status tidak masuk kerja.' });
+        console.error('[AbsencePanel] Gagal mencatat status tidak masuk kerja:', {
+          status: err?.status,
+          code: err?.code,
+          message: err?.message,
+          details: err?.details,
+        });
+        const prefix = err?.status ? `Gagal (${err.status}): ` : '';
+        onFeedback({
+          type: 'err',
+          text: `${prefix}${err?.message || 'Gagal mencatat status tidak masuk kerja.'}`,
+        });
       }
     } finally {
       setSubmitting(false);

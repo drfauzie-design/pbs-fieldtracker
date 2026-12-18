@@ -12,6 +12,16 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
+export function getSupabaseRestConfig(): {
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+} {
+  return {
+    supabaseUrl: String(supabaseUrl || '').replace(/\/+$/, ''),
+    supabaseAnonKey: String(supabaseAnonKey || ''),
+  };
+}
+
 let cachedClient: SupabaseClient | null = null;
 
 export function getSupabaseClient(): SupabaseClient {

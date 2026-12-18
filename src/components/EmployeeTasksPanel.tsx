@@ -36,6 +36,7 @@ interface EmployeeTasksPanelProps {
 export const EmployeeTasksPanel: React.FC<EmployeeTasksPanelProps> = ({ currentUser, onFeedback, onCountsChange }) => {
   const [data, setData] = useState<EmployeeTasksResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('aktif');
@@ -59,6 +60,7 @@ export const EmployeeTasksPanel: React.FC<EmployeeTasksPanelProps> = ({ currentU
 
   const loadTasks = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
+    setLoadError(null);
     try {
       const res = await apiFetch<EmployeeTasksResponse>('/api/employee-tasks');
       setData(res);
@@ -66,7 +68,21 @@ export const EmployeeTasksPanel: React.FC<EmployeeTasksPanelProps> = ({ currentU
         onCountsChange?.(res.counts);
       }
     } catch (err: any) {
-      onFeedback?.({ type: 'err', text: err?.message || 'Gagal memuat catatan & pengingat.' });
+      const msg = err?.message || 'Gagal memuat catatan & pengingat.';
+      console.error('[EmployeeTasksPanel] Gagal memuat catatan & pengingat:', {
+        status: err?.status,
+        code: err?.code,
+        message: msg,
+        details: err?.details,
+        hint: err?.hint,
+      });
+      setLoadError(
+        err?.status ? `Gagal memuat catatan (${err.status}): ${msg}` : msg
+      );
+      onFeedback?.({
+        type: 'err',
+        text: err?.status ? `Gagal memuat catatan (${err.status}): ${msg}` : msg,
+      });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -349,6 +365,18 @@ export const EmployeeTasksPanel: React.FC<EmployeeTasksPanelProps> = ({ currentU
       {loading ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500">
           Memuat catatan &amp; pengingat...
+        </div>
+      ) : loadError ? (
+        <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-center space-y-2">
+          <p className="text-xs font-bold text-red-800">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void loadTasks()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-100"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>Coba Muat Ulang</span>
+          </button>
         </div>
       ) : filteredTasks.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500">

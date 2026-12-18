@@ -1,5 +1,9 @@
-import { getSupabaseClient } from './supabaseClient';
-import { ApiError } from '../utils/apiError';
+import { getSupabaseClient, getSupabaseRestConfig } from './supabaseClient';
+import {
+  ApiError,
+  isNetworkOrTimeoutError,
+  toSupabaseHttpStatus,
+} from '../utils/apiError';
 import {
   getJakartaDateKey,
   uploadDataUrlToStorage,
@@ -1796,6 +1800,186 @@ async function upsertNooOutletSafe(
     ...(payload.salesRepReportId ? { [`sr:${payload.salesRepReportId}`]: checklistMeta } : {}),
   });
   return { outlet: mapped, usingFallbackStorage: usedColumnFallback };
+}
+
+type EmployeeTasksTableName = 'employee_tasks' | 'employee_notes_reminders';
+
+let cachedPostgrestColumnsByTable: Map<string, Set<string>> | null = null;
+let pendingPostgrestSchemaPromise: Promise<Map<string, Set<string>> | null> | null = null;
+let cachedEmployeeTasksTable: EmployeeTasksTableName | null = null;
+let cachedEmployeeTasksColumns: Set<string> | null = null;
+
+function setCachedEmployeeTasksTarget(
+  table: EmployeeTasksTableName,
+  columns: Set<string> | null
+): void {
+  cachedEmployeeTasksTable = table;
+  if (columns && columns.size > 0) {
+    cachedEmployeeTasksColumns = columns;
+  }
+}
+
+async function loadPostgrestTableColumnsMap(): Promise<Map<string, Set<string>> | null> {
+  if (cachedPostgrestColumnsByTable) return cachedPostgrestColumnsByTable;
+  if (pendingPostgrestSchemaPromise) return pendingPostgrestSchemaPromise;
+
+  pendingPostgrestSchemaPromise = (async () => {
+    try {
+      const { supabaseUrl, supabaseAnonKey } = getSupabaseRestConfig();
+      if (!supabaseUrl || !supabaseAnonKey) return null;
+
+      const res = await fetch(`${supabaseUrl}/rest/v1/`, {
+        method: 'GET',
+        headers: {
+          apikey: supabaseAnonKey,
+          Authorization: `Bearer ${supabaseAnonKey}`,
+          Accept: 'application/openapi+json',
+        },
+      });
+      if (!res.ok) return null;
+
+      const spec = await res.json().catch(() => null);
+      const defs = spec && typeof spec === 'object' ? (spec as any).definitions : null;
+      if (!defs || typeof defs !== 'object') return null;
+
+      const map = new Map<string, Set<string>>();
+      for (const [tableName, def] of Object.entries(defs)) {
+        const props = def && typeof def === 'object' ? (def as any).properties : null;
+        if (props && typeof props === 'object') {
+          map.set(tableName, new Set(Object.keys(props)));
+        }
+      }
+      if (map.size > 0) {
+        cachedPostgrestColumnsByTable = map;
+        return map;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      pendingPostgrestSchemaPromise = null;
+    }
+  })();
+
+  return pendingPostgrestSchemaPromise;
+}
+
+async function resolveEmployeeTasksTarget(_supabase: any): Promise<{
+  table: EmployeeTasksTableName;
+  columns: Set<string> | null;
+}> {
+  if (cachedEmployeeTasksTable) {
+    return {
+      table: cachedEmployeeTasksTable,
+      columns: cachedEmployeeTasksColumns,
+    };
+  }
+
+  const schemaMap = await loadPostgrestTableColumnsMap();
+  if (schemaMap) {
+    if (schemaMap.has('employee_tasks')) {
+      const cols = schemaMap.get('employee_tasks') || null;
+      setCachedEmployeeTasksTarget('employee_tasks', cols);
+      return { table: 'employee_tasks', columns: cols };
+    }
+    if (schemaMap.has('employee_notes_reminders')) {
+      const cols = schemaMap.get('employee_notes_reminders') || null;
+      setCachedEmployeeTasksTarget('employee_notes_reminders', cols);
+      return { table: 'employee_notes_reminders', columns: cols };
+    }
+  }
+
+  return {
+    table: cachedEmployeeTasksTable || 'employee_tasks',
+    columns: cachedEmployeeTasksColumns,
+  };
+}
+
+interface EmployeeTaskWriteFields {
+  assignedUserId?: number;
+  creatorUserId?: number;
+  title?: string;
+  description?: string;
+  dueDateKey?: string;
+  dueTime?: string;
+  priority?: string;
+  recurrence?: string;
+  status?: string;
+  linkedStoreName?: string;
+  linkedCustomerId?: number | null;
+  linkedNooId?: number | null;
+  linkedEmployeeId?: number | null;
+  completedAt?: string | null;
+  completedByUserId?: number | null;
+  updatedAt?: string;
+}
+
+function mapEmployeeTaskWritePayload(
+  fields: EmployeeTaskWriteFields,
+  columns: Set<string> | null
+): Record<string, any> {
+  if (!columns || columns.size === 0) {
+    const out: Record<string, any> = {};
+    if (fields.assignedUserId !== undefined) out.assigned_user_id = fields.assignedUserId;
+    if (fields.creatorUserId !== undefined) out.creator_user_id = fields.creatorUserId;
+    if (fields.title !== undefined) out.title = fields.title;
+    if (fields.description !== undefined) out.description = fields.description;
+    if (fields.dueDateKey !== undefined) out.due_date_key = fields.dueDateKey;
+    if (fields.dueTime !== undefined) out.due_time = fields.dueTime;
+    if (fields.priority !== undefined) out.priority = fields.priority;
+    if (fields.recurrence !== undefined) out.recurrence = fields.recurrence;
+    if (fields.status !== undefined) out.status = fields.status;
+    if (fields.linkedStoreName !== undefined) out.linked_store_name = fields.linkedStoreName;
+    if (fields.linkedCustomerId !== undefined) out.linked_customer_id = fields.linkedCustomerId;
+    if (fields.linkedNooId !== undefined) out.linked_noo_id = fields.linkedNooId;
+    if (fields.linkedEmployeeId !== undefined) out.linked_employee_id = fields.linkedEmployeeId;
+    if (fields.completedAt !== undefined) out.completed_at = fields.completedAt;
+    if (fields.completedByUserId !== undefined) out.completed_by_user_id = fields.completedByUserId;
+    if (fields.updatedAt !== undefined) out.updated_at = fields.updatedAt;
+    return out;
+  }
+
+  const out: Record<string, any> = {};
+  const setIfCol = (candidates: string[], val: any) => {
+    if (val === undefined) return;
+    for (const col of candidates) {
+      if (columns.has(col)) {
+        out[col] = val;
+        return;
+      }
+    }
+  };
+
+  setIfCol(['assigned_user_id', 'user_id', 'employee_id'], fields.assignedUserId);
+  setIfCol(['creator_user_id', 'created_by'], fields.creatorUserId);
+  setIfCol(['title'], fields.title);
+  setIfCol(['description', 'notes', 'content'], fields.description);
+  setIfCol(['due_date_key', 'due_date', 'reminder_date', 'date_key'], fields.dueDateKey);
+  setIfCol(['due_time', 'reminder_time', 'time'], fields.dueTime);
+  setIfCol(['priority'], fields.priority);
+  setIfCol(['recurrence'], fields.recurrence);
+  setIfCol(['status'], fields.status);
+  setIfCol(['linked_store_name', 'store_name', 'client_name'], fields.linkedStoreName);
+  setIfCol(['linked_customer_id'], fields.linkedCustomerId);
+  setIfCol(['linked_noo_id'], fields.linkedNooId);
+  setIfCol(['linked_employee_id'], fields.linkedEmployeeId);
+  setIfCol(['completed_at'], fields.completedAt);
+  setIfCol(['completed_by_user_id'], fields.completedByUserId);
+  setIfCol(['updated_at'], fields.updatedAt);
+  return out;
+}
+
+function mapEmployeeTaskAltPayload(fields: EmployeeTaskWriteFields): Record<string, any> {
+  const out: Record<string, any> = {
+    title: fields.title,
+    description: fields.description ?? '',
+    due_date: fields.dueDateKey,
+    priority: fields.priority ?? 'normal',
+    status: fields.status ?? 'aktif',
+  };
+  if (fields.assignedUserId !== undefined) out.assigned_user_id = fields.assignedUserId;
+  if (fields.creatorUserId !== undefined) out.creator_user_id = fields.creatorUserId;
+  return out;
 }
 
 export async function handleSupabaseApiRequest<T>(
@@ -11613,137 +11797,92 @@ export async function handleSupabaseApiRequest<T>(
   }
 
   // ==================== 24. CATATAN & PENGINGAT (EMPLOYEE TASKS) ====================
-  if (pathname === '/api/employee-tasks' && method === 'GET') {
+  if (
+    pathname === '/api/employee-tasks' ||
+    /^\/api\/employee-tasks\/\d+$/.test(pathname)
+  ) {
     const viewer = await verifySessionUser(authToken);
     if (!viewer) throw new ApiError('Unauthorized', 401);
 
-    const [usersRes, tasksResRaw] = await Promise.all([
-      supabase.from('users').select('id, full_name, role, employee_category, leader_id, area_id, is_active, areas(name)'),
-      supabase.from('employee_tasks').select('*').order('due_date_key', { ascending: true }).order('due_time', { ascending: true }),
-    ]);
+    const { table: activeTaskTable, columns: taskTableColumns } =
+      await resolveEmployeeTasksTarget(supabase);
 
-    let tasksRes = tasksResRaw;
-    if (tasksRes.error && isMissingTableOrSchemaCacheError(tasksRes.error, 'employee_tasks')) {
-      tasksRes = await supabase.from('employee_notes_reminders').select('*').order('due_date_key', { ascending: true });
-    }
+    const taskMatch = pathname.match(/^\/api\/employee-tasks\/(\d+)$/);
 
-    const rawUsers = usersRes.data || [];
-    const userById = new Map<number, any>();
-    for (const u of rawUsers) userById.set(Number(u.id), u);
+    if (pathname === '/api/employee-tasks' && method === 'GET') {
+      const [usersRes, tasksResRaw] = await Promise.all([
+        supabase
+          .from('users')
+          .select('id, full_name, role, employee_category, leader_id, area_id, is_active, areas(name)'),
+        supabase.from(activeTaskTable).select('*'),
+      ]);
 
-    const viewerId = Number(viewer.id);
-    const viewerRank = getRoleRank(viewer.role);
-    const isSuperAdmin = viewer.role === 'Super Admin';
-
-    // Build recursive downline subordinates for upline managers
-    const childrenByLeader = new Map<number, number[]>();
-    for (const u of rawUsers) {
-      const uid = Number(u.id);
-      const lid = u.leader_id ? Number(u.leader_id) : null;
-      if (lid && lid !== uid) {
-        const list = childrenByLeader.get(lid) || [];
-        list.push(uid);
-        childrenByLeader.set(lid, list);
+      if (usersRes.error) {
+        if (isNetworkOrTimeoutError(usersRes.error)) throw usersRes.error;
+        const status = toSupabaseHttpStatus(usersRes.error, 400);
+        console.error('[EmployeeTasks] Gagal memuat daftar pengguna:', {
+          status,
+          code: usersRes.error.code,
+          message: usersRes.error.message,
+          details: usersRes.error.details,
+          hint: usersRes.error.hint,
+        });
+        throw new ApiError(usersRes.error.message || 'Gagal memuat daftar karyawan.', status, {
+          code: usersRes.error.code,
+          details: usersRes.error.details,
+          hint: usersRes.error.hint,
+        });
       }
-    }
-    const subordinateUserIds = new Set<number>();
-    const queue = [viewerId];
-    const visited = new Set<number>([viewerId]);
-    while (queue.length > 0) {
-      const curr = queue.shift()!;
-      for (const ch of childrenByLeader.get(curr) || []) {
-        if (!visited.has(ch)) {
-          visited.add(ch);
-          subordinateUserIds.add(ch);
-          queue.push(ch);
-        }
+
+      let resolvedTable = activeTaskTable;
+      let resolvedColumns = taskTableColumns;
+      let tasksRes = tasksResRaw;
+
+      if (
+        tasksRes.error &&
+        resolvedTable === 'employee_tasks' &&
+        isMissingTableOrSchemaCacheError(tasksRes.error, 'employee_tasks')
+      ) {
+        resolvedTable = 'employee_notes_reminders';
+        setCachedEmployeeTasksTarget('employee_notes_reminders', null);
+        tasksRes = await supabase.from('employee_notes_reminders').select('*');
       }
-    }
-    const allowedUserIds = new Set<number>([viewerId, ...subordinateUserIds]);
 
-    const mapTaskRow = (row: any) => {
-      const assignedUser = userById.get(Number(row.assigned_user_id || row.assignedUserId));
-      const creatorUser = userById.get(Number(row.creator_user_id || row.creatorUserId));
-      const creatorIdNum = Number(row.creator_user_id || row.creatorUserId || 0);
-      const assignedIdNum = Number(row.assigned_user_id || row.assignedUserId || 0);
-      const isCreator = creatorIdNum === viewerId || isSuperAdmin;
-      const isAssigned = assignedIdNum === viewerId;
-      return {
-        id: Number(row.id),
-        assignedUserId: assignedIdNum,
-        assignedUserName: assignedUser?.full_name || row.assignedUserName || '-',
-        assignedUserRole: assignedUser?.role || 'Karyawan',
-        assignedUserCategory: assignedUser?.employee_category || 'Sales Representatif',
-        assignedUserAreaName: assignedUser?.areas?.name || '-',
-        creatorUserId: creatorIdNum,
-        creatorUserName: creatorUser?.full_name || row.creatorUserName || '-',
-        creatorRole: creatorUser?.role || 'Karyawan',
-        title: String(row.title || ''),
-        description: String(row.description || ''),
-        dueDateKey: String(row.due_date_key || row.dueDateKey || ''),
-        dueTime: String(row.due_time || row.dueTime || '09:00'),
-        priority: row.priority || 'normal',
-        recurrence: row.recurrence || 'sekali',
-        status: row.status || 'aktif',
-        linkedStoreName: String(row.linked_store_name || row.linkedStoreName || ''),
-        linkedCustomerId: row.linked_customer_id ? Number(row.linked_customer_id) : null,
-        linkedNooId: row.linked_noo_id ? Number(row.linked_noo_id) : null,
-        linkedEmployeeId: row.linked_employee_id ? Number(row.linked_employee_id) : null,
-        completedAt: row.completed_at || row.completedAt || null,
-        completedByName: row.completed_by_user_id ? userById.get(Number(row.completed_by_user_id))?.full_name || '' : '',
-        createdAt: row.created_at || row.createdAt || '',
-        updatedAt: row.updated_at || row.updatedAt || '',
-        canEdit: isCreator || isAssigned,
-        canDelete: isCreator || isAssigned,
-      };
-    };
+      if (tasksRes.error) {
+        if (isNetworkOrTimeoutError(tasksRes.error)) throw tasksRes.error;
+        const status = toSupabaseHttpStatus(tasksRes.error, 400);
+        console.error('[EmployeeTasks] Gagal memuat catatan & pengingat:', {
+          table: resolvedTable,
+          status,
+          code: tasksRes.error.code,
+          message: tasksRes.error.message,
+          details: tasksRes.error.details,
+          hint: tasksRes.error.hint,
+        });
+        throw new ApiError(
+          tasksRes.error.message || 'Gagal memuat data catatan & pengingat.',
+          status,
+          {
+            code: tasksRes.error.code,
+            details: tasksRes.error.details,
+            hint: tasksRes.error.hint,
+          }
+        );
+      }
 
-    let allTasks = (tasksRes.data || []).map(mapTaskRow);
+      const rawRows = Array.isArray(tasksRes.data) ? tasksRes.data : [];
+      if (!resolvedColumns && rawRows.length > 0) {
+        resolvedColumns = new Set(Object.keys(rawRows[0]));
+        setCachedEmployeeTasksTarget(resolvedTable, resolvedColumns);
+      }
 
-    const todayKey = getJakartaDateKey();
-    const counts = {
-      all: allTasks.length,
-      aktif: allTasks.filter((t) => t.status === 'aktif').length,
-      selesai: allTasks.filter((t) => t.status === 'selesai').length,
-      jatuhTempoHariIni: allTasks.filter((t) => t.status === 'aktif' && t.dueDateKey === todayKey).length,
-    };
-
-    const scopeDescription = isSuperAdmin
-      ? 'Seluruh catatan & pengingat organisasi'
-      : subordinateUserIds.size > 0
-      ? `Catatan pribadi + ${subordinateUserIds.size} bawahan`
-      : 'Catatan & pengingat pribadi Anda';
-
-    return {
-      tasks: allTasks,
-      scopeDescription,
-      subordinateCount: subordinateUserIds.size,
-      counts,
-    } as T;
-  }
-
-  if (pathname === '/api/employee-tasks' && method === 'POST') {
-    const viewer = await verifySessionUser(authToken);
-    if (!viewer) throw new ApiError('Unauthorized', 401);
-
-    const title = String(bodyObj?.title || '').trim();
-    if (title.length < 2) throw new ApiError('Judul catatan / pengingat wajib diisi.', 400);
-
-    const assignedUserId = bodyObj?.assignedUserId ? Number(bodyObj.assignedUserId) : Number(viewer.id);
-    const dueDateKey = String(bodyObj?.dueDateKey || '').trim() || getJakartaDateKey();
-    const dueTime = String(bodyObj?.dueTime || '09:00').trim();
-    const priority = bodyObj?.priority || 'normal';
-    const recurrence = bodyObj?.recurrence || 'sekali';
-    const description = String(bodyObj?.description || '').trim();
-    const linkedStoreName = String(bodyObj?.linkedStoreName || '').trim();
-    const linkedCustomerId = bodyObj?.linkedCustomerId ? Number(bodyObj.linkedCustomerId) : null;
-    const linkedNooId = bodyObj?.linkedNooId ? Number(bodyObj.linkedNooId) : null;
-    const linkedEmployeeId = bodyObj?.linkedEmployeeId ? Number(bodyObj.linkedEmployeeId) : null;
-
-    // Verify hierarchy permission if assigning to another user
-    if (assignedUserId !== Number(viewer.id) && viewer.role !== 'Super Admin') {
-      const usersRes = await supabase.from('users').select('id, leader_id');
       const rawUsers = usersRes.data || [];
+      const userById = new Map<number, any>();
+      for (const u of rawUsers) userById.set(Number(u.id), u);
+
+      const viewerId = Number(viewer.id);
+      const isSuperAdmin = viewer.role === 'Super Admin';
+
       const childrenByLeader = new Map<number, number[]>();
       for (const u of rawUsers) {
         const uid = Number(u.id);
@@ -11754,132 +11893,482 @@ export async function handleSupabaseApiRequest<T>(
           childrenByLeader.set(lid, list);
         }
       }
-      const subIds = new Set<number>();
-      const q = [Number(viewer.id)];
-      const vis = new Set<number>([Number(viewer.id)]);
-      while (q.length > 0) {
-        const curr = q.shift()!;
+      const subordinateUserIds = new Set<number>();
+      const queue = [viewerId];
+      const visited = new Set<number>([viewerId]);
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
         for (const ch of childrenByLeader.get(curr) || []) {
-          if (!vis.has(ch)) {
-            vis.add(ch);
-            subIds.add(ch);
-            q.push(ch);
+          if (!visited.has(ch)) {
+            visited.add(ch);
+            subordinateUserIds.add(ch);
+            queue.push(ch);
           }
         }
       }
-      if (!subIds.has(assignedUserId)) {
-        throw new ApiError('Akses ditolak. Karyawan ini berada di luar rantai hirarki bawahan Anda.', 403);
+
+      const mapTaskRow = (row: any) => {
+        const assignedIdNum = Number(
+          row.assigned_user_id ?? row.user_id ?? row.employee_id ?? row.assignedUserId ?? 0
+        );
+        const creatorIdNum = Number(
+          row.creator_user_id ?? row.created_by ?? row.creatorUserId ?? assignedIdNum ?? 0
+        );
+        const assignedUser = userById.get(assignedIdNum);
+        const creatorUser = userById.get(creatorIdNum);
+        const isCreator = creatorIdNum === viewerId || isSuperAdmin;
+        const isAssigned = assignedIdNum === viewerId;
+        const rawDueDate = String(
+          row.due_date_key ??
+            row.due_date ??
+            row.reminder_date ??
+            row.date_key ??
+            row.dueDateKey ??
+            row.dueDate ??
+            ''
+        ).trim();
+        const dueDateKey = rawDueDate.length >= 10 ? rawDueDate.slice(0, 10) : rawDueDate;
+        const dueTime = String(
+          row.due_time ?? row.reminder_time ?? row.time ?? row.dueTime ?? '09:00'
+        ).trim() || '09:00';
+
+        return {
+          id: Number(row.id),
+          assignedUserId: assignedIdNum,
+          assignedUserName: assignedUser?.full_name || row.assignedUserName || '-',
+          assignedUserRole: assignedUser?.role || 'Karyawan',
+          assignedUserCategory: assignedUser?.employee_category || 'Sales Representatif',
+          assignedUserAreaName: assignedUser?.areas?.name || '-',
+          creatorUserId: creatorIdNum,
+          creatorUserName: creatorUser?.full_name || row.creatorUserName || '-',
+          creatorRole: creatorUser?.role || 'Karyawan',
+          title: String(row.title || ''),
+          description: String(row.description ?? row.notes ?? row.content ?? ''),
+          dueDateKey,
+          dueTime,
+          priority: row.priority || 'normal',
+          recurrence: row.recurrence || 'sekali',
+          status: row.status || 'aktif',
+          linkedStoreName: String(
+            row.linked_store_name ?? row.store_name ?? row.client_name ?? row.linkedStoreName ?? ''
+          ),
+          linkedCustomerId: row.linked_customer_id ? Number(row.linked_customer_id) : null,
+          linkedNooId: row.linked_noo_id ? Number(row.linked_noo_id) : null,
+          linkedEmployeeId: row.linked_employee_id ? Number(row.linked_employee_id) : null,
+          completedAt: row.completed_at || row.completedAt || null,
+          completedByName: row.completed_by_user_id
+            ? userById.get(Number(row.completed_by_user_id))?.full_name || ''
+            : '',
+          createdAt: row.created_at || row.createdAt || '',
+          updatedAt: row.updated_at || row.updatedAt || '',
+          canEdit: isCreator || isAssigned,
+          canDelete: isCreator || isAssigned,
+        };
+      };
+
+      const allTasks = rawRows.map(mapTaskRow).sort((a, b) => {
+        const d = (a.dueDateKey || '9999-12-31').localeCompare(b.dueDateKey || '9999-12-31');
+        if (d !== 0) return d;
+        const t = (a.dueTime || '23:59').localeCompare(b.dueTime || '23:59');
+        if (t !== 0) return t;
+        return a.id - b.id;
+      });
+
+      const todayKey = getJakartaDateKey();
+      const counts = {
+        all: allTasks.length,
+        aktif: allTasks.filter((t) => t.status === 'aktif').length,
+        selesai: allTasks.filter((t) => t.status === 'selesai').length,
+        jatuhTempoHariIni: allTasks.filter((t) => t.status === 'aktif' && t.dueDateKey === todayKey).length,
+      };
+
+      const scopeDescription = isSuperAdmin
+        ? 'Seluruh catatan & pengingat organisasi'
+        : subordinateUserIds.size > 0
+        ? `Catatan pribadi + ${subordinateUserIds.size} bawahan`
+        : 'Catatan & pengingat pribadi Anda';
+
+      return {
+        tasks: allTasks,
+        scopeDescription,
+        subordinateCount: subordinateUserIds.size,
+        counts,
+      } as T;
+    }
+
+    if (pathname === '/api/employee-tasks' && method === 'POST') {
+      const title = String(bodyObj?.title || '').trim();
+      if (title.length < 2) throw new ApiError('Judul catatan / pengingat wajib diisi.', 400);
+
+      const assignedUserId = bodyObj?.assignedUserId ? Number(bodyObj.assignedUserId) : Number(viewer.id);
+      const dueDateKey = String(bodyObj?.dueDateKey || '').trim() || getJakartaDateKey();
+      const dueTime = String(bodyObj?.dueTime || '09:00').trim() || '09:00';
+      const priority = bodyObj?.priority || 'normal';
+      const recurrence = bodyObj?.recurrence || 'sekali';
+      const description = String(bodyObj?.description || '').trim();
+      const linkedStoreName = String(bodyObj?.linkedStoreName || '').trim();
+      const linkedCustomerId = bodyObj?.linkedCustomerId ? Number(bodyObj.linkedCustomerId) : null;
+      const linkedNooId = bodyObj?.linkedNooId ? Number(bodyObj.linkedNooId) : null;
+      const linkedEmployeeId = bodyObj?.linkedEmployeeId ? Number(bodyObj.linkedEmployeeId) : null;
+
+      if (assignedUserId !== Number(viewer.id) && viewer.role !== 'Super Admin') {
+        const usersRes = await supabase.from('users').select('id, leader_id');
+        if (usersRes.error) {
+          if (isNetworkOrTimeoutError(usersRes.error)) throw usersRes.error;
+          const status = toSupabaseHttpStatus(usersRes.error, 400);
+          console.error('[EmployeeTasks] Gagal verifikasi hirarki karyawan:', usersRes.error);
+          throw new ApiError(usersRes.error.message || 'Gagal memverifikasi hirarki karyawan.', status);
+        }
+        const rawUsers = usersRes.data || [];
+        const childrenByLeader = new Map<number, number[]>();
+        for (const u of rawUsers) {
+          const uid = Number(u.id);
+          const lid = u.leader_id ? Number(u.leader_id) : null;
+          if (lid && lid !== uid) {
+            const list = childrenByLeader.get(lid) || [];
+            list.push(uid);
+            childrenByLeader.set(lid, list);
+          }
+        }
+        const subIds = new Set<number>();
+        const q = [Number(viewer.id)];
+        const vis = new Set<number>([Number(viewer.id)]);
+        while (q.length > 0) {
+          const curr = q.shift()!;
+          for (const ch of childrenByLeader.get(curr) || []) {
+            if (!vis.has(ch)) {
+              vis.add(ch);
+              subIds.add(ch);
+              q.push(ch);
+            }
+          }
+        }
+        if (!subIds.has(assignedUserId)) {
+          throw new ApiError('Akses ditolak. Karyawan ini berada di luar rantai hirarki bawahan Anda.', 403);
+        }
       }
+
+      const fullInsertRow: Record<string, any> = {
+        assigned_user_id: assignedUserId,
+        creator_user_id: Number(viewer.id),
+        title,
+        description,
+        due_date_key: dueDateKey,
+        due_time: dueTime,
+        priority,
+        recurrence,
+        status: 'aktif',
+        linked_store_name: linkedStoreName,
+        linked_customer_id: linkedCustomerId,
+        linked_noo_id: linkedNooId,
+        linked_employee_id: linkedEmployeeId,
+      };
+
+      const mappedInsertRow = mapEmployeeTaskWritePayload(
+        {
+          assignedUserId,
+          creatorUserId: Number(viewer.id),
+          title,
+          description,
+          dueDateKey,
+          dueTime,
+          priority,
+          recurrence,
+          status: 'aktif',
+          linkedStoreName,
+          linkedCustomerId,
+          linkedNooId,
+          linkedEmployeeId,
+        },
+        taskTableColumns
+      );
+
+      let writeTable = activeTaskTable;
+      let insRes = await supabase
+        .from(writeTable)
+        .insert(taskTableColumns ? mappedInsertRow : fullInsertRow)
+        .select()
+        .single();
+
+      if (
+        insRes.error &&
+        writeTable === 'employee_tasks' &&
+        isMissingTableOrSchemaCacheError(insRes.error, 'employee_tasks')
+      ) {
+        writeTable = 'employee_notes_reminders';
+        setCachedEmployeeTasksTarget('employee_notes_reminders', null);
+        insRes = await supabase
+          .from(writeTable)
+          .insert(taskTableColumns ? mappedInsertRow : fullInsertRow)
+          .select()
+          .single();
+      }
+
+      if (insRes.error && isMissingColumnOrSchemaCacheError(insRes.error)) {
+        const altRow = mapEmployeeTaskAltPayload({
+          assignedUserId,
+          creatorUserId: Number(viewer.id),
+          title,
+          description,
+          dueDateKey,
+          dueTime,
+          priority,
+          status: 'aktif',
+          linkedStoreName,
+        });
+        insRes = await supabase.from(writeTable).insert(altRow).select().single();
+      }
+
+      if (insRes.error) {
+        if (isNetworkOrTimeoutError(insRes.error)) throw insRes.error;
+        const status = toSupabaseHttpStatus(insRes.error, 400);
+        console.error('[EmployeeTasks] Gagal menyimpan catatan baru:', {
+          table: writeTable,
+          status,
+          code: insRes.error.code,
+          message: insRes.error.message,
+          details: insRes.error.details,
+          hint: insRes.error.hint,
+        });
+        throw new ApiError(insRes.error.message || 'Gagal membuat catatan & pengingat.', status, {
+          code: insRes.error.code,
+          details: insRes.error.details,
+          hint: insRes.error.hint,
+        });
+      }
+
+      return { ok: true, task: insRes.data } as T;
     }
 
-    const insertRow = {
-      assigned_user_id: assignedUserId,
-      creator_user_id: Number(viewer.id),
-      title,
-      description,
-      due_date_key: dueDateKey,
-      due_time: dueTime,
-      priority,
-      recurrence,
-      status: 'aktif',
-      linked_store_name: linkedStoreName,
-      linked_customer_id: linkedCustomerId,
-      linked_noo_id: linkedNooId,
-      linked_employee_id: linkedEmployeeId,
-    };
+    if (taskMatch && method === 'PUT') {
+      const taskId = Number(taskMatch[1]);
+      if (!Number.isInteger(taskId) || taskId <= 0) throw new ApiError('ID catatan tidak valid.', 400);
 
-    let insRes = await supabase.from('employee_tasks').insert(insertRow).select().single();
-    if (insRes.error && isMissingTableOrSchemaCacheError(insRes.error, 'employee_tasks')) {
-      insRes = await supabase.from('employee_notes_reminders').insert(insertRow).select().single();
+      let writeTable = activeTaskTable;
+      let { data: existing, error: fetchErr } = await supabase
+        .from(writeTable)
+        .select('*')
+        .eq('id', taskId)
+        .maybeSingle();
+
+      if (
+        fetchErr &&
+        writeTable === 'employee_tasks' &&
+        isMissingTableOrSchemaCacheError(fetchErr, 'employee_tasks')
+      ) {
+        writeTable = 'employee_notes_reminders';
+        setCachedEmployeeTasksTarget('employee_notes_reminders', null);
+        const fallback = await supabase
+          .from('employee_notes_reminders')
+          .select('*')
+          .eq('id', taskId)
+          .maybeSingle();
+        existing = fallback.data;
+        fetchErr = fallback.error;
+      }
+
+      if (fetchErr) {
+        if (isNetworkOrTimeoutError(fetchErr)) throw fetchErr;
+        const status = toSupabaseHttpStatus(fetchErr, 400);
+        console.error('[EmployeeTasks] Gagal mengambil detail catatan untuk pembaruan:', {
+          table: writeTable,
+          taskId,
+          status,
+          code: fetchErr.code,
+          message: fetchErr.message,
+          details: fetchErr.details,
+          hint: fetchErr.hint,
+        });
+        throw new ApiError(fetchErr.message || 'Gagal membaca data catatan.', status, {
+          code: fetchErr.code,
+          details: fetchErr.details,
+          hint: fetchErr.hint,
+        });
+      }
+
+      if (!existing) throw new ApiError('Catatan atau pengingat tidak ditemukan.', 404);
+
+      const effectiveCols = taskTableColumns || new Set(Object.keys(existing));
+      setCachedEmployeeTasksTarget(writeTable, effectiveCols);
+
+      const viewerId = Number(viewer.id);
+      const isSuperAdmin = viewer.role === 'Super Admin';
+      const existingCreatorId = Number(
+        existing.creator_user_id ?? existing.created_by ?? existing.assigned_user_id ?? existing.user_id ?? 0
+      );
+      const existingAssignedId = Number(existing.assigned_user_id ?? existing.user_id ?? 0);
+      const isCreator = existingCreatorId === viewerId;
+      const isAssigned = existingAssignedId === viewerId;
+
+      if (!isCreator && !isAssigned && !isSuperAdmin) {
+        throw new ApiError('Akses ditolak. Anda tidak memiliki izin mengubah catatan ini.', 403);
+      }
+
+      const nextStatus =
+        bodyObj?.status !== undefined
+          ? bodyObj.status === 'selesai'
+            ? 'selesai'
+            : 'aktif'
+          : existing.status;
+      const completedAt =
+        nextStatus === 'selesai' && existing.status !== 'selesai'
+          ? new Date().toISOString()
+          : nextStatus === 'aktif'
+          ? null
+          : existing.completed_at;
+      const completedBy =
+        nextStatus === 'selesai' && existing.status !== 'selesai'
+          ? viewerId
+          : nextStatus === 'aktif'
+          ? null
+          : existing.completed_by_user_id;
+
+      const existingDueDateKey = String(
+        existing.due_date_key ?? existing.due_date ?? existing.reminder_date ?? existing.date_key ?? ''
+      );
+      const existingDueTime = String(
+        existing.due_time ?? existing.reminder_time ?? existing.time ?? '09:00'
+      );
+
+      const updatePatch = mapEmployeeTaskWritePayload(
+        {
+          assignedUserId:
+            bodyObj?.assignedUserId !== undefined ? Number(bodyObj.assignedUserId) : existingAssignedId,
+          title: bodyObj?.title !== undefined ? String(bodyObj.title).trim() : existing.title,
+          description:
+            bodyObj?.description !== undefined
+              ? String(bodyObj.description).trim()
+              : existing.description ?? existing.notes ?? '',
+          dueDateKey:
+            bodyObj?.dueDateKey !== undefined ? String(bodyObj.dueDateKey).trim() : existingDueDateKey,
+          dueTime: bodyObj?.dueTime !== undefined ? String(bodyObj.dueTime).trim() : existingDueTime,
+          priority: bodyObj?.priority !== undefined ? bodyObj.priority : existing.priority,
+          recurrence: bodyObj?.recurrence !== undefined ? bodyObj.recurrence : existing.recurrence,
+          linkedStoreName:
+            bodyObj?.linkedStoreName !== undefined
+              ? String(bodyObj.linkedStoreName).trim()
+              : existing.linked_store_name ?? existing.store_name ?? '',
+          status: nextStatus,
+          completedAt,
+          completedByUserId: completedBy,
+          updatedAt: new Date().toISOString(),
+        },
+        effectiveCols
+      );
+
+      const updRes = await supabase
+        .from(writeTable)
+        .update(updatePatch)
+        .eq('id', taskId)
+        .select()
+        .single();
+
+      if (updRes.error) {
+        if (isNetworkOrTimeoutError(updRes.error)) throw updRes.error;
+        const status = toSupabaseHttpStatus(updRes.error, 400);
+        console.error('[EmployeeTasks] Gagal memperbarui catatan:', {
+          table: writeTable,
+          taskId,
+          status,
+          code: updRes.error.code,
+          message: updRes.error.message,
+          details: updRes.error.details,
+          hint: updRes.error.hint,
+        });
+        throw new ApiError(updRes.error.message || 'Gagal memperbarui catatan & pengingat.', status, {
+          code: updRes.error.code,
+          details: updRes.error.details,
+          hint: updRes.error.hint,
+        });
+      }
+
+      return { ok: true, task: updRes.data } as T;
     }
-    if (insRes.error) throw new ApiError(insRes.error.message, 400);
 
-    return { ok: true, task: insRes.data } as T;
-  }
+    if (taskMatch && method === 'DELETE') {
+      const taskId = Number(taskMatch[1]);
+      if (!Number.isInteger(taskId) || taskId <= 0) throw new ApiError('ID catatan tidak valid.', 400);
 
-  const taskMatch = pathname.match(/^\/api\/employee-tasks\/(\d+)$/);
-  if (taskMatch && method === 'PUT') {
-    const viewer = await verifySessionUser(authToken);
-    if (!viewer) throw new ApiError('Unauthorized', 401);
-    const taskId = Number(taskMatch[1]);
-    if (!Number.isInteger(taskId) || taskId <= 0) throw new ApiError('ID catatan tidak valid.', 400);
+      let writeTable = activeTaskTable;
+      let { data: existing, error: fetchErr } = await supabase
+        .from(writeTable)
+        .select('*')
+        .eq('id', taskId)
+        .maybeSingle();
 
-    let activeTable = 'employee_tasks';
-    let { data: existing, error: fetchErr } = await supabase.from('employee_tasks').select('*').eq('id', taskId).maybeSingle();
-    if (fetchErr && isMissingTableOrSchemaCacheError(fetchErr, 'employee_tasks')) {
-      activeTable = 'employee_notes_reminders';
-      const fallback = await supabase.from('employee_notes_reminders').select('*').eq('id', taskId).maybeSingle();
-      existing = fallback.data;
-      fetchErr = fallback.error;
+      if (
+        fetchErr &&
+        writeTable === 'employee_tasks' &&
+        isMissingTableOrSchemaCacheError(fetchErr, 'employee_tasks')
+      ) {
+        writeTable = 'employee_notes_reminders';
+        setCachedEmployeeTasksTarget('employee_notes_reminders', null);
+        const fallback = await supabase
+          .from('employee_notes_reminders')
+          .select('*')
+          .eq('id', taskId)
+          .maybeSingle();
+        existing = fallback.data;
+        fetchErr = fallback.error;
+      }
+
+      if (fetchErr) {
+        if (isNetworkOrTimeoutError(fetchErr)) throw fetchErr;
+        const status = toSupabaseHttpStatus(fetchErr, 400);
+        console.error('[EmployeeTasks] Gagal mengambil detail catatan untuk penghapusan:', {
+          table: writeTable,
+          taskId,
+          status,
+          code: fetchErr.code,
+          message: fetchErr.message,
+          details: fetchErr.details,
+          hint: fetchErr.hint,
+        });
+        throw new ApiError(fetchErr.message || 'Gagal membaca data catatan.', status, {
+          code: fetchErr.code,
+          details: fetchErr.details,
+          hint: fetchErr.hint,
+        });
+      }
+
+      if (!existing) throw new ApiError('Catatan atau pengingat tidak ditemukan.', 404);
+
+      const viewerId = Number(viewer.id);
+      const isSuperAdmin = viewer.role === 'Super Admin';
+      const existingCreatorId = Number(
+        existing.creator_user_id ?? existing.created_by ?? existing.assigned_user_id ?? existing.user_id ?? 0
+      );
+      const isCreator = existingCreatorId === viewerId;
+
+      if (!isCreator && !isSuperAdmin) {
+        throw new ApiError(
+          'Akses ditolak. Hanya pembuat catatan atau Super Admin yang dapat menghapus catatan ini.',
+          403
+        );
+      }
+
+      const delRes = await supabase.from(writeTable).delete().eq('id', taskId);
+      if (delRes.error) {
+        if (isNetworkOrTimeoutError(delRes.error)) throw delRes.error;
+        const status = toSupabaseHttpStatus(delRes.error, 400);
+        console.error('[EmployeeTasks] Gagal menghapus catatan:', {
+          table: writeTable,
+          taskId,
+          status,
+          code: delRes.error.code,
+          message: delRes.error.message,
+          details: delRes.error.details,
+          hint: delRes.error.hint,
+        });
+        throw new ApiError(delRes.error.message || 'Gagal menghapus catatan & pengingat.', status, {
+          code: delRes.error.code,
+          details: delRes.error.details,
+          hint: delRes.error.hint,
+        });
+      }
+
+      return { ok: true } as T;
     }
-    if (fetchErr || !existing) throw new ApiError('Catatan atau pengingat tidak ditemukan.', 404);
-
-    const viewerId = Number(viewer.id);
-    const isSuperAdmin = viewer.role === 'Super Admin';
-    const isCreator = Number(existing.creator_user_id) === viewerId;
-    const isAssigned = Number(existing.assigned_user_id) === viewerId;
-
-    if (!isCreator && !isAssigned && !isSuperAdmin) {
-      throw new ApiError('Akses ditolak. Anda tidak memiliki izin mengubah catatan ini.', 403);
-    }
-
-    const nextStatus = bodyObj?.status !== undefined ? (bodyObj.status === 'selesai' ? 'selesai' : 'aktif') : existing.status;
-    const completedAt = nextStatus === 'selesai' && existing.status !== 'selesai' ? new Date().toISOString() : nextStatus === 'aktif' ? null : existing.completed_at;
-    const completedBy = nextStatus === 'selesai' && existing.status !== 'selesai' ? viewerId : nextStatus === 'aktif' ? null : existing.completed_by_user_id;
-
-    const updatePatch = {
-      title: bodyObj?.title !== undefined ? String(bodyObj.title).trim() : existing.title,
-      description: bodyObj?.description !== undefined ? String(bodyObj.description).trim() : existing.description,
-      due_date_key: bodyObj?.dueDateKey !== undefined ? String(bodyObj.dueDateKey).trim() : existing.due_date_key,
-      due_time: bodyObj?.dueTime !== undefined ? String(bodyObj.dueTime).trim() : existing.due_time,
-      priority: bodyObj?.priority !== undefined ? bodyObj.priority : existing.priority,
-      recurrence: bodyObj?.recurrence !== undefined ? bodyObj.recurrence : existing.recurrence,
-      status: nextStatus,
-      completed_at: completedAt,
-      completed_by_user_id: completedBy,
-      updated_at: new Date().toISOString(),
-    };
-
-    let updRes = await supabase.from(activeTable).update(updatePatch).eq('id', taskId).select().single();
-    if (updRes.error && isMissingTableOrSchemaCacheError(updRes.error, activeTable)) {
-      updRes = await supabase.from('employee_notes_reminders').update(updatePatch).eq('id', taskId).select().single();
-    }
-    if (updRes.error) throw new ApiError(updRes.error.message, 400);
-
-    return { ok: true, task: updRes.data } as T;
-  }
-
-  if (taskMatch && method === 'DELETE') {
-    const viewer = await verifySessionUser(authToken);
-    if (!viewer) throw new ApiError('Unauthorized', 401);
-    const taskId = Number(taskMatch[1]);
-    if (!Number.isInteger(taskId) || taskId <= 0) throw new ApiError('ID catatan tidak valid.', 400);
-
-    let activeTable = 'employee_tasks';
-    let { data: existing, error: fetchErr } = await supabase.from('employee_tasks').select('*').eq('id', taskId).maybeSingle();
-    if (fetchErr && isMissingTableOrSchemaCacheError(fetchErr, 'employee_tasks')) {
-      activeTable = 'employee_notes_reminders';
-      const fallback = await supabase.from('employee_notes_reminders').select('*').eq('id', taskId).maybeSingle();
-      existing = fallback.data;
-      fetchErr = fallback.error;
-    }
-    if (fetchErr || !existing) throw new ApiError('Catatan atau pengingat tidak ditemukan.', 404);
-
-    const viewerId = Number(viewer.id);
-    const isSuperAdmin = viewer.role === 'Super Admin';
-    const isCreator = Number(existing.creator_user_id) === viewerId;
-
-    if (!isCreator && !isSuperAdmin) {
-      throw new ApiError('Akses ditolak. Hanya pembuat catatan atau Super Admin yang dapat menghapus catatan ini.', 403);
-    }
-
-    let delRes = await supabase.from(activeTable).delete().eq('id', taskId);
-    if (delRes.error && isMissingTableOrSchemaCacheError(delRes.error, activeTable)) {
-      delRes = await supabase.from('employee_notes_reminders').delete().eq('id', taskId);
-    }
-    if (delRes.error) throw new ApiError(delRes.error.message, 400);
-
-    return { ok: true } as T;
   }
 
   throw new ApiError(`Endpoint tidak ditemukan: ${method} ${pathname}`, 404);

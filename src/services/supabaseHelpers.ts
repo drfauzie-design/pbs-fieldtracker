@@ -1,4 +1,5 @@
 import { getSupabaseClient } from './supabaseClient';
+import { ApiError, isNetworkOrTimeoutError, toSupabaseHttpStatus } from '../utils/apiError';
 
 export type PhotoStorageProvider = 'r2' | 'supabase';
 
@@ -218,18 +219,18 @@ async function uploadToCloudflareR2Endpoint(
     } catch {
       errDetail = await res.text().catch(() => '');
     }
-    throw new Error(
-      errDetail
-        ? `Gagal mengunggah foto ke Cloudflare R2 (${res.status}): ${errDetail}`
-        : `Gagal mengunggah foto ke Cloudflare R2 (HTTP ${res.status}).`
-    );
+    const msg = errDetail
+      ? `Gagal mengunggah foto ke Cloudflare R2 (${res.status}): ${errDetail}`
+      : `Gagal mengunggah foto ke Cloudflare R2 (HTTP ${res.status}).`;
+    console.error('[R2 Upload] HTTP error:', { status: res.status, uploadUrl, detail: errDetail });
+    throw new ApiError(msg, res.status);
   }
 
   let payload: any = null;
   try {
     payload = await res.json();
   } catch {
-    throw new Error('Respon endpoint upload Cloudflare R2 tidak valid (bukan JSON).');
+    throw new ApiError('Respon endpoint upload Cloudflare R2 tidak valid (bukan JSON).', 502);
   }
 
   const rawReturnedKey = String(
@@ -242,8 +243,9 @@ async function uploadToCloudflareR2Endpoint(
     publicUrl = `${publicBaseUrl}/${finalKey}`;
   }
   if (!isSafeHttpUrl(publicUrl)) {
-    throw new Error(
-      'Endpoint Cloudflare R2 tidak mengembalikan URL publik foto yang valid (periksa respon endpoint atau VITE_R2_PUBLIC_BASE_URL).'
+    throw new ApiError(
+      'Endpoint Cloudflare R2 tidak mengembalikan URL publik foto yang valid (periksa respon endpoint atau VITE_R2_PUBLIC_BASE_URL).',
+      502
     );
   }
 
@@ -293,13 +295,22 @@ export async function uploadDataUrlWithPublicUrl(
     upsert: false,
   });
   if (error) {
-    throw new Error(error.message || 'Gagal mengunggah foto ke Storage Supabase.');
+    if (isNetworkOrTimeoutError(error)) {
+      throw error;
+    }
+    const status = toSupabaseHttpStatus(error, 400);
+    console.error('[Supabase Storage] Upload error:', {
+      status,
+      message: error.message,
+      error,
+    });
+    throw new ApiError(error.message || 'Gagal mengunggah foto ke Storage Supabase.', status);
   }
 
   const { data: pubData } = supabase.storage.from('photos').getPublicUrl(storagePath);
   const publicUrl = pubData?.publicUrl ? String(pubData.publicUrl).trim() : '';
   if (!isSafeHttpUrl(publicUrl)) {
-    throw new Error('Gagal mendapatkan URL publik foto dari bucket Storage "photos".');
+    throw new ApiError('Gagal mendapatkan URL publik foto dari bucket Storage "photos".', 500);
   }
 
   return {
