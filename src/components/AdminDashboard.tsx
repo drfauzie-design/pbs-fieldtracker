@@ -11,6 +11,7 @@ import {
   CalendarOff,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   ClipboardList,
   Clock,
@@ -247,8 +248,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     useState<WhatsAppStoreDetailMode>('detail');
   const [waInitialStoreSearch, setWaInitialStoreSearch] = useState<string>('');
   const [showAllAttendanceRows, setShowAllAttendanceRows] = useState(false);
+  const [expandedAttendanceDayKeys, setExpandedAttendanceDayKeys] = useState<Set<string>>(
+    () => new Set()
+  );
+  const toggleAttendanceDay = useCallback((groupKey: string) => {
+    setExpandedAttendanceDayKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  }, []);
+  const [activeTargetSettingPanel, setActiveTargetSettingPanel] = useState<
+    'global' | 'employee' | null
+  >(null);
   const [showAllDailyRows, setShowAllDailyRows] = useState(false);
   const [showAllSalesRepRows, setShowAllSalesRepRows] = useState(false);
+  const [expandedSalesRepIds, setExpandedSalesRepIds] = useState<Set<number>>(() => new Set());
+  const toggleSalesRepRow = useCallback((id: number) => {
+    setExpandedSalesRepIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
   const [showAllCollectionRows, setShowAllCollectionRows] = useState(false);
   const [showAllAbsenceRows, setShowAllAbsenceRows] = useState(false);
   const [absenceApprovalFilter, setAbsenceApprovalFilter] = useState<
@@ -1171,6 +1195,183 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       (r) => 0
     );
   }, [monitoring?.records, sortBy, empSortStatsMap]);
+
+  const groupedAttendanceDays = useMemo(() => {
+    const raw = monitoring?.records || [];
+    type VisitRow = AdminMonitoringResponse['records'][number];
+    const map = new Map<
+      string,
+      {
+        groupKey: string;
+        userId: number;
+        userName: string;
+        userRole: string;
+        employeeCategory?: string;
+        leaderName: string | null;
+        areaName?: string | null;
+        subAreaName?: string | null;
+        dateKey: string;
+        visits: VisitRow[];
+        firstInTime: string | null;
+        lastOutTime: string | null;
+        firstPhotoUrl: string | null;
+        firstPhotoTitle: string;
+        firstPhotoSubtitle: string;
+        firstPhotoNotes: string;
+        firstPhotoLat: number;
+        firstPhotoLng: number;
+        totalAttachments: number;
+        latestCapturedAt: string;
+        visitStatus: string;
+        statusColor: string;
+      }
+    >();
+
+    for (const r of raw) {
+      const groupKey = `${r.dateKey}::${r.userId}::${String(r.userName || '').trim().toLowerCase()}`;
+      const existing = map.get(groupKey);
+      const rIn = r.checkInTime || (r.recordType === 'check_in' ? r.capturedAt : null);
+      const rOut = r.checkOutTime || (r.recordType === 'check_out' ? r.capturedAt : null);
+      const attCount = r.adminAttachments?.length ?? 0;
+
+      if (!existing) {
+        map.set(groupKey, {
+          groupKey,
+          userId: r.userId,
+          userName: r.userName,
+          userRole: r.userRole,
+          employeeCategory: r.employeeCategory,
+          leaderName: r.leaderName,
+          areaName: r.areaName,
+          subAreaName: r.subAreaName,
+          dateKey: r.dateKey,
+          visits: [r],
+          firstInTime: rIn,
+          lastOutTime: rOut,
+          firstPhotoUrl: r.photoUrl || null,
+          firstPhotoTitle: `${r.userName} · ${String(r.clientName || '').trim() || 'Absen Masuk Lapangan'}`,
+          firstPhotoSubtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
+          firstPhotoNotes: r.notes || '',
+          firstPhotoLat: r.lat,
+          firstPhotoLng: r.lng,
+          totalAttachments: attCount,
+          latestCapturedAt: r.capturedAt,
+          visitStatus: r.visitStatus || 'Hadir',
+          statusColor: 'text-slate-800 bg-slate-100 border-slate-200',
+        });
+      } else {
+        existing.visits.push(r);
+        existing.totalAttachments += attCount;
+        if (rIn && (!existing.firstInTime || rIn < existing.firstInTime)) {
+          existing.firstInTime = rIn;
+        }
+        if (rOut && (!existing.lastOutTime || rOut > existing.lastOutTime)) {
+          existing.lastOutTime = rOut;
+        }
+        if (r.capturedAt && (!existing.latestCapturedAt || r.capturedAt > existing.latestCapturedAt)) {
+          existing.latestCapturedAt = r.capturedAt;
+          if (r.visitStatus) existing.visitStatus = r.visitStatus;
+        }
+        if (!existing.firstPhotoUrl && r.photoUrl) {
+          existing.firstPhotoUrl = r.photoUrl;
+          existing.firstPhotoTitle = `${r.userName} · ${String(r.clientName || '').trim() || 'Absen Masuk Lapangan'}`;
+          existing.firstPhotoSubtitle = `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`;
+          existing.firstPhotoNotes = r.notes || '';
+          existing.firstPhotoLat = r.lat;
+          existing.firstPhotoLng = r.lng;
+        }
+        if (!existing.areaName && r.areaName) existing.areaName = r.areaName;
+        if (!existing.subAreaName && r.subAreaName) existing.subAreaName = r.subAreaName;
+        if (!existing.leaderName && r.leaderName) existing.leaderName = r.leaderName;
+      }
+    }
+
+    const visitDir = sortBy === 'oldest' ? 1 : -1;
+    const groups = Array.from(map.values()).map((g) => {
+      const sortedVisits = [...g.visits].sort((a, b) => {
+        const aT = a.capturedAt ? new Date(a.capturedAt).getTime() : 0;
+        const bT = b.capturedAt ? new Date(b.capturedAt).getTime() : 0;
+        return (aT - bT) * visitDir;
+      });
+
+      const earliestVisit = [...g.visits].sort((a, b) =>
+        String(a.capturedAt || '').localeCompare(String(b.capturedAt || ''))
+      )[0];
+      const firstPhotoVisit = sortedVisits.find((v) => Boolean(v.photoUrl)) || earliestVisit;
+
+      const hasIn = Boolean(g.firstInTime);
+      const hasOut = Boolean(g.lastOutTime);
+      let visitStatus = g.visitStatus || 'Hadir';
+      let statusColor = 'text-slate-800 bg-slate-100 border-slate-200';
+      if (hasIn && hasOut) {
+        visitStatus = 'Check-Out (Selesai)';
+        statusColor = 'text-blue-900 bg-blue-50 border-blue-200';
+      } else if (hasIn) {
+        visitStatus = 'Aktif (Check-In)';
+        statusColor = 'text-emerald-800 bg-emerald-50 border-emerald-200';
+      }
+
+      const firstDispLoc = firstPhotoVisit
+        ? String(firstPhotoVisit.clientName || '').trim() || 'Absen Masuk Lapangan'
+        : 'Absen Masuk Lapangan';
+
+      return {
+        ...g,
+        visits: sortedVisits,
+        firstPhotoUrl: firstPhotoVisit?.photoUrl || g.firstPhotoUrl,
+        firstPhotoTitle: firstPhotoVisit ? `${g.userName} · ${firstDispLoc}` : g.firstPhotoTitle,
+        firstPhotoSubtitle: firstPhotoVisit
+          ? `${firstPhotoVisit.visitStatus} · ${formatDateTimeWIB(firstPhotoVisit.capturedAt)}`
+          : g.firstPhotoSubtitle,
+        firstPhotoNotes: firstPhotoVisit?.notes || g.firstPhotoNotes,
+        firstPhotoLat: firstPhotoVisit?.lat ?? g.firstPhotoLat,
+        firstPhotoLng: firstPhotoVisit?.lng ?? g.firstPhotoLng,
+        visitStatus,
+        statusColor,
+        capturedAt: g.latestCapturedAt,
+      };
+    });
+
+    return sortMonitoringRowsByPerson(
+      groups,
+      sortBy,
+      empSortStatsMap,
+      (g) => g.latestCapturedAt,
+      () => 0
+    );
+  }, [monitoring?.records, sortBy, empSortStatsMap]);
+
+  useEffect(() => {
+    setExpandedAttendanceDayKeys(new Set());
+  }, [
+    startDate,
+    endDate,
+    sortBy,
+    filterUserId,
+    filterLeaderId,
+    filterAreaId,
+    filterSubAreaId,
+    filterStatus,
+    filterReportType,
+    filterRole,
+  ]);
+
+  const allAttendanceDaysExpanded = useMemo(() => {
+    if (!groupedAttendanceDays.length) return false;
+    return groupedAttendanceDays.every((g) => expandedAttendanceDayKeys.has(g.groupKey));
+  }, [groupedAttendanceDays, expandedAttendanceDayKeys]);
+
+  const toggleAllAttendanceDays = useCallback(() => {
+    setExpandedAttendanceDayKeys((prev) => {
+      if (
+        groupedAttendanceDays.length > 0 &&
+        groupedAttendanceDays.every((g) => prev.has(g.groupKey))
+      ) {
+        return new Set();
+      }
+      return new Set(groupedAttendanceDays.map((g) => g.groupKey));
+    });
+  }, [groupedAttendanceDays]);
 
   const displayedDailyReports = useMemo(
     () =>
@@ -3573,6 +3774,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleStartEditEmployeeTarget = (
     et: NonNullable<typeof settingsData>['employeeTargets'][number]
   ) => {
+    setActiveTargetSettingPanel('employee');
     setEditingTargetId(et.id);
     setTUserId(String(et.userId));
     setTPeriod(et.period);
@@ -5816,81 +6018,143 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           )}
                         </td>
-                        <td className="px-3.5 py-3 align-top min-w-[260px] text-xs text-slate-700 space-y-1">
-                          {sr.subType === 'po' && sr.poItems.length > 0 && (
-                            <div className="space-y-0.5">
-                              {sr.poItems.map((it, idx) => (
-                                <div key={idx} className="font-mono text-[11px] tabular-nums">
-                                  • {it.productName}{' '}
-                                  <span className="whitespace-nowrap">
-                                    ({formatLineItemQtyText(it)} = {formatRupiah(it.totalAmount)})
-                                  </span>
-                                </div>
-                              ))}
-                              {sr.notes && <div className="text-slate-600">Catatan PO: {sr.notes}</div>}
-                            </div>
-                          )}
-                          {sr.subType === 'penawaran' && (
-                            <div>
-                              <div>{sr.offerNotes}</div>
-                              {sr.followUpDate && (
-                                <div className="text-amber-800 font-semibold">
-                                  Follow-Up: {formatDateID(sr.followUpDate)}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                          {sr.subType === 'noo' && (
-                            <div className="space-y-1">
-                              {sr.outletAddress && <div>Alamat: {sr.outletAddress}</div>}
-                              {sr.outletPhone && <div>HP: {sr.outletPhone}</div>}
-                              {sr.outletPotential && <div>Potensi: {sr.outletPotential}</div>}
-                              <div className="pt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
-                                {(
-                                  [
-                                    { key: 'formFilled', label: 'Form', checked: Boolean(sr.formFilled) },
-                                    { key: 'ktpCompleted', label: 'KTP', checked: Boolean(sr.ktpCompleted) },
-                                    { key: 'npwpCompleted', label: 'NPWP', checked: Boolean(sr.npwpCompleted) },
-                                    { key: 'siupCompleted', label: 'SIUP', checked: Boolean(sr.siupCompleted) },
-                                  ] as const
-                                ).map((item) =>
-                                  currentUserRank >= 2 ? (
-                                    <label
-                                      key={item.key}
-                                      className={`inline-flex items-center gap-1 cursor-pointer select-none font-bold ${
-                                        item.checked ? 'text-emerald-700' : 'text-slate-500'
-                                      }`}
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={item.checked}
-                                        disabled={updatingNooId === sr.id}
-                                        onChange={(e) =>
-                                          handleUpdateNooRecord(sr.id, { [item.key]: e.target.checked })
-                                        }
-                                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                                      />
-                                      <span>{item.label}</span>
-                                    </label>
+                        <td className="px-3.5 py-3 align-top min-w-[260px] text-xs text-slate-700 space-y-1.5">
+                          {(() => {
+                            const isExpanded = expandedSalesRepIds.has(sr.id);
+                            const hasPoDetails =
+                              sr.subType === 'po' && (sr.poItems.length > 0 || Boolean(sr.notes));
+                            const hasOfferDetails =
+                              sr.subType === 'penawaran' &&
+                              (Boolean(sr.offerNotes) || Boolean(sr.followUpDate));
+                            const hasNooDetails =
+                              sr.subType === 'noo' &&
+                              (Boolean(sr.outletAddress) ||
+                                Boolean(sr.outletPhone) ||
+                                Boolean(sr.outletPotential) ||
+                                true);
+                            const hasAnyDetail =
+                              hasPoDetails ||
+                              hasOfferDetails ||
+                              hasNooDetails ||
+                              Boolean(sr.fieldNotes);
+
+                            if (!hasAnyDetail) {
+                              return <span className="text-slate-400">-</span>;
+                            }
+
+                            const toggleLabel = isExpanded
+                              ? 'Tutup Rincian'
+                              : sr.subType === 'po'
+                              ? sr.poItems.length > 0
+                                ? `Lihat Rincian (${sr.poItems.length} item)`
+                                : 'Lihat Catatan PO'
+                              : sr.subType === 'penawaran'
+                              ? 'Lihat Rincian Penawaran'
+                              : 'Lihat Rincian NOO';
+
+                            return (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-expanded={isExpanded}
+                                  onClick={() => toggleSalesRepRow(sr.id)}
+                                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition whitespace-nowrap ${
+                                    isExpanded
+                                      ? 'border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                                      : 'border-slate-200 bg-slate-50 text-slate-800 hover:border-orange-300 hover:bg-orange-50/60 hover:text-orange-800'
+                                  }`}
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                                   ) : (
-                                    <span
-                                      key={item.key}
-                                      className={`font-mono font-bold ${
-                                        item.checked ? 'text-emerald-700' : 'text-slate-400'
-                                      }`}
-                                    >
-                                      {item.label} {item.checked ? '✓' : '—'}
-                                    </span>
-                                  )
+                                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                                  )}
+                                  <span>{toggleLabel}</span>
+                                </button>
+
+                                {isExpanded && (
+                                  <div className="pt-1 space-y-1.5 border-t border-slate-100">
+                                    {sr.subType === 'po' && (sr.poItems.length > 0 || sr.notes) && (
+                                      <div className="space-y-1">
+                                        {sr.poItems.map((it, idx) => (
+                                          <div key={idx} className="font-mono text-[11px] tabular-nums">
+                                            • {it.productName}{' '}
+                                            <span className="whitespace-nowrap">
+                                              ({formatLineItemQtyText(it)} = {formatRupiah(it.totalAmount)})
+                                            </span>
+                                          </div>
+                                        ))}
+                                        {sr.notes && (
+                                          <div className="text-slate-600">Catatan PO: {sr.notes}</div>
+                                        )}
+                                      </div>
+                                    )}
+                                    {sr.subType === 'penawaran' && (
+                                      <div className="space-y-0.5">
+                                        {sr.offerNotes && <div>{sr.offerNotes}</div>}
+                                        {sr.followUpDate && (
+                                          <div className="text-amber-800 font-semibold">
+                                            Follow-Up: {formatDateID(sr.followUpDate)}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                    {sr.subType === 'noo' && (
+                                      <div className="space-y-1">
+                                        {sr.outletAddress && <div>Alamat: {sr.outletAddress}</div>}
+                                        {sr.outletPhone && <div>HP: {sr.outletPhone}</div>}
+                                        {sr.outletPotential && <div>Potensi: {sr.outletPotential}</div>}
+                                        <div className="pt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+                                          {(
+                                            [
+                                              { key: 'formFilled', label: 'Form', checked: Boolean(sr.formFilled) },
+                                              { key: 'ktpCompleted', label: 'KTP', checked: Boolean(sr.ktpCompleted) },
+                                              { key: 'npwpCompleted', label: 'NPWP', checked: Boolean(sr.npwpCompleted) },
+                                              { key: 'siupCompleted', label: 'SIUP', checked: Boolean(sr.siupCompleted) },
+                                            ] as const
+                                          ).map((item) =>
+                                            currentUserRank >= 2 ? (
+                                              <label
+                                                key={item.key}
+                                                className={`inline-flex items-center gap-1 cursor-pointer select-none font-bold ${
+                                                  item.checked ? 'text-emerald-700' : 'text-slate-500'
+                                                }`}
+                                              >
+                                                <input
+                                                  type="checkbox"
+                                                  checked={item.checked}
+                                                  disabled={updatingNooId === sr.id}
+                                                  onChange={(e) =>
+                                                    handleUpdateNooRecord(sr.id, { [item.key]: e.target.checked })
+                                                  }
+                                                  className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                                />
+                                                <span>{item.label}</span>
+                                              </label>
+                                            ) : (
+                                              <span
+                                                key={item.key}
+                                                className={`font-mono font-bold ${
+                                                  item.checked ? 'text-emerald-700' : 'text-slate-400'
+                                                }`}
+                                              >
+                                                {item.label} {item.checked ? '✓' : '—'}
+                                              </span>
+                                            )
+                                          )}
+                                        </div>
+                                      </div>
+                                    )}
+                                    {sr.fieldNotes && (
+                                      <div className="rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-950 border border-amber-200">
+                                        <strong>Catatan Lapangan:</strong> {sr.fieldNotes}
+                                      </div>
+                                    )}
+                                  </div>
                                 )}
-                              </div>
-                            </div>
-                          )}
-                          {sr.fieldNotes && (
-                            <div className="rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-950 border border-amber-200">
-                              <strong>Catatan Lapangan:</strong> {sr.fieldNotes}
-                            </div>
-                          )}
+                              </>
+                            );
+                          })()}
                         </td>
                         <td className="px-3.5 py-3 align-top text-right font-mono tabular-nums whitespace-nowrap">
                           {sr.subType === 'po' ? (
@@ -7359,251 +7623,420 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </section>
 
-          {/* Monitoring Table (Bottom) */}
+          {/* Monitoring Table (Bottom — Grouped per Person per Day, Collapsed by Default) */}
           <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-5 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white">
-                Monitoring Absensi &amp; Kunjungan Lapangan
-              </h2>
-              <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums">
-                · {displayedRecords.length} catatan
-              </span>
-            </div>
-
-            <div className="overflow-x-auto rounded-xl border border-slate-200">
-              <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
-                <thead className="bg-slate-900 text-white">
-                  <tr>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Nama Karyawan</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">
-                      Waktu (In / Out)
-                    </th>
-                    <th className="px-3.5 py-3 font-bold">Lokasi / Klien</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Status Kehadiran</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">Foto &amp; Lampiran</th>
-                    <th className="px-3.5 py-3 font-bold whitespace-nowrap">GPS &amp; Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-white">
-                  {loadingMonitoring && !monitoring ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        Memuat data monitoring...
-                      </td>
-                    </tr>
-                  ) : !displayedRecords.length ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        Tidak ada catatan kehadiran atau kunjungan pada filter tanggal ini.
-                      </td>
-                    </tr>
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                  Monitoring Absensi &amp; Kunjungan Lapangan
+                </h2>
+                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                  · {groupedAttendanceDays.length} orang/hari · {monitoring?.records?.length ?? 0} catatan
+                </span>
+              </div>
+              {groupedAttendanceDays.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleAllAttendanceDays}
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-[#0f2447] dark:text-amber-300 hover:border-orange-500 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                >
+                  {allAttendanceDaysExpanded ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      <span>Tutup Semua</span>
+                    </>
                   ) : (
-                    (showAllAttendanceRows
-                      ? displayedRecords
-                      : displayedRecords.slice(0, 60)
-                    ).map((r) => {
-                      const displayLocation =
-                        String(r.clientName || '').trim() || 'Absen Masuk Lapangan';
-                      return (
-                      <tr key={r.id} className="hover:bg-slate-50">
-                        <td className="px-3.5 py-3 align-top">
-                          <div className="font-bold text-slate-950">
-                            <ClickableEmployeeName
-                              userId={r.userId}
-                              name={r.userName}
-                              startDate={startDate}
-                              endDate={endDate}
-                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
-                              className="font-bold"
-                            />
-                          </div>
-                          <div className="text-xs text-slate-600">
-                            {r.employeeCategory || r.userRole}
-                            {r.leaderName ? ` · SPV: ${r.leaderName}` : ''}
-                          </div>
-                          {(r.areaName || r.subAreaName) && (
-                            <div className="mt-0.5 text-[11px] font-semibold text-blue-800">
-                              {r.areaName || ''}
-                              {r.subAreaName ? ` › ${r.subAreaName}` : ''}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top font-mono text-xs tabular-nums text-slate-800 whitespace-nowrap">
-                          <div>{formatDateID(r.dateKey)}</div>
-                          <div>
-                            In: <strong className="text-emerald-700">{r.checkInTime ? formatTimeWIB(r.checkInTime) : '-'}</strong>
-                          </div>
-                          <div>
-                            Out: <strong className="text-blue-700">{r.checkOutTime ? formatTimeWIB(r.checkOutTime) : '-'}</strong>
-                          </div>
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top max-w-[220px]">
-                          <div className="font-bold text-slate-900">
-                            <ClickableStoreName
-                              name={displayLocation}
-                              startDate={startDate}
-                              endDate={endDate}
-                              sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
-                              className="font-bold text-left"
-                            />
-                          </div>
-                          {r.notes && (
-                            <p className="mt-0.5 text-xs text-slate-600 line-clamp-2">{r.notes}</p>
-                          )}
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-bold text-xs ${r.statusColor || 'text-slate-800 bg-slate-100'}`}
-                          >
-                            {r.visitStatus}
-                          </span>
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top">
-                          {!r.photoUrl && !r.adminAttachments?.length ? (
-                            <span className="text-xs text-slate-400">-</span>
-                          ) : (
-                            <div className="flex flex-wrap gap-1.5 max-w-[140px]">
-                              {r.photoUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: r.photoUrl,
-                                      title: `${r.userName} · ${displayLocation}`,
-                                      subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
-                                      notes: r.notes,
-                                      lat: r.lat,
-                                      lng: r.lng,
-                                    })
-                                  }
-                                  className="group relative h-11 w-11 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-600"
-                                  title="Klik untuk memperbesar foto"
-                                >
-                                  <img
-                                    src={r.photoUrl}
-                                    alt={displayLocation}
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
-                              )}
-                              {r.adminAttachments?.map((att: any) => (
-                                <button
-                                  key={`att-${att.id}`}
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: att.photoUrl,
-                                      title: `Lampiran Admin · ${r.userName}`,
-                                      subtitle: formatDateTimeWIB(att.createdAt),
-                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                    })
-                                  }
-                                  className="h-11 w-11 overflow-hidden rounded-lg border-2 border-amber-500"
-                                  title={att.note || 'Lampiran Admin'}
-                                >
-                                  <img
-                                    src={att.photoUrl}
-                                    alt="Lampiran Admin"
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="px-3.5 py-3 align-top whitespace-nowrap space-y-1.5">
-                          <div>
-                            <a
-                              href={`https://www.google.com/maps?q=${r.lat},${r.lng}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-900 hover:border-orange-600 hover:text-orange-700"
-                            >
-                              <ExternalLink className="h-3.5 w-3.5 text-orange-600" />
-                              <span>Maps</span>
-                            </a>
-                          </div>
-                          {isSuperAdmin && (
-                            <div className="space-y-1.5">
-                              <div>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openAttachmentModal(
-                                      'attendance',
-                                      r.id,
-                                      `${r.userName} · ${r.visitStatus} (${formatDateID(r.dateKey)})`
-                                    )
-                                  }
-                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-extrabold text-slate-950 hover:bg-amber-100"
-                                >
-                                  <Paperclip className="h-3.5 w-3.5 text-orange-600" />
-                                  <span>+ Foto Form ({r.adminAttachments?.length ?? 0})</span>
-                                </button>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1">
-                                {(Boolean(r.photoUrl) || (r.adminAttachments?.length ?? 0) > 0) && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setConfirmItemDelete({
-                                        mode: 'photo',
-                                        targetType: 'attendance',
-                                        targetId: r.id,
-                                        label: `${r.userName} · ${displayLocation}`,
-                                        photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
-                                      })
-                                    }
-                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
-                                    title="Hapus foto saja (data absensi tetap tersimpan)"
-                                  >
-                                    <ImageOff className="h-3 w-3 shrink-0" />
-                                    <span>Hapus Foto</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setConfirmItemDelete({
-                                      mode: 'data',
-                                      targetType: 'attendance',
-                                      targetId: r.id,
-                                      label: `${r.userName} · ${displayLocation}`,
-                                      photoCount: (r.photoUrl ? 1 : 0) + (r.adminAttachments?.length ?? 0),
-                                    })
-                                  }
-                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
-                                  title="Hapus seluruh data absensi/kunjungan ini"
-                                >
-                                  <Trash2 className="h-3 w-3 shrink-0" />
-                                  <span>Hapus Data</span>
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                      );
-                    })
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5 text-orange-600" />
+                      <span>Buka Semua</span>
+                    </>
                   )}
-                </tbody>
-              </table>
+                </button>
+              )}
             </div>
-            {displayedRecords.length > 60 && (
+
+            {loadingMonitoring && !monitoring ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/40 px-4 py-8 text-center text-xs sm:text-sm text-slate-500">
+                Memuat data monitoring...
+              </div>
+            ) : !groupedAttendanceDays.length ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/40 px-4 py-8 text-center text-xs sm:text-sm text-slate-500">
+                Tidak ada catatan kehadiran atau kunjungan pada filter tanggal ini.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(showAllAttendanceRows
+                  ? groupedAttendanceDays
+                  : groupedAttendanceDays.slice(0, 60)
+                ).map((group) => {
+                  const isOpen = expandedAttendanceDayKeys.has(group.groupKey);
+                  return (
+                    <div
+                      key={group.groupKey}
+                      className={`overflow-hidden rounded-xl border transition-colors ${
+                        isOpen
+                          ? 'border-[#0f2447]/60 dark:border-amber-400/70 bg-white dark:bg-[#111827] shadow-xs'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 hover:border-orange-300'
+                      }`}
+                    >
+                      {/* Summary Row (Collapsed by Default) */}
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={isOpen}
+                        onClick={() => toggleAttendanceDay(group.groupKey)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            toggleAttendanceDay(group.groupKey);
+                          }
+                        }}
+                        className="flex flex-col gap-2.5 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:px-4 sm:py-3 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-500"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <span
+                            className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                              isOpen
+                                ? 'border-[#0f2447] bg-[#0f2447] text-amber-300'
+                                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#0f2447] dark:text-amber-300'
+                            }`}
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4" />
+                            )}
+                          </span>
+
+                          {group.firstPhotoUrl && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenPhoto({
+                                  url: group.firstPhotoUrl!,
+                                  title: group.firstPhotoTitle,
+                                  subtitle: group.firstPhotoSubtitle,
+                                  notes: group.firstPhotoNotes,
+                                  lat: group.firstPhotoLat,
+                                  lng: group.firstPhotoLng,
+                                });
+                              }}
+                              className="h-11 w-11 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-500 cursor-pointer"
+                              title="Lihat foto pertama"
+                            >
+                              <img
+                                src={group.firstPhotoUrl}
+                                alt={group.userName}
+                                loading="lazy"
+                                className="h-full w-full object-cover"
+                              />
+                            </button>
+                          )}
+
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span
+                                onClick={(e) => e.stopPropagation()}
+                                className="font-extrabold text-xs sm:text-sm text-[#0f2447] dark:text-white"
+                              >
+                                <ClickableEmployeeName
+                                  userId={group.userId}
+                                  name={group.userName}
+                                  startDate={startDate}
+                                  endDate={endDate}
+                                  sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                                  className="font-extrabold text-xs sm:text-sm"
+                                />
+                              </span>
+                              <span
+                                className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] sm:text-[11px] font-bold whitespace-nowrap ${group.statusColor}`}
+                              >
+                                {group.visitStatus}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                              <span>{group.employeeCategory || group.userRole}</span>
+                              {group.leaderName && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span>SPV: {group.leaderName}</span>
+                                </>
+                              )}
+                              {(group.areaName || group.subAreaName) && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-semibold text-blue-900 dark:text-amber-300">
+                                    {group.areaName || ''}
+                                    {group.subAreaName ? ` › ${group.subAreaName}` : ''}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
+                              <span className="font-bold text-[#0f2447] dark:text-white">
+                                {formatDateID(group.dateKey)}
+                              </span>
+                              <span aria-hidden="true" className="text-slate-300">·</span>
+                              <span className="font-sans font-bold text-orange-700 dark:text-amber-400">
+                                {group.visits.length} kunjungan
+                              </span>
+                              {group.totalAttachments > 0 && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-300">·</span>
+                                  <span className="font-sans font-semibold text-slate-600 dark:text-slate-400">
+                                    {group.totalAttachments} lampiran
+                                  </span>
+                                </>
+                              )}
+                              <span aria-hidden="true" className="text-slate-300">·</span>
+                              <span>
+                                In:{' '}
+                                <strong className="text-emerald-700 dark:text-emerald-400">
+                                  {group.firstInTime ? formatTimeWIB(group.firstInTime) : '-'}
+                                </strong>
+                              </span>
+                              <span aria-hidden="true" className="text-slate-300">–</span>
+                              <span>
+                                Out:{' '}
+                                <strong className="text-blue-800 dark:text-blue-300">
+                                  {group.lastOutTime ? formatTimeWIB(group.lastOutTime) : '-'}
+                                </strong>
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-end pl-9 sm:pl-0 shrink-0">
+                          <span
+                            className={`inline-flex min-h-[30px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold whitespace-nowrap transition ${
+                              isOpen
+                                ? 'border-[#0f2447] bg-[#0f2447] text-amber-300'
+                                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#0f2447] dark:text-slate-200 hover:border-orange-500'
+                            }`}
+                          >
+                            <span>{isOpen ? 'Tutup Rincian' : 'Lihat Rincian'}</span>
+                            {isOpen ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5 text-orange-600" />
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Expanded Visit Details for this Person + Date */}
+                      {isOpen && (
+                        <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-x-auto">
+                          <table className="min-w-full divide-y divide-slate-100 dark:divide-slate-800 text-left text-xs">
+                            <thead className="bg-[#0f2447] text-white">
+                              <tr>
+                                <th className="px-3.5 py-2 font-bold whitespace-nowrap">Waktu</th>
+                                <th className="px-3.5 py-2 font-bold">Lokasi / Klien</th>
+                                <th className="px-3.5 py-2 font-bold whitespace-nowrap">Status</th>
+                                <th className="px-3.5 py-2 font-bold whitespace-nowrap">Foto &amp; Lampiran</th>
+                                <th className="px-3.5 py-2 font-bold whitespace-nowrap">GPS &amp; Aksi</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 bg-white dark:bg-[#111827]">
+                              {group.visits.map((r) => {
+                                const displayLocation =
+                                  String(r.clientName || '').trim() ||
+                                  (r.recordType === 'check_out'
+                                    ? 'Absen Pulang Lapangan'
+                                    : 'Absen Masuk Lapangan');
+                                return (
+                                  <tr key={r.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-900/50">
+                                    <td className="px-3.5 py-2.5 align-top font-mono text-[11px] tabular-nums text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                      <div className="font-bold text-[#0f2447] dark:text-white">
+                                        {formatTimeWIB(r.capturedAt)}
+                                      </div>
+                                      <div className="text-[10px] text-slate-500">
+                                        {r.recordType === 'check_in'
+                                          ? 'Check-In'
+                                          : r.recordType === 'check_out'
+                                          ? 'Check-Out'
+                                          : 'Kunjungan'}
+                                      </div>
+                                    </td>
+
+                                    <td className="px-3.5 py-2.5 align-top max-w-[240px]">
+                                      <div className="font-bold text-slate-900 dark:text-white">
+                                        <ClickableStoreName
+                                          name={displayLocation}
+                                          startDate={startDate}
+                                          endDate={endDate}
+                                          sortOrder={sortBy === 'oldest' ? 'asc' : 'desc'}
+                                          className="font-bold text-left"
+                                        />
+                                      </div>
+                                      {r.notes && (
+                                        <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                                          {r.notes}
+                                        </p>
+                                      )}
+                                    </td>
+
+                                    <td className="px-3.5 py-2.5 align-top whitespace-nowrap">
+                                      <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-bold text-[11px] text-slate-800 dark:text-slate-200">
+                                        {r.visitStatus}
+                                      </span>
+                                    </td>
+
+                                    <td className="px-3.5 py-2.5 align-top">
+                                      {!r.photoUrl && !r.adminAttachments?.length ? (
+                                        <span className="text-xs text-slate-400">-</span>
+                                      ) : (
+                                        <div className="flex flex-wrap gap-1.5 max-w-[140px]">
+                                          {r.photoUrl && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onOpenPhoto({
+                                                  url: r.photoUrl,
+                                                  title: `${r.userName} · ${displayLocation}`,
+                                                  subtitle: `${r.visitStatus} · ${formatDateTimeWIB(r.capturedAt)}`,
+                                                  notes: r.notes,
+                                                  lat: r.lat,
+                                                  lng: r.lng,
+                                                })
+                                              }
+                                              className="group relative h-11 w-11 overflow-hidden rounded-lg border border-slate-300 bg-slate-100 hover:border-orange-600 cursor-pointer"
+                                              title="Klik untuk memperbesar foto"
+                                            >
+                                              <img
+                                                src={r.photoUrl}
+                                                alt={displayLocation}
+                                                loading="lazy"
+                                                className="h-full w-full object-cover"
+                                              />
+                                            </button>
+                                          )}
+                                          {r.adminAttachments?.map((att: any) => (
+                                            <button
+                                              key={`att-${att.id}`}
+                                              type="button"
+                                              onClick={() =>
+                                                onOpenPhoto({
+                                                  url: att.photoUrl,
+                                                  title: `Lampiran Admin · ${r.userName}`,
+                                                  subtitle: formatDateTimeWIB(att.createdAt),
+                                                  notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                                })
+                                              }
+                                              className="h-11 w-11 overflow-hidden rounded-lg border-2 border-amber-500 cursor-pointer"
+                                              title={att.note || 'Lampiran Admin'}
+                                            >
+                                              <img
+                                                src={att.photoUrl}
+                                                alt="Lampiran Admin"
+                                                loading="lazy"
+                                                className="h-full w-full object-cover"
+                                              />
+                                            </button>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </td>
+
+                                    <td className="px-3.5 py-2.5 align-top whitespace-nowrap space-y-1.5">
+                                      <div>
+                                        <a
+                                          href={`https://www.google.com/maps?q=${r.lat},${r.lng}`}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-900 dark:text-slate-100 hover:border-orange-600 hover:text-orange-700"
+                                        >
+                                          <ExternalLink className="h-3.5 w-3.5 text-orange-600" />
+                                          <span>Maps</span>
+                                        </a>
+                                      </div>
+                                      {isSuperAdmin && (
+                                        <div className="space-y-1">
+                                          <div>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openAttachmentModal(
+                                                  'attendance',
+                                                  r.id,
+                                                  `${r.userName} · ${r.visitStatus} (${formatDateID(r.dateKey)})`
+                                                )
+                                              }
+                                              className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-extrabold text-slate-950 hover:bg-amber-100 cursor-pointer"
+                                            >
+                                              <Paperclip className="h-3 w-3 text-orange-600" />
+                                              <span>+ Foto Form ({r.adminAttachments?.length ?? 0})</span>
+                                            </button>
+                                          </div>
+                                          <div className="flex flex-wrap items-center gap-1">
+                                            {(Boolean(r.photoUrl) || (r.adminAttachments?.length ?? 0) > 0) && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setConfirmItemDelete({
+                                                    mode: 'photo',
+                                                    targetType: 'attendance',
+                                                    targetId: r.id,
+                                                    label: `${r.userName} · ${displayLocation}`,
+                                                    photoCount:
+                                                      (r.photoUrl ? 1 : 0) +
+                                                      (r.adminAttachments?.length ?? 0),
+                                                  })
+                                                }
+                                                className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                                                title="Hapus foto saja (data absensi tetap tersimpan)"
+                                              >
+                                                <ImageOff className="h-3 w-3 shrink-0" />
+                                                <span>Hapus Foto</span>
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setConfirmItemDelete({
+                                                  mode: 'data',
+                                                  targetType: 'attendance',
+                                                  targetId: r.id,
+                                                  label: `${r.userName} · ${displayLocation}`,
+                                                  photoCount:
+                                                    (r.photoUrl ? 1 : 0) +
+                                                    (r.adminAttachments?.length ?? 0),
+                                                })
+                                              }
+                                              className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-red-300 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 cursor-pointer"
+                                              title="Hapus seluruh data absensi/kunjungan ini"
+                                            >
+                                              <Trash2 className="h-3 w-3 shrink-0" />
+                                              <span>Hapus Data</span>
+                                            </button>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {groupedAttendanceDays.length > 60 && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
                 <span>
                   Menampilkan{' '}
                   <strong className="text-slate-950">
-                    {showAllAttendanceRows ? displayedRecords.length : 60}
+                    {showAllAttendanceRows ? groupedAttendanceDays.length : 60}
                   </strong>{' '}
-                  dari <strong className="text-slate-950">{displayedRecords.length}</strong> catatan absensi.
+                  dari <strong className="text-slate-950">{groupedAttendanceDays.length}</strong> kelompok orang/hari.
                 </span>
                 <button
                   type="button"
@@ -7611,8 +8044,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className="rounded-lg border border-slate-300 bg-white px-3 py-1 font-bold text-slate-900 hover:bg-slate-100"
                 >
                   {showAllAttendanceRows
-                    ? 'Ringkas ke 60 Baris Terbaru'
-                    : `Tampilkan Semua (${displayedRecords.length})`}
+                    ? 'Ringkas ke 60 Kelompok Terbaru'
+                    : `Tampilkan Semua (${groupedAttendanceDays.length})`}
                 </button>
               </div>
             )}
@@ -8773,16 +9206,192 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           />
 
           {canManageSubordinateTargets && (
-            <div className={`grid gap-6 ${isSuperAdmin ? 'lg:grid-cols-12' : 'grid-cols-1'}`}>
-              {/* Global Target & Price Rule (Super Admin only) */}
-              {isSuperAdmin && (
-                <section className="rounded-2xl border border-amber-400 bg-white p-5 shadow-xs lg:col-span-5">
-                  <h2 className="text-lg font-extrabold text-slate-950">
-                    Target Global &amp; Aturan Harga
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-600">
-                    Tetapkan target penjualan keseluruhan tim dan izin penyesuaian harga promo.
-                  </p>
+            <div className="space-y-4">
+              {/* High-Contrast Icon Tile Grid for Target Settings (Collapsed by Default) */}
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3.5 sm:p-4 shadow-xs">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#0f2447] text-amber-300 shrink-0">
+                      <LayoutGrid className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 className="text-xs sm:text-sm font-extrabold text-[#0f2447] dark:text-white truncate">
+                        Pengaturan Target &amp; Aturan
+                      </h2>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {activeTargetSettingPanel === 'global'
+                          ? 'Menampilkan: Target Global & Aturan Harga'
+                          : activeTargetSettingPanel === 'employee'
+                          ? isSuperAdmin
+                            ? 'Menampilkan: Target Spesifik Per Karyawan'
+                            : 'Menampilkan: Target Bawahan & Tim Area'
+                          : 'Pilih salah satu menu untuk membuka form pengaturan'}
+                      </p>
+                    </div>
+                  </div>
+                  {activeTargetSettingPanel !== null && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTargetSettingPanel(null)}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-[#0f2447] dark:text-amber-300 hover:border-orange-500 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>Tutup / Kembali ke Menu</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className={`grid gap-2.5 sm:gap-3 ${isSuperAdmin ? 'grid-cols-2 md:grid-cols-2 lg:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2'}`}>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveTargetSettingPanel((prev) =>
+                          prev === 'global' ? null : 'global'
+                        )
+                      }
+                      aria-expanded={activeTargetSettingPanel === 'global'}
+                      aria-pressed={activeTargetSettingPanel === 'global'}
+                      className={`group flex flex-col justify-between rounded-2xl border p-3.5 sm:p-4 text-left transition-all duration-150 cursor-pointer min-h-[118px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 ${
+                        activeTargetSettingPanel === 'global'
+                          ? 'border-[#0f2447] bg-[#0f2447]/[0.05] ring-2 ring-amber-400/50 dark:border-amber-400 dark:bg-slate-800/80'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-amber-400 hover:bg-slate-50/80 dark:hover:bg-slate-800/70 shadow-2xs'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2 w-full">
+                        <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#0f2447] text-amber-300 border border-[#1d3969] shrink-0 transition-transform duration-150 group-hover:scale-105">
+                          <SlidersHorizontal className="h-5 w-5" />
+                        </span>
+                        <span
+                          className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-extrabold capitalize whitespace-nowrap shrink-0 ${
+                            activeTargetSettingPanel === 'global'
+                              ? 'bg-[#0f2447] text-amber-300 border-[#0f2447]'
+                              : settingsData?.storageStatus?.status === 'critical'
+                              ? 'bg-red-50 text-red-700 border-red-300'
+                              : settingsData?.storageStatus?.status === 'warning'
+                              ? 'bg-amber-50 text-amber-900 border-amber-300'
+                              : 'bg-slate-100 text-[#0f2447] border-slate-300'
+                          }`}
+                        >
+                          {gPeriod || settingsData?.settings?.globalTargetPeriod || 'bulanan'}
+                        </span>
+                      </div>
+                      <div className="mt-3 min-w-0 w-full">
+                        <div className="text-xs sm:text-sm font-extrabold text-[#0f2447] dark:text-white leading-snug">
+                          Target Global &amp; Aturan Harga
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between gap-1.5">
+                          <span className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            Periode, target omzet, qty, tonase &amp; izin harga promo
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-0.5 text-[10px] font-extrabold whitespace-nowrap shrink-0 ${
+                              activeTargetSettingPanel === 'global'
+                                ? 'text-[#0f2447] dark:text-amber-300'
+                                : 'text-slate-500 group-hover:text-orange-700'
+                            }`}
+                          >
+                            {activeTargetSettingPanel === 'global' ? (
+                              <>
+                                <span>Aktif</span>
+                                <ChevronUp className="h-3 w-3" />
+                              </>
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveTargetSettingPanel((prev) =>
+                        prev === 'employee' ? null : 'employee'
+                      )
+                    }
+                    aria-expanded={activeTargetSettingPanel === 'employee'}
+                    aria-pressed={activeTargetSettingPanel === 'employee'}
+                    className={`group flex flex-col justify-between rounded-2xl border p-3.5 sm:p-4 text-left transition-all duration-150 cursor-pointer min-h-[118px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 ${
+                      activeTargetSettingPanel === 'employee'
+                        ? 'border-orange-600 bg-orange-50/70 ring-2 ring-orange-500/25 dark:border-orange-500 dark:bg-orange-950/25'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-orange-400 hover:bg-slate-50/80 dark:hover:bg-slate-800/70 shadow-2xs'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 w-full">
+                      <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-orange-600 text-white border border-orange-700/30 shrink-0 transition-transform duration-150 group-hover:scale-105">
+                        <Target className="h-5 w-5" />
+                      </span>
+                      <span
+                        className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-extrabold tabular-nums whitespace-nowrap shrink-0 ${
+                          activeTargetSettingPanel === 'employee'
+                            ? 'bg-orange-600 text-white border-orange-600'
+                            : 'bg-orange-50 text-orange-800 border-orange-200'
+                        }`}
+                      >
+                        {settingsData?.employeeTargets?.length ?? 0} target
+                      </span>
+                    </div>
+                    <div className="mt-3 min-w-0 w-full">
+                      <div className="text-xs sm:text-sm font-extrabold text-[#0f2447] dark:text-white leading-snug">
+                        {isSuperAdmin
+                          ? 'Target Spesifik Per Karyawan'
+                          : 'Target Bawahan & Tim Area'}
+                      </div>
+                      <div className="mt-0.5 flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          Pengaturan target individu ({targetSubordinatesList.length} bawahan aktif)
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-0.5 text-[10px] font-extrabold whitespace-nowrap shrink-0 ${
+                            activeTargetSettingPanel === 'employee'
+                              ? 'text-orange-700 dark:text-orange-300'
+                              : 'text-slate-500 group-hover:text-orange-700'
+                          }`}
+                        >
+                          {activeTargetSettingPanel === 'employee' ? (
+                            <>
+                              <span>Aktif</span>
+                              <ChevronUp className="h-3 w-3" />
+                            </>
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </section>
+
+              {/* Global Target & Price Rule (Super Admin only — shown on tile click) */}
+              {isSuperAdmin && activeTargetSettingPanel === 'global' && (
+                <section className="rounded-2xl border border-amber-400 dark:border-amber-600 bg-white dark:bg-[#111827] p-4 sm:p-5 shadow-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+                    <div className="flex items-start gap-2.5">
+                      <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0f2447] text-amber-300 shrink-0">
+                        <SlidersHorizontal className="h-4 w-4" />
+                      </span>
+                      <div>
+                        <h2 className="text-base sm:text-lg font-extrabold text-[#0f2447] dark:text-white">
+                          Target Global &amp; Aturan Harga
+                        </h2>
+                        <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                          Tetapkan target penjualan keseluruhan tim dan izin penyesuaian harga promo.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTargetSettingPanel(null)}
+                      className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1 text-xs font-bold text-[#0f2447] dark:text-amber-300 hover:border-orange-500 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
 
                   <form onSubmit={handleSaveGlobalSettings} className="mt-4 space-y-4">
                     <div>
@@ -8944,23 +9553,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </section>
               )}
 
-              {/* Specific Per-Employee Targets (Super Admin, NSM, RSM, ASM) */}
-              <section
-                className={`rounded-2xl border ${
-                  isSuperAdmin ? 'border-slate-200 lg:col-span-7' : 'border-amber-400'
-                } bg-white p-5 shadow-xs`}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
+              {/* Specific Per-Employee Targets (Super Admin, NSM, RSM, ASM — shown on tile click) */}
+              {activeTargetSettingPanel === 'employee' && (
+              <section className="rounded-2xl border border-orange-300 dark:border-orange-700 bg-white dark:bg-[#111827] p-4 sm:p-5 shadow-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Target className="h-5 w-5 text-orange-600 shrink-0" />
-                      <h2 className="text-lg font-extrabold text-slate-950">
+                      <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-600 text-white shrink-0">
+                        <Target className="h-4 w-4" />
+                      </span>
+                      <h2 className="text-base sm:text-lg font-extrabold text-[#0f2447] dark:text-white">
                         {isSuperAdmin
                           ? 'Target Spesifik per Karyawan'
                           : 'Pengaturan Target Bawahan & Tim Area Anda'}
                       </h2>
                     </div>
-                    <p className="mt-1 text-xs text-slate-600">
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                       {isSuperAdmin
                         ? 'Tetapkan dan ubah target nominal (Rp), quantity, tonase (ton), jenis transaksi (Sell In/Out), atau multi-produk/kategori per karyawan.'
                         : `Tetapkan dan ubah target nominal (Rp), quantity, tonase (ton), serta jenis transaksi (Sell In / Sell Out) untuk bawahan di wilayah pengawasan Anda${
@@ -8968,9 +9576,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           }.`}
                     </p>
                   </div>
-                  <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-extrabold text-blue-900 whitespace-nowrap">
-                    {targetSubordinatesList.length} Bawahan Aktif
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-extrabold text-blue-900 whitespace-nowrap">
+                      {targetSubordinatesList.length} Bawahan Aktif
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTargetSettingPanel(null)}
+                      className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1 text-xs font-bold text-[#0f2447] dark:text-amber-300 hover:border-orange-500 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
                 </div>
 
                 {settingsData?.leaderAreaMissing ? (
@@ -9337,6 +9955,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
                 </div>
               </section>
+              )}
             </div>
           )}
         </div>

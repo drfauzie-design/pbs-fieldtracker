@@ -4,25 +4,30 @@ import {
   AlertTriangle,
   ArrowUpDown,
   Bell,
+  Briefcase,
   Calendar,
   CalendarOff,
   Camera,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   ClipboardList,
   Clock,
+  CreditCard,
   ExternalLink,
   Eye,
   EyeOff,
   FileSpreadsheet,
   History,
   Home,
+  LayoutGrid,
   MapPin,
   MessageSquare,
   Navigation,
   Receipt,
   RefreshCw,
+  ShieldCheck,
   ShoppingCart,
   SlidersHorizontal,
   Store,
@@ -121,6 +126,37 @@ function quickReportLabel(cat?: EmployeeCategory): string {
   return 'Laporan Kerja →';
 }
 
+type HistorySectionKey =
+  | 'visits'
+  | 'sales'
+  | 'salesRep'
+  | 'daily'
+  | 'collector'
+  | 'absence'
+  | 'leaderSpgReports';
+
+function getJakartaDateKeyFromIso(iso?: string | null): string {
+  if (!iso) return 'unknown';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(d);
+}
+
+function formatHistoryDateHeading(dateKey: string): string {
+  if (!dateKey || dateKey === 'unknown' || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    return 'Tanggal Tidak Diketahui';
+  }
+  const d = new Date(`${dateKey}T12:00:00+07:00`);
+  if (Number.isNaN(d.getTime())) return formatDateID(dateKey);
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(d);
+}
+
 export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   user,
   onOpenPhoto,
@@ -151,48 +187,46 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
   const [teamExportEnd, setTeamExportEnd] = useState(() => getTodayDateKeyJakarta());
   const [exportingTeamExcel, setExportingTeamExcel] = useState(false);
   const [showWaReportModal, setShowWaReportModal] = useState(false);
-  const [collapsedHistory, setCollapsedHistory] = useState<{
-    visits: boolean;
-    sales: boolean;
-    salesRep: boolean;
-    daily: boolean;
-    collector: boolean;
-    absence: boolean;
-    leaderSpgReports: boolean;
-  }>({
-    visits: false,
-    sales: false,
-    salesRep: false,
-    daily: false,
-    collector: false,
-    absence: false,
-    leaderSpgReports: false,
+  const [collapsedHistory, setCollapsedHistory] = useState<Record<HistorySectionKey, boolean>>({
+    visits: true,
+    sales: true,
+    salesRep: true,
+    daily: true,
+    collector: true,
+    absence: true,
+    leaderSpgReports: true,
   });
+  const [expandedSalesDates, setExpandedSalesDates] = useState<Set<string>>(() => new Set());
 
-  const toggleHistorySection = useCallback(
-    (
-      key:
-        | 'visits'
-        | 'sales'
-        | 'salesRep'
-        | 'daily'
-        | 'collector'
-        | 'absence'
-        | 'leaderSpgReports'
-    ) => {
-      setCollapsedHistory((prev) => ({ ...prev, [key]: !prev[key] }));
-    },
-    []
+  const toggleHistorySection = useCallback((key: HistorySectionKey) => {
+    setCollapsedHistory((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const toggleSalesDateGroup = useCallback((dateKey: string) => {
+    setExpandedSalesDates((prev) => {
+      const next = new Set(prev);
+      if (next.has(dateKey)) next.delete(dateKey);
+      else next.add(dateKey);
+      return next;
+    });
+  }, []);
+
+  const visibleHistoryKeys = useMemo<HistorySectionKey[]>(
+    () =>
+      isLeader
+        ? ['visits', 'sales', 'salesRep', 'daily', 'collector', 'absence', 'leaderSpgReports']
+        : ['visits', 'sales', 'salesRep', 'daily', 'collector', 'absence'],
+    [isLeader]
   );
 
   const allHistoryCollapsed = useMemo(
-    () => Object.values(collapsedHistory).every(Boolean),
-    [collapsedHistory]
+    () => visibleHistoryKeys.every((k) => collapsedHistory[k]),
+    [visibleHistoryKeys, collapsedHistory]
   );
 
   const toggleAllHistorySections = useCallback(() => {
     setCollapsedHistory((prev) => {
-      const next = !Object.values(prev).every(Boolean);
+      const next = !visibleHistoryKeys.every((k) => prev[k]);
       return {
         visits: next,
         sales: next,
@@ -203,7 +237,7 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         leaderSpgReports: next,
       };
     });
-  }, []);
+  }, [visibleHistoryKeys]);
 
   const [todayData, setTodayData] = useState<MyTodayResponse | null>(null);
   const [targetCardCollapsed, setTargetCardCollapsed] = useState<boolean>(() => {
@@ -227,7 +261,12 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
     setTodayData(null);
     setHistoryData(null);
     setHistoryMemberId('all');
+    setExpandedSalesDates(new Set());
   }, [user.id]);
+
+  useEffect(() => {
+    setExpandedSalesDates(new Set());
+  }, [historyStartDate, historyEndDate, historyAllTime, historySortOrder, historyMemberId]);
 
   const [products, setProducts] = useState<Product[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
@@ -505,6 +544,82 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
         : [],
     };
   }, [historyData, todayData, historySortOrder, isLeader, historyMemberId, user.id, user.fullName]);
+
+  const groupedHistorySales = useMemo(() => {
+    const groups = new Map<
+      string,
+      {
+        dateKey: string;
+        items: typeof sortedHistory.sales;
+        uniqueSkus: Set<string>;
+        totalPacks: number;
+        totalAmount: number;
+        sellInCount: number;
+        sellOutCount: number;
+      }
+    >();
+
+    for (const s of sortedHistory.sales) {
+      const dateKey = getJakartaDateKeyFromIso(s.reportedAt);
+      let group = groups.get(dateKey);
+      if (!group) {
+        group = {
+          dateKey,
+          items: [],
+          uniqueSkus: new Set<string>(),
+          totalPacks: 0,
+          totalAmount: 0,
+          sellInCount: 0,
+          sellOutCount: 0,
+        };
+        groups.set(dateKey, group);
+      }
+      group.items.push(s);
+      const skuKey = String(s.productSku || s.productId || s.productName || '')
+        .trim()
+        .toLowerCase();
+      if (skuKey) group.uniqueSkus.add(skuKey);
+      group.totalPacks += Number(s.quantity) || 0;
+      group.totalAmount += Number(s.totalAmount) || 0;
+      if ((s.transactionType || 'sell_in') === 'sell_in') group.sellInCount += 1;
+      else group.sellOutCount += 1;
+    }
+
+    const dir = historySortOrder === 'asc' ? 1 : -1;
+    return Array.from(groups.values())
+      .map((g) => ({
+        dateKey: g.dateKey,
+        items: g.items,
+        itemCount: g.items.length,
+        skuCount: g.uniqueSkus.size,
+        totalPacks: g.totalPacks,
+        totalAmount: g.totalAmount,
+        sellInCount: g.sellInCount,
+        sellOutCount: g.sellOutCount,
+      }))
+      .sort((a, b) => {
+        if (a.dateKey === 'unknown' && b.dateKey !== 'unknown') return 1;
+        if (b.dateKey === 'unknown' && a.dateKey !== 'unknown') return -1;
+        return a.dateKey.localeCompare(b.dateKey) * dir;
+      });
+  }, [sortedHistory.sales, historySortOrder]);
+
+  const allSalesDatesExpanded = useMemo(
+    () =>
+      groupedHistorySales.length > 0 &&
+      groupedHistorySales.every((g) => expandedSalesDates.has(g.dateKey)),
+    [groupedHistorySales, expandedSalesDates]
+  );
+
+  const toggleAllSalesDates = useCallback(() => {
+    setExpandedSalesDates((prev) => {
+      const allOpen =
+        groupedHistorySales.length > 0 &&
+        groupedHistorySales.every((g) => prev.has(g.dateKey));
+      if (allOpen) return new Set();
+      return new Set(groupedHistorySales.map((g) => g.dateKey));
+    });
+  }, [groupedHistorySales]);
 
   const sortedTeamMembers = useMemo(
     () => sortLeaderTeamMembers(teamMembers, teamSortBy),
@@ -3373,321 +3488,629 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:gap-4 lg:grid-cols-2 items-start">
-            {/* 1. Riwayat Absensi & GPS */}
-            <section
-              className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-                collapsedHistory.visits ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
-              }`}
-            >
+          {/* Responsive High-Contrast History Category Tile Grid */}
+          {(() => {
+            const historyTiles: Array<{
+              key: HistorySectionKey;
+              title: string;
+              subtitle: string;
+              countText: string;
+              icon: React.ReactNode;
+              iconBoxClass: string;
+              badgeClass: string;
+              activeCardClass: string;
+              activeBadgeClass: string;
+              activeAccentText: string;
+              hasData: boolean;
+            }> = [
+              {
+                key: 'visits',
+                title: 'Absensi & GPS',
+                subtitle: 'Check-In, Check-Out & lokasi',
+                countText: `${sortedHistory.visits.length} data`,
+                icon: <MapPin className="h-5 w-5" />,
+                iconBoxClass: 'bg-[#0f2447] text-amber-300 border border-[#1d3969]',
+                badgeClass: 'bg-slate-100 text-[#0f2447] border-slate-300 dark:bg-slate-800 dark:text-amber-200 dark:border-slate-700',
+                activeCardClass:
+                  'border-[#0f2447] bg-[#0f2447]/[0.04] ring-2 ring-[#0f2447]/20 dark:border-amber-400 dark:bg-slate-800/80 dark:ring-amber-400/25',
+                activeBadgeClass: 'bg-[#0f2447] text-amber-300 border-[#0f2447]',
+                activeAccentText: 'text-[#0f2447] dark:text-amber-300',
+                hasData: sortedHistory.visits.length > 0,
+              },
+              {
+                key: 'sales',
+                title: 'Item Penjualan',
+                subtitle: 'Ringkasan per tanggal & SKU',
+                countText: `${sortedHistory.sales.length} item`,
+                icon: <ShoppingCart className="h-5 w-5" />,
+                iconBoxClass: 'bg-orange-600 text-white border border-orange-700/30',
+                badgeClass: 'bg-orange-50 text-orange-800 border-orange-200 dark:bg-orange-950/60 dark:text-orange-200 dark:border-orange-800',
+                activeCardClass:
+                  'border-orange-600 bg-orange-50/70 ring-2 ring-orange-500/25 dark:border-orange-500 dark:bg-orange-950/25',
+                activeBadgeClass: 'bg-orange-600 text-white border-orange-600',
+                activeAccentText: 'text-orange-700 dark:text-orange-300',
+                hasData: sortedHistory.sales.length > 0,
+              },
+              {
+                key: 'salesRep',
+                title: 'Laporan Sales Rep',
+                subtitle: 'Penawaran / PO / NOO',
+                countText: `${sortedHistory.salesRepReports.length} lap`,
+                icon: <Briefcase className="h-5 w-5" />,
+                iconBoxClass: 'bg-blue-900 text-white border border-blue-950/30',
+                badgeClass: 'bg-blue-50 text-blue-900 border-blue-200 dark:bg-blue-950/60 dark:text-blue-200 dark:border-blue-800',
+                activeCardClass:
+                  'border-blue-900 bg-blue-50/70 ring-2 ring-blue-900/20 dark:border-blue-400 dark:bg-blue-950/25',
+                activeBadgeClass: 'bg-blue-900 text-white border-blue-900',
+                activeAccentText: 'text-blue-900 dark:text-blue-300',
+                hasData: sortedHistory.salesRepReports.length > 0,
+              },
+              {
+                key: 'daily',
+                title: 'Laporan Harian',
+                subtitle: 'SPG/SPB / SMD / Event',
+                countText: `${sortedHistory.dailyReports.length} lap`,
+                icon: <ClipboardList className="h-5 w-5" />,
+                iconBoxClass: 'bg-amber-400 text-[#0f2447] border border-amber-500/50',
+                badgeClass: 'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800',
+                activeCardClass:
+                  'border-amber-500 bg-amber-50/80 ring-2 ring-amber-400/35 dark:border-amber-400 dark:bg-amber-950/25',
+                activeBadgeClass: 'bg-amber-500 text-[#0f2447] border-amber-500',
+                activeAccentText: 'text-amber-800 dark:text-amber-300',
+                hasData: sortedHistory.dailyReports.length > 0,
+              },
+              {
+                key: 'collector',
+                title: 'Penagihan Kolektor',
+                subtitle: 'Kunjungan faktur & piutang',
+                countText: `${sortedHistory.collectionReports.length} kunj`,
+                icon: <CreditCard className="h-5 w-5" />,
+                iconBoxClass: 'bg-teal-800 text-amber-200 border border-teal-900/40',
+                badgeClass: 'bg-teal-50 text-teal-900 border-teal-200 dark:bg-teal-950/60 dark:text-teal-200 dark:border-teal-800',
+                activeCardClass:
+                  'border-teal-700 bg-teal-50/70 ring-2 ring-teal-600/20 dark:border-teal-400 dark:bg-teal-950/25',
+                activeBadgeClass: 'bg-teal-800 text-white border-teal-800',
+                activeAccentText: 'text-teal-800 dark:text-teal-300',
+                hasData: sortedHistory.collectionReports.length > 0,
+              },
+              {
+                key: 'absence',
+                title: 'Tidak Masuk Kerja',
+                subtitle: 'Libur / Sakit / Izin / Cuti',
+                countText: `${sortedHistory.absenceReports.length} cat`,
+                icon: <CalendarOff className="h-5 w-5" />,
+                iconBoxClass: 'bg-rose-700 text-white border border-rose-800/30',
+                badgeClass: 'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-800',
+                activeCardClass:
+                  'border-rose-600 bg-rose-50/70 ring-2 ring-rose-500/20 dark:border-rose-400 dark:bg-rose-950/25',
+                activeBadgeClass: 'bg-rose-700 text-white border-rose-700',
+                activeAccentText: 'text-rose-700 dark:text-rose-300',
+                hasData: sortedHistory.absenceReports.length > 0,
+              },
+            ];
+
+            if (isLeader) {
+              historyTiles.push({
+                key: 'leaderSpgReports',
+                title: 'Leader SPG',
+                subtitle: 'Laporan harian tim SPG',
+                countText: `${sortedHistory.leaderSpgReports.length} lap`,
+                icon: <ShieldCheck className="h-5 w-5" />,
+                iconBoxClass: 'bg-[#172554] text-amber-300 border border-amber-400/50',
+                badgeClass: 'bg-indigo-50 text-indigo-950 border-indigo-200 dark:bg-indigo-950/60 dark:text-amber-200 dark:border-indigo-800',
+                activeCardClass:
+                  'border-indigo-900 bg-indigo-50/70 ring-2 ring-amber-400/35 dark:border-amber-400 dark:bg-indigo-950/30',
+                activeBadgeClass: 'bg-[#172554] text-amber-300 border-[#172554]',
+                activeAccentText: 'text-indigo-950 dark:text-amber-300',
+                hasData: sortedHistory.leaderSpgReports.length > 0,
+              });
+            }
+
+            const openCount = visibleHistoryKeys.filter((k) => !collapsedHistory[k]).length;
+
+            return (
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-3 sm:p-4 shadow-xs">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#0f2447] text-amber-300 shrink-0">
+                      <LayoutGrid className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="text-xs sm:text-sm font-extrabold text-[#0f2447] dark:text-white truncate">
+                        Kategori Riwayat
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {openCount === 0
+                          ? 'Ketuk ikon untuk membuka rincian riwayat'
+                          : `${openCount} dari ${historyTiles.length} kategori terbuka`}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 sm:gap-3">
+                  {historyTiles.map((tile) => {
+                    const isOpen = !collapsedHistory[tile.key];
+                    return (
+                      <button
+                        key={tile.key}
+                        type="button"
+                        onClick={() => toggleHistorySection(tile.key)}
+                        aria-expanded={isOpen}
+                        aria-pressed={isOpen}
+                        className={`group flex flex-col justify-between rounded-2xl border p-3 sm:p-3.5 text-left transition-all duration-150 cursor-pointer min-h-[108px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 ${
+                          isOpen
+                            ? tile.activeCardClass
+                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hover:border-amber-400/80 hover:bg-slate-50/80 dark:hover:bg-slate-800/70 shadow-2xs'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2 w-full">
+                          <span
+                            className={`flex h-10 w-10 items-center justify-center rounded-xl shrink-0 transition-transform duration-150 group-hover:scale-105 ${tile.iconBoxClass}`}
+                          >
+                            {tile.icon}
+                          </span>
+                          <span
+                            className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] sm:text-[11px] font-extrabold tabular-nums whitespace-nowrap shrink-0 ${
+                              isOpen ? tile.activeBadgeClass : tile.badgeClass
+                            }`}
+                          >
+                            {tile.countText}
+                          </span>
+                        </div>
+
+                        <div className="mt-2.5 min-w-0 w-full">
+                          <div className="text-xs sm:text-sm font-extrabold text-[#0f2447] dark:text-white leading-snug line-clamp-2">
+                            {tile.title}
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {tile.subtitle}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-0.5 text-[10px] font-extrabold whitespace-nowrap shrink-0 ${
+                                isOpen
+                                  ? tile.activeAccentText
+                                  : tile.hasData
+                                  ? 'text-slate-500 dark:text-slate-400 group-hover:text-orange-700'
+                                  : 'text-slate-400 dark:text-slate-500'
+                              }`}
+                            >
+                              {isOpen ? (
+                                <>
+                                  <span>Aktif</span>
+                                  <ChevronUp className="h-3 w-3" />
+                                </>
+                              ) : (
+                                <ChevronDown className="h-3 w-3" />
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })()}
+
+          {allHistoryCollapsed && (
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/40 px-4 py-3 text-center text-xs text-slate-600 dark:text-slate-400">
+              Semua panel rincian sedang tertutup. Pilih salah satu ikon kategori di atas atau tekan{' '}
               <button
                 type="button"
-                onClick={() => toggleHistorySection('visits')}
-                aria-expanded={!collapsedHistory.visits}
-                className={`flex w-full items-center justify-between gap-2 text-left group ${
-                  collapsedHistory.visits ? '' : 'mb-3'
-                }`}
+                onClick={toggleAllHistorySections}
+                className="font-extrabold text-orange-700 dark:text-amber-400 hover:underline cursor-pointer"
               >
-                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                    Riwayat Absensi &amp; GPS
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                    · {sortedHistory.visits.length} data
-                  </span>
-                </div>
-                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                  <span>{collapsedHistory.visits ? 'Buka' : 'Tutup'}</span>
-                  {collapsedHistory.visits ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  )}
-                </span>
-              </button>
+                Buka Semua
+              </button>{' '}
+              untuk menampilkan data.
+            </div>
+          )}
 
-              {!collapsedHistory.visits && (
-                !sortedHistory.visits.length ? (
-                  <p className="text-xs sm:text-sm text-slate-500">
-                    Belum ada catatan Check-In atau Check-Out pada rentang waktu ini.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-slate-100">
-                    {sortedHistory.visits.map((v) => {
-                      const historyVisitName =
-                        v.clientName?.trim() ||
-                        (v.recordType === 'check_in'
-                          ? 'Absen Masuk Lapangan'
-                          : v.recordType === 'check_out'
-                          ? 'Absen Pulang Lapangan'
-                          : '-');
-                      return (
-                      <div key={v.id} className="flex items-start gap-2.5 py-2.5 first:pt-0 last:pb-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenPhoto({
-                              url: v.photoUrl,
-                              title: `${v.userName || user.fullName} · ${historyVisitName}`,
-                              subtitle: `${v.visitStatus} · ${formatDateTimeWIB(v.capturedAt)}`,
-                              notes: v.notes,
-                              lat: v.lat,
-                              lng: v.lng,
-                            })
-                          }
-                          className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-200"
-                        >
-                          <img
-                            src={v.photoUrl}
-                            alt={historyVisitName}
-                            loading="lazy"
-                            className="h-full w-full object-cover"
+          {/* 1. Riwayat Absensi & GPS */}
+          {!collapsedHistory.visits && (
+            <section className="rounded-2xl border border-[#0f2447]/20 dark:border-slate-700 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+              <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0f2447] text-amber-300 shrink-0">
+                    <MapPin className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                      Riwayat Absensi &amp; GPS
+                    </h2>
+                    <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      · {sortedHistory.visits.length} data
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => toggleHistorySection('visits')}
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                >
+                  <span>Tutup</span>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {!sortedHistory.visits.length ? (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Belum ada catatan Check-In atau Check-Out pada rentang waktu ini.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {sortedHistory.visits.map((v) => {
+                    const historyVisitName =
+                      v.clientName?.trim() ||
+                      (v.recordType === 'check_in'
+                        ? 'Absen Masuk Lapangan'
+                        : v.recordType === 'check_out'
+                        ? 'Absen Pulang Lapangan'
+                        : '-');
+                    return (
+                    <div key={v.id} className="flex items-start gap-2.5 py-2.5 first:pt-0 last:pb-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPhoto({
+                            url: v.photoUrl,
+                            title: `${v.userName || user.fullName} · ${historyVisitName}`,
+                            subtitle: `${v.visitStatus} · ${formatDateTimeWIB(v.capturedAt)}`,
+                            notes: v.notes,
+                            lat: v.lat,
+                            lng: v.lng,
+                          })
+                        }
+                        className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-slate-300 bg-slate-200"
+                      >
+                        <img
+                          src={v.photoUrl}
+                          alt={historyVisitName}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
+                      </button>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <ClickableStoreName
+                            name={historyVisitName}
+                            startDate={historyStartDate}
+                            endDate={historyEndDate}
+                            allTime={historyAllTime}
+                            sortOrder={historySortOrder}
+                            className="text-xs sm:text-sm font-bold truncate max-w-full"
                           />
-                        </button>
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex items-baseline justify-between gap-2">
-                            <ClickableStoreName
-                              name={historyVisitName}
+                          <div className="flex items-baseline gap-1.5 shrink-0 whitespace-nowrap">
+                            <span className="text-[11px] font-extrabold text-orange-700">
+                              {v.visitStatus}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                              · {formatHistoryTs(v.capturedAt)}
+                            </span>
+                          </div>
+                        </div>
+                        {isLeader && v.userName && (
+                          <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                            <ClickableEmployeeName
+                              userId={v.userId}
+                              name={v.userName}
                               startDate={historyStartDate}
                               endDate={historyEndDate}
                               allTime={historyAllTime}
                               sortOrder={historySortOrder}
-                              className="text-xs sm:text-sm font-bold truncate max-w-full"
+                              className="text-[11px] font-bold"
                             />
-                            <div className="flex items-baseline gap-1.5 shrink-0 whitespace-nowrap">
-                              <span className="text-[11px] font-extrabold text-orange-700">
-                                {v.visitStatus}
-                              </span>
-                              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                                · {formatHistoryTs(v.capturedAt)}
-                              </span>
-                            </div>
                           </div>
-                          {isLeader && v.userName && (
-                            <div className="text-[11px] font-bold text-slate-700">
-                              <ClickableEmployeeName
-                                userId={v.userId}
-                                name={v.userName}
-                                startDate={historyStartDate}
-                                endDate={historyEndDate}
-                                allTime={historyAllTime}
-                                sortOrder={historySortOrder}
-                                className="text-[11px] font-bold"
-                              />
-                            </div>
-                          )}
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
-                            <span>
-                              {v.lat.toFixed(5)}, {v.lng.toFixed(5)}
-                            </span>
-                            <a
-                              href={`https://www.google.com/maps?q=${v.lat},${v.lng}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-0.5 font-sans font-bold text-blue-900 hover:underline whitespace-nowrap"
-                            >
-                              <ExternalLink className="h-3 w-3" />
-                              <span>Maps</span>
-                            </a>
-                          </div>
-                          {v.notes && (
-                            <p className="text-xs text-slate-700 leading-snug">{v.notes}</p>
-                          )}
-                          {v.adminAttachments && v.adminAttachments.length > 0 && (
-                            <div className="pt-1 flex flex-wrap gap-1.5">
-                              {v.adminAttachments.map((att) => (
-                                <button
-                                  key={`att-${att.id}`}
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenPhoto({
-                                      url: att.photoUrl,
-                                      title: `Lampiran Admin · ${v.clientName}`,
-                                      subtitle: formatDateTimeWIB(att.createdAt),
-                                      notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
-                                    })
-                                  }
-                                  className="h-8 w-8 overflow-hidden rounded-md border-2 border-amber-500"
-                                >
-                                  <img
-                                    src={att.photoUrl}
-                                    alt="Lampiran Admin"
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                </button>
-                              ))}
-                            </div>
-                          )}
+                        )}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-slate-500 tabular-nums">
+                          <span>
+                            {v.lat.toFixed(5)}, {v.lng.toFixed(5)}
+                          </span>
+                          <a
+                            href={`https://www.google.com/maps?q=${v.lat},${v.lng}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 font-sans font-bold text-blue-900 dark:text-amber-300 hover:underline whitespace-nowrap"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            <span>Maps</span>
+                          </a>
                         </div>
+                        {v.notes && (
+                          <p className="text-xs text-slate-700 dark:text-slate-300 leading-snug">{v.notes}</p>
+                        )}
+                        {v.adminAttachments && v.adminAttachments.length > 0 && (
+                          <div className="pt-1 flex flex-wrap gap-1.5">
+                            {v.adminAttachments.map((att) => (
+                              <button
+                                key={`att-${att.id}`}
+                                type="button"
+                                onClick={() =>
+                                  onOpenPhoto({
+                                    url: att.photoUrl,
+                                    title: `Lampiran Admin · ${v.clientName}`,
+                                    subtitle: formatDateTimeWIB(att.createdAt),
+                                    notes: att.note || `Diunggah oleh ${att.uploadedByName}`,
+                                  })
+                                }
+                                className="h-8 w-8 overflow-hidden rounded-md border-2 border-amber-500"
+                              >
+                                <img
+                                  src={att.photoUrl}
+                                  alt="Lampiran Admin"
+                                  loading="lazy"
+                                  className="h-full w-full object-cover"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      );
-                    })}
-                  </div>
-                )
+                    </div>
+                    );
+                  })}
+                </div>
               )}
             </section>
+          )}
 
-            {/* 2. Riwayat Item Penjualan */}
-            <section
-              className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-                collapsedHistory.sales ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => toggleHistorySection('sales')}
-                aria-expanded={!collapsedHistory.sales}
-                className={`flex w-full items-center justify-between gap-2 text-left group ${
-                  collapsedHistory.sales ? '' : 'mb-3'
-                }`}
-              >
-                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                    Riwayat Item Penjualan
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                    · {sortedHistory.sales.length} item
+          {/* 2. Riwayat Item Penjualan (Grouped By Date Accordion) */}
+          {!collapsedHistory.sales && (
+            <section className="rounded-2xl border border-orange-200 dark:border-orange-900/60 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-600 text-white shrink-0">
+                    <ShoppingCart className="h-4 w-4" />
                   </span>
+                  <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                      Riwayat Item Penjualan
+                    </h2>
+                    <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      · {sortedHistory.sales.length} item · {groupedHistorySales.length} tanggal
+                    </span>
+                  </div>
                 </div>
-                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                  <span>{collapsedHistory.sales ? 'Buka' : 'Tutup'}</span>
-                  {collapsedHistory.sales ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {groupedHistorySales.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={toggleAllSalesDates}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-orange-200 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/40 px-2.5 py-1 text-[11px] font-bold text-orange-800 dark:text-orange-200 hover:bg-orange-100 whitespace-nowrap shrink-0 transition cursor-pointer"
+                    >
+                      {allSalesDatesExpanded ? (
+                        <>
+                          <ChevronUp className="h-3.5 w-3.5" />
+                          <span>Tutup Semua</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="h-3.5 w-3.5" />
+                          <span>Buka Semua</span>
+                        </>
+                      )}
+                    </button>
                   )}
-                </span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleHistorySection('sales')}
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                  >
+                    <span>Tutup</span>
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
 
-              {!collapsedHistory.sales && (
-                !sortedHistory.sales.length ? (
-                  <p className="text-xs sm:text-sm text-slate-500">
-                    Belum ada item produk terjual pada rentang waktu ini.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-slate-100">
-                    {sortedHistory.sales.map((s) => {
-                      const isSellIn = (s.transactionType || 'sell_in') === 'sell_in';
-                      return (
-                        <div key={s.id} className="py-2 first:pt-0 last:pb-0">
-                          <div className="flex items-start justify-between gap-2.5">
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs sm:text-sm font-bold text-slate-950 leading-snug">
-                                {s.productName}
+              {!groupedHistorySales.length ? (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  Belum ada item produk terjual pada rentang waktu ini.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {groupedHistorySales.map((group) => {
+                    const isDateOpen = expandedSalesDates.has(group.dateKey);
+                    return (
+                      <div
+                        key={group.dateKey}
+                        className={`overflow-hidden rounded-xl border transition-colors ${
+                          isDateOpen
+                            ? 'border-orange-400 dark:border-orange-500 bg-white dark:bg-slate-900/60'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/40 hover:border-orange-300'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleSalesDateGroup(group.dateKey)}
+                          aria-expanded={isDateOpen}
+                          className="flex w-full flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:px-3.5 sm:py-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-500"
+                        >
+                          <div className="min-w-0 flex items-start gap-2.5">
+                            <span
+                              className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                                isDateOpen
+                                  ? 'border-orange-600 bg-orange-600 text-white'
+                                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#0f2447] dark:text-amber-300'
+                              }`}
+                            >
+                              {isDateOpen ? (
+                                <ChevronDown className="h-4 w-4" />
+                              ) : (
+                                <ChevronRight className="h-4 w-4" />
+                              )}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs sm:text-sm font-extrabold text-[#0f2447] dark:text-white leading-snug">
+                                {formatHistoryDateHeading(group.dateKey)}
                               </div>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600">
-                                <span
-                                  className={`font-extrabold uppercase tracking-wide whitespace-nowrap ${
-                                    isSellIn ? 'text-blue-800' : 'text-emerald-800'
-                                  }`}
-                                >
-                                  {isSellIn ? 'Sell In' : 'Sell Out'}
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                                <span>
+                                  {group.itemCount} item ({group.skuCount} SKU)
                                 </span>
                                 <span aria-hidden="true" className="text-slate-300">·</span>
-                                <span className="font-mono font-bold text-slate-800 tabular-nums whitespace-nowrap">
-                                  {formatLineItemQtyText({
-                                    quantity: s.orderQty ?? s.quantity,
-                                    productUnit: s.productUnit,
-                                    orderUnit: s.orderUnit,
-                                    packsPerCarton: s.packsPerCarton,
-                                    equivalentPacks: s.orderQty != null ? s.quantity : undefined,
-                                  })}
+                                <span className="font-bold text-slate-800 dark:text-slate-200">
+                                  {group.totalPacks} pack
                                 </span>
-                                <span className="font-mono text-slate-500 tabular-nums whitespace-nowrap">
-                                  ×{' '}
-                                  {(s.orderUnit === 'ctn' || s.orderUnit === 'dus') &&
-                                  s.packsPerCarton &&
-                                  s.packsPerCarton > 0
-                                    ? `${formatRupiah(s.appliedUnitPrice * s.packsPerCarton)}/ctn`
-                                    : `${formatRupiah(s.appliedUnitPrice)}/pack`}
-                                </span>
-                                {s.clientName && (
+                                {group.sellOutCount > 0 && (
                                   <>
                                     <span aria-hidden="true" className="text-slate-300">·</span>
-                                    <ClickableStoreName
-                                      name={s.clientName}
-                                      startDate={historyStartDate}
-                                      endDate={historyEndDate}
-                                      allTime={historyAllTime}
-                                      sortOrder={historySortOrder}
-                                      className="text-[11px] font-bold truncate max-w-full"
-                                    />
+                                    <span className="font-sans font-bold text-emerald-700 dark:text-emerald-400">
+                                      {group.sellOutCount} Sell Out
+                                    </span>
                                   </>
                                 )}
-                                {isLeader && s.userName && (
+                                {group.sellInCount > 0 && (
                                   <>
                                     <span aria-hidden="true" className="text-slate-300">·</span>
-                                    <ClickableEmployeeName
-                                      userId={s.userId}
-                                      name={s.userName}
-                                      startDate={historyStartDate}
-                                      endDate={historyEndDate}
-                                      allTime={historyAllTime}
-                                      sortOrder={historySortOrder}
-                                      className="text-[11px] font-bold"
-                                    />
+                                    <span className="font-sans font-bold text-blue-900 dark:text-blue-300">
+                                      {group.sellInCount} Sell In
+                                    </span>
                                   </>
                                 )}
-                              </div>
-                              {s.notes && (
-                                <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
-                                  {s.notes}
-                                </p>
-                              )}
-                            </div>
-                            <div className="text-right shrink-0">
-                              <div className="font-mono text-xs sm:text-sm font-extrabold text-orange-700 tabular-nums whitespace-nowrap">
-                                {formatRupiah(s.totalAmount)}
-                              </div>
-                              <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 tabular-nums whitespace-nowrap">
-                                {formatHistoryTs(s.reportedAt)}
                               </div>
                             </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )
+
+                          <div className="flex items-center justify-between gap-3 pl-9 sm:pl-0 sm:justify-end shrink-0">
+                            <div className="text-left sm:text-right">
+                              <div className="font-mono text-xs sm:text-sm font-extrabold text-orange-700 dark:text-amber-400 tabular-nums whitespace-nowrap">
+                                {formatRupiah(group.totalAmount)}
+                              </div>
+                              <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {isDateOpen ? 'Tutup Rincian' : 'Lihat Rincian'}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+
+                        {isDateOpen && (
+                          <div className="border-t border-orange-200/80 dark:border-slate-800 bg-white dark:bg-[#111827] px-3 py-1.5 sm:px-3.5 sm:py-2 divide-y divide-slate-100 dark:divide-slate-800">
+                            {group.items.map((s) => {
+                              const isSellIn = (s.transactionType || 'sell_in') === 'sell_in';
+                              const isCarton =
+                                (s.orderUnit === 'ctn' || s.orderUnit === 'dus') &&
+                                Boolean(s.packsPerCarton && s.packsPerCarton > 0);
+                              return (
+                                <div key={s.id} className="py-2.5 first:pt-1.5 last:pb-1.5">
+                                  <div className="flex items-start justify-between gap-2.5">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                        <span className="text-xs sm:text-sm font-bold text-[#0f2447] dark:text-white leading-snug">
+                                          {s.productName}
+                                        </span>
+                                        <span
+                                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wide whitespace-nowrap shrink-0 ${
+                                            isSellIn
+                                              ? 'bg-[#0f2447] text-white dark:bg-blue-900 dark:text-blue-100'
+                                              : 'bg-emerald-700 text-white dark:bg-emerald-800 dark:text-emerald-100'
+                                          }`}
+                                        >
+                                          {isSellIn ? 'SELL IN' : 'SELL OUT'}
+                                        </span>
+                                      </div>
+                                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+                                          {formatLineItemQtyText({
+                                            quantity: s.orderQty ?? s.quantity,
+                                            productUnit: s.productUnit,
+                                            orderUnit: s.orderUnit,
+                                            packsPerCarton: s.packsPerCarton,
+                                            equivalentPacks: s.orderQty != null ? s.quantity : undefined,
+                                          })}
+                                        </span>
+                                        <span className="font-mono text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                          ×{' '}
+                                          {isCarton
+                                            ? `${formatRupiah(s.appliedUnitPrice * (s.packsPerCarton || 1))}/ctn`
+                                            : `${formatRupiah(s.appliedUnitPrice)}/pack`}
+                                        </span>
+                                        {s.clientName && (
+                                          <>
+                                            <span aria-hidden="true" className="text-slate-300">·</span>
+                                            <ClickableStoreName
+                                              name={s.clientName}
+                                              startDate={historyStartDate}
+                                              endDate={historyEndDate}
+                                              allTime={historyAllTime}
+                                              sortOrder={historySortOrder}
+                                              className="text-[11px] font-bold truncate max-w-full"
+                                            />
+                                          </>
+                                        )}
+                                        {isLeader && s.userName && (
+                                          <>
+                                            <span aria-hidden="true" className="text-slate-300">·</span>
+                                            <ClickableEmployeeName
+                                              userId={s.userId}
+                                              name={s.userName}
+                                              startDate={historyStartDate}
+                                              endDate={historyEndDate}
+                                              allTime={historyAllTime}
+                                              sortOrder={historySortOrder}
+                                              className="text-[11px] font-bold"
+                                            />
+                                          </>
+                                        )}
+                                      </div>
+                                      {s.notes && (
+                                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                                          {s.notes}
+                                        </p>
+                                      )}
+                                    </div>
+                                    <div className="text-right shrink-0">
+                                      <div className="font-mono text-xs sm:text-sm font-extrabold text-orange-700 dark:text-amber-400 tabular-nums whitespace-nowrap">
+                                        {formatRupiah(s.totalAmount)}
+                                      </div>
+                                      <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                        {formatTimeWIB(s.reportedAt)}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </section>
-          </div>
+          )}
 
           {/* 3. Riwayat Laporan Sales Representatif (Penawaran / PO / NOO) */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedHistory.salesRep ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleHistorySection('salesRep')}
-              aria-expanded={!collapsedHistory.salesRep}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedHistory.salesRep ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                  Riwayat Laporan Sales Representatif (Penawaran / PO / NOO)
-                </h2>
-                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                  · {sortedHistory.salesRepReports.length} laporan
+          {!collapsedHistory.salesRep && (
+          <section className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-900 text-white shrink-0">
+                  <Briefcase className="h-4 w-4" />
                 </span>
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                    Riwayat Laporan Sales Representatif (Penawaran / PO / NOO)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.salesRepReports.length} laporan
+                  </span>
+                </div>
               </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedHistory.salesRep ? 'Buka' : 'Tutup'}</span>
-                {collapsedHistory.salesRep ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('salesRep')}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+              >
+                <span>Tutup</span>
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-            {!collapsedHistory.salesRep && (
-              !sortedHistory.salesRepReports.length ? (
+            {!sortedHistory.salesRepReports.length ? (
                 <p className="text-xs sm:text-sm text-slate-500">
                   Belum ada laporan Penawaran, PO, atau NOO pada rentang waktu ini.
                 </p>
@@ -3919,44 +4342,38 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     </div>
                   ))}
                 </div>
-              )
-            )}
+              )}
           </section>
+          )}
 
           {/* 4. Riwayat Laporan Harian (SPG/SPB / SMD / Event) */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedHistory.daily ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleHistorySection('daily')}
-              aria-expanded={!collapsedHistory.daily}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedHistory.daily ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                  Riwayat Laporan Harian (SPG/SPB / SMD / Event)
-                </h2>
-                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                  · {sortedHistory.dailyReports.length} laporan
+          {!collapsedHistory.daily && (
+          <section className="rounded-2xl border border-amber-300 dark:border-amber-800/70 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-400 text-[#0f2447] shrink-0">
+                  <ClipboardList className="h-4 w-4" />
                 </span>
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                    Riwayat Laporan Harian (SPG/SPB / SMD / Event)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.dailyReports.length} laporan
+                  </span>
+                </div>
               </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedHistory.daily ? 'Buka' : 'Tutup'}</span>
-                {collapsedHistory.daily ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('daily')}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+              >
+                <span>Tutup</span>
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-            {!collapsedHistory.daily && (
-              !sortedHistory.dailyReports.length ? (
+            {!sortedHistory.dailyReports.length ? (
                 <p className="text-xs sm:text-sm text-slate-500">
                   Belum ada laporan harian terstruktur pada rentang waktu ini.
                 </p>
@@ -4177,44 +4594,38 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     );
                   })}
                 </div>
-              )
-            )}
+              )}
           </section>
+          )}
 
           {/* 5. Riwayat Penagihan Kolektor */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedHistory.collector ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleHistorySection('collector')}
-              aria-expanded={!collapsedHistory.collector}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedHistory.collector ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                  Riwayat Penagihan Kolektor
-                </h2>
-                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                  · {sortedHistory.collectionReports.length} kunjungan
+          {!collapsedHistory.collector && (
+          <section className="rounded-2xl border border-teal-200 dark:border-teal-900/60 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-800 text-amber-200 shrink-0">
+                  <CreditCard className="h-4 w-4" />
                 </span>
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                    Riwayat Penagihan Kolektor
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.collectionReports.length} kunjungan
+                  </span>
+                </div>
               </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedHistory.collector ? 'Buka' : 'Tutup'}</span>
-                {collapsedHistory.collector ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('collector')}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+              >
+                <span>Tutup</span>
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-            {!collapsedHistory.collector && (
-              !sortedHistory.collectionReports.length ? (
+            {!sortedHistory.collectionReports.length ? (
                 <p className="text-xs sm:text-sm text-slate-500">
                   Belum ada riwayat penagihan kolektor pada rentang waktu ini.
                 </p>
@@ -4356,44 +4767,38 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     </div>
                   ))}
                 </div>
-              )
-            )}
+              )}
           </section>
+          )}
 
           {/* 6. Riwayat Tidak Masuk Kerja */}
-          <section
-            className={`rounded-2xl border border-slate-200 bg-white shadow-xs ${
-              collapsedHistory.absence ? 'px-3.5 py-2.5 sm:px-4 sm:py-3' : 'p-3.5 sm:p-4'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => toggleHistorySection('absence')}
-              aria-expanded={!collapsedHistory.absence}
-              className={`flex w-full items-center justify-between gap-2 text-left group ${
-                collapsedHistory.absence ? '' : 'mb-3'
-              }`}
-            >
-              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <h2 className="text-sm sm:text-base font-extrabold text-slate-950 group-hover:text-orange-700 transition">
-                  Riwayat Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
-                </h2>
-                <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 tabular-nums whitespace-nowrap">
-                  · {sortedHistory.absenceReports.length} catatan
+          {!collapsedHistory.absence && (
+          <section className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-700 text-white shrink-0">
+                  <CalendarOff className="h-4 w-4" />
                 </span>
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                    Riwayat Tidak Masuk Kerja (Libur / Sakit / Izin / Cuti)
+                  </h2>
+                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                    · {sortedHistory.absenceReports.length} catatan
+                  </span>
+                </div>
               </div>
-              <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                <span>{collapsedHistory.absence ? 'Buka' : 'Tutup'}</span>
-                {collapsedHistory.absence ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                )}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => toggleHistorySection('absence')}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+              >
+                <span>Tutup</span>
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-            {!collapsedHistory.absence && (
-              !sortedHistory.absenceReports.length ? (
+            {!sortedHistory.absenceReports.length ? (
                 <p className="text-xs sm:text-sm text-slate-500">
                   Tidak ada catatan Tidak Masuk Kerja pada rentang waktu ini.
                 </p>
@@ -4493,76 +4898,66 @@ export const FieldWorkspace: React.FC<FieldWorkspaceProps> = ({
                     </div>
                   ))}
                 </div>
-              )
-            )}
+              )}
           </section>
+          )}
 
-          {isLeader && (
-            <section
-              className={`lg:col-span-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] shadow-xs ${
-                collapsedHistory.leaderSpgReports
-                  ? 'px-3.5 py-2.5 sm:px-4 sm:py-3'
-                  : 'p-3.5 sm:p-4'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => toggleHistorySection('leaderSpgReports')}
-                aria-expanded={!collapsedHistory.leaderSpgReports}
-                className={`flex w-full items-center justify-between gap-2 text-left group ${
-                  collapsedHistory.leaderSpgReports ? '' : 'mb-3'
-                }`}
-              >
-                <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold text-slate-950 dark:text-white group-hover:text-orange-700 transition">
-                    Riwayat Laporan Harian Leader SPG
-                  </h2>
-                  <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                    · {sortedHistory.leaderSpgReports.length} laporan
+          {isLeader && !collapsedHistory.leaderSpgReports && (
+            <section className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-white dark:bg-[#111827] shadow-xs p-3.5 sm:p-4">
+              <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#172554] text-amber-300 shrink-0">
+                    <ShieldCheck className="h-4 w-4" />
                   </span>
-                </div>
-                <span className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 group-hover:border-orange-300 group-hover:text-orange-700 whitespace-nowrap shrink-0 transition">
-                  <span>{collapsedHistory.leaderSpgReports ? 'Buka' : 'Tutup'}</span>
-                  {collapsedHistory.leaderSpgReports ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  )}
-                </span>
-              </button>
-
-              {!collapsedHistory.leaderSpgReports && (
-                sortedHistory.leaderSpgReports.length === 0 ? (
-                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                    Belum ada Laporan Harian Leader SPG pada rentang waktu ini.
-                  </p>
-                ) : (
-                  <div className="space-y-2.5">
-                    {sortedHistory.leaderSpgReports.map((rep) => (
-                      <LeaderSpgReportCard
-                        key={rep.id}
-                        report={rep}
-                        currentUser={user}
-                        canAsmReview={getRoleRank(user.role) >= 3}
-                        onReviewSubmit={async (reportId, status, note) => {
-                          await apiFetch(`/api/leader-spg/daily-reports/${reportId}/review`, {
-                            method: 'POST',
-                            body: JSON.stringify({ status, note }),
-                          });
-                          setFeedback({
-                            type: 'ok',
-                            text:
-                              status === 'approved'
-                                ? 'Laporan Leader SPG disetujui.'
-                                : 'Status review ASM diperbarui.',
-                          });
-                          await loadHistoryData();
-                        }}
-                        onOpenPhoto={onOpenPhoto}
-                      />
-                    ))}
+                  <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <h2 className="text-sm sm:text-base font-extrabold text-[#0f2447] dark:text-white">
+                      Riwayat Laporan Harian Leader SPG
+                    </h2>
+                    <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      · {sortedHistory.leaderSpgReports.length} laporan
+                    </span>
                   </div>
-                )
+                </div>
+                <button
+                  type="button"
+                  onClick={() => toggleHistorySection('leaderSpgReports')}
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 hover:text-orange-700 whitespace-nowrap shrink-0 transition cursor-pointer"
+                >
+                  <span>Tutup</span>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {sortedHistory.leaderSpgReports.length === 0 ? (
+                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                  Belum ada Laporan Harian Leader SPG pada rentang waktu ini.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {sortedHistory.leaderSpgReports.map((rep) => (
+                    <LeaderSpgReportCard
+                      key={rep.id}
+                      report={rep}
+                      currentUser={user}
+                      canAsmReview={getRoleRank(user.role) >= 3}
+                      onReviewSubmit={async (reportId, status, note) => {
+                        await apiFetch(`/api/leader-spg/daily-reports/${reportId}/review`, {
+                          method: 'POST',
+                          body: JSON.stringify({ status, note }),
+                        });
+                        setFeedback({
+                          type: 'ok',
+                          text:
+                            status === 'approved'
+                              ? 'Laporan Leader SPG disetujui.'
+                              : 'Status review ASM diperbarui.',
+                        });
+                        await loadHistoryData();
+                      }}
+                      onOpenPhoto={onOpenPhoto}
+                    />
+                  ))}
+                </div>
               )}
             </section>
           )}

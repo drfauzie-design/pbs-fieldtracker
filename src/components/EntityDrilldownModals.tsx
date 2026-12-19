@@ -6,6 +6,8 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardCopy,
   Download,
   ExternalLink,
@@ -980,6 +982,16 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
   const [data, setData] = useState<EmployeeRecapResponse | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied'>('idle');
   const [exportToast, setExportToast] = useState<string | null>(null);
+  const [expandedActivityIds, setExpandedActivityIds] = useState<Set<string>>(() => new Set());
+
+  const toggleActivityExpanded = useCallback((id: string) => {
+    setExpandedActivityIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const nextAllTime = target.allTime ?? (!target.startDate && !target.endDate);
@@ -988,6 +1000,7 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
     setEndDate(nextAllTime ? '' : target.endDate || target.startDate || '');
     setSortOrder(target.sortOrder || 'desc');
     setKindFilter('all');
+    setExpandedActivityIds(new Set());
   }, [target.userId, target.startDate, target.endDate, target.allTime, target.sortOrder]);
 
   const loadRecap = useCallback(async () => {
@@ -1041,6 +1054,27 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
     }
     return list.filter((a) => a.sourceKind === kindFilter);
   }, [data?.activities, kindFilter]);
+
+  const expandableActivityIds = useMemo(
+    () => filteredActivities.filter((a) => a.items.length > 0).map((a) => a.id),
+    [filteredActivities]
+  );
+
+  const allExpandableOpen =
+    expandableActivityIds.length > 0 &&
+    expandableActivityIds.every((id) => expandedActivityIds.has(id));
+
+  const handleToggleAllActivities = useCallback(() => {
+    setExpandedActivityIds((prev) => {
+      const next = new Set(prev);
+      if (expandableActivityIds.every((id) => prev.has(id))) {
+        expandableActivityIds.forEach((id) => next.delete(id));
+      } else {
+        expandableActivityIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  }, [expandableActivityIds]);
 
   const handleApplyPreset = (preset: 'today' | '7d' | '30d' | 'all') => {
     const r = getRollingDateRange(preset);
@@ -1308,30 +1342,53 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
                   <h3 className="text-xs sm:text-sm font-extrabold text-slate-950">
                     Log Kronologis Aktivitas &amp; Transaksi ({filteredActivities.length})
                   </h3>
-                  <div className="flex items-center gap-1 overflow-x-auto max-w-full rounded-lg bg-slate-100 p-0.5 text-[11px]">
-                    {(
-                      [
-                        { id: 'all', label: 'Semua' },
-                        { id: 'sales', label: 'PO / Tawar / NOO' },
-                        { id: 'daily_report', label: 'SPG/SMD/Event' },
-                        { id: 'collection', label: 'Kolektor' },
-                        { id: 'attendance', label: 'Absen/GPS' },
-                        { id: 'absence', label: 'Tidak Masuk' },
-                      ] as const
-                    ).map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setKindFilter(f.id)}
-                        className={`rounded-md px-2 py-1 font-bold whitespace-nowrap shrink-0 transition ${
-                          kindFilter === f.id
-                            ? 'bg-white text-slate-950 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    ))}
+                  <div className="flex flex-wrap items-center gap-2 max-w-full">
+                    <div className="flex items-center gap-1 overflow-x-auto max-w-full rounded-lg bg-slate-100 p-0.5 text-[11px]">
+                      {(
+                        [
+                          { id: 'all', label: 'Semua' },
+                          { id: 'sales', label: 'PO / Tawar / NOO' },
+                          { id: 'daily_report', label: 'SPG/SMD/Event' },
+                          { id: 'collection', label: 'Kolektor' },
+                          { id: 'attendance', label: 'Absen/GPS' },
+                          { id: 'absence', label: 'Tidak Masuk' },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setKindFilter(f.id)}
+                          className={`rounded-md px-2 py-1 font-bold whitespace-nowrap shrink-0 transition ${
+                            kindFilter === f.id
+                              ? 'bg-white text-slate-950 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-950'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                    {expandableActivityIds.length > 0 && (
+                      <div className="inline-flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handleToggleAllActivities}
+                          className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:border-orange-300 hover:bg-orange-50 hover:text-orange-800 whitespace-nowrap transition"
+                        >
+                          {allExpandableOpen ? (
+                            <>
+                              <ChevronDown className="h-3 w-3 shrink-0" />
+                              <span>Tutup Semua</span>
+                            </>
+                          ) : (
+                            <>
+                              <ChevronRight className="h-3 w-3 shrink-0" />
+                              <span>Buka Semua</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1343,10 +1400,32 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
                   <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white overflow-hidden">
                     {filteredActivities.map((act) => {
                       const actMaps = toSafeMapsHref(act.lat, act.lng);
+                      const hasItems = act.items.length > 0;
+                      const isExpanded = hasItems && expandedActivityIds.has(act.id);
                       return (
                         <div key={act.id} className="p-3.5 space-y-2">
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="min-w-0">
+                          <div
+                            role={hasItems ? 'button' : undefined}
+                            tabIndex={hasItems ? 0 : undefined}
+                            aria-expanded={hasItems ? isExpanded : undefined}
+                            onClick={hasItems ? () => toggleActivityExpanded(act.id) : undefined}
+                            onKeyDown={
+                              hasItems
+                                ? (e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      toggleActivityExpanded(act.id);
+                                    }
+                                  }
+                                : undefined
+                            }
+                            className={`flex flex-wrap items-start justify-between gap-2 ${
+                              hasItems
+                                ? 'cursor-pointer select-none rounded-lg -mx-1.5 px-1.5 py-1 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500'
+                                : ''
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
                                 <span className="font-extrabold text-slate-950">
                                   {act.sourceLabel}
@@ -1381,7 +1460,8 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
                                     <span aria-hidden="true">·</span>
                                     <button
                                       type="button"
-                                      onClick={() =>
+                                      onClick={(e) => {
+                                        e.stopPropagation();
                                         onOpenStore({
                                           storeName: act.storeName,
                                           customerId: act.customerId ?? undefined,
@@ -1389,8 +1469,8 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
                                           endDate,
                                           allTime,
                                           sortOrder,
-                                        })
-                                      }
+                                        });
+                                      }}
                                       className="inline-flex items-center gap-1 font-bold text-orange-700 hover:underline cursor-pointer"
                                     >
                                       <Building2 className="h-3 w-3 shrink-0" />
@@ -1405,6 +1485,7 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
                                       href={actMaps}
                                       target="_blank"
                                       rel="noopener noreferrer"
+                                      onClick={(e) => e.stopPropagation()}
                                       className="inline-flex items-center gap-0.5 font-semibold text-blue-700 hover:underline"
                                     >
                                       <ExternalLink className="h-3 w-3" />
@@ -1415,22 +1496,42 @@ export const EmployeeRecapModal: React.FC<EmployeeRecapModalProps> = ({
                               </div>
                             </div>
 
-                            {act.totalAmount > 0 && (
-                              <div className="text-right shrink-0">
-                                <div className="font-mono text-xs sm:text-sm font-extrabold text-slate-950 tabular-nums">
-                                  {formatRupiah(act.totalAmount)}
-                                </div>
-                                {(act.totalQty > 0 || act.totalWeightKg > 0) && (
-                                  <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                                    {act.totalQty} pack · {formatWeightKg(act.totalWeightKg)}
+                            <div className="flex flex-col items-end gap-1 shrink-0">
+                              {act.totalAmount > 0 && (
+                                <div className="text-right">
+                                  <div className="font-mono text-xs sm:text-sm font-extrabold text-slate-950 tabular-nums">
+                                    {formatRupiah(act.totalAmount)}
                                   </div>
-                                )}
-                              </div>
-                            )}
+                                  {(act.totalQty > 0 || act.totalWeightKg > 0) && (
+                                    <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                      {act.totalQty} pack · {formatWeightKg(act.totalWeightKg)}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {hasItems && (
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[11px] font-bold whitespace-nowrap transition ${
+                                    isExpanded ? 'text-orange-700' : 'text-slate-600'
+                                  }`}
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                                  )}
+                                  <span>
+                                    {isExpanded
+                                      ? `Tutup Rincian (${act.items.length} produk)`
+                                      : `Lihat Rincian (${act.items.length} produk)`}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
                           </div>
 
-                          {/* Itemized Products */}
-                          {act.items.length > 0 && (
+                          {/* Itemized Products (Hidden by default, expands on click) */}
+                          {hasItems && isExpanded && (
                             <div className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50/70">
                               <table className="w-full text-left text-[11px]">
                                 <thead>
