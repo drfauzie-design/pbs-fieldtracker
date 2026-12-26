@@ -11,6 +11,7 @@
   html {
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
   }
 
   html.dark {
@@ -20,6 +21,7 @@
   body {
     background-color: #f8fafc;
     color: #0f172a;
+    overscroll-behavior-y: contain;
     transition: background-color 0.15s ease, color 0.15s ease;
   }
 

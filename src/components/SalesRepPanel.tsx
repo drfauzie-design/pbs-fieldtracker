@@ -42,6 +42,7 @@ import {
 import { apiFetch } from '../utils/api';
 import { shouldTreatAsOfflineError } from '../utils/apiError';
 import {
+  buildCustomerNameAreaSubKey,
   calculatePoLineItemWeightGrams,
   formatDateID,
   formatLineItemQtyText,
@@ -53,6 +54,7 @@ import {
   getTodayDateKeyJakarta,
   gramsToKg,
   gramsToTons,
+  normalizeCustomerPhoneComparable,
   resolveProductGramasiGrams,
 } from '../utils/format';
 import { CompressedPhotoResult, countTodayUploadedPhotos } from '../utils/watermark';
@@ -201,6 +203,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [qcSubAreaId, setQcSubAreaId] = useState('');
   const [qcOutletType, setQcOutletType] = useState('');
   const [qcSaving, setQcSaving] = useState(false);
+  const qcSavingRef = useRef(false);
   const [qcError, setQcError] = useState<string | null>(null);
 
   // Load Master Customer / Toko + cakupan Area & Sub Area sesuai hirarki role
@@ -422,6 +425,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
 
   const handleQuickCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (qcSavingRef.current) return;
     setQcError(null);
     if (!isOnline) {
       setQcError(
@@ -444,6 +448,50 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       return;
     }
 
+    const cleanCode = qcCode.trim().toUpperCase();
+    const targetAreaId = qcAreaId ? Number(qcAreaId) : null;
+    const targetSubAreaId = qcAreaId && qcSubAreaId ? Number(qcSubAreaId) : null;
+    if (cleanCode) {
+      const dupCode = poCustomers.find(
+        (c) => String(c.code || '').trim().toUpperCase() === cleanCode
+      );
+      if (dupCode) {
+        setQcError(
+          `Kode customer "${cleanCode}" sudah digunakan oleh "${dupCode.name}".`
+        );
+        return;
+      }
+    }
+    const targetNasKey = buildCustomerNameAreaSubKey(
+      cleanName,
+      targetAreaId,
+      targetSubAreaId
+    );
+    const dupByNas = poCustomers.find(
+      (c) => buildCustomerNameAreaSubKey(c.name, c.areaId, c.subAreaId) === targetNasKey
+    );
+    if (dupByNas) {
+      const inactiveNote = dupByNas.isActive === false ? ' (Nonaktif)' : '';
+      setQcError(
+        `Customer "${dupByNas.name}" pada area & sub-area yang sama sudah terdaftar dengan kode ${dupByNas.code}${inactiveNote}.`
+      );
+      return;
+    }
+    const targetPhoneKey = normalizeCustomerPhoneComparable(phoneCheck.normalized);
+    if (targetPhoneKey) {
+      const dupByPhone = poCustomers.find(
+        (c) => normalizeCustomerPhoneComparable(c.phone) === targetPhoneKey
+      );
+      if (dupByPhone) {
+        const inactiveNote = dupByPhone.isActive === false ? ' (Nonaktif)' : '';
+        setQcError(
+          `Nomor HP "${phoneCheck.normalized}" sudah terdaftar pada customer "${dupByPhone.name}" dengan kode ${dupByPhone.code}${inactiveNote}.`
+        );
+        return;
+      }
+    }
+
+    qcSavingRef.current = true;
     setQcSaving(true);
     try {
       const areaObj = scopedAreas.find((a) => String(a.id) === qcAreaId) || null;
@@ -451,12 +499,12 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       const res = await apiFetch<{ customer: Customer }>('/api/customers', {
         method: 'POST',
         body: JSON.stringify({
-          code: qcCode.trim() ? qcCode.trim().toUpperCase() : undefined,
+          code: cleanCode || undefined,
           name: cleanName,
           phone: phoneCheck.normalized,
           address: qcAddress.trim(),
-          areaId: qcAreaId ? Number(qcAreaId) : null,
-          subAreaId: qcAreaId && qcSubAreaId ? Number(qcSubAreaId) : null,
+          areaId: targetAreaId,
+          subAreaId: targetSubAreaId,
           outletType: qcOutletType.trim(),
         }),
       });
@@ -499,6 +547,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     } catch (err: any) {
       setQcError(err?.message || 'Gagal mendaftarkan customer baru.');
     } finally {
+      qcSavingRef.current = false;
       setQcSaving(false);
     }
   };
@@ -2637,8 +2686,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               </div>
               <button
                 type="button"
+                disabled={qcSaving}
                 onClick={() => setQuickCustModalOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -2770,8 +2820,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               <div className="flex items-center gap-2.5 border-t border-slate-200 px-5 py-4 bg-slate-50 shrink-0">
                 <button
                   type="button"
+                  disabled={qcSaving}
                   onClick={() => setQuickCustModalOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Batal
                 </button>

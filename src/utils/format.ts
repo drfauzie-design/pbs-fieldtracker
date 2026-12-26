@@ -419,3 +419,97 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+export function normalizeCustomerNameKey(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+export function normalizeCustomerPhoneComparable(value: unknown): string {
+  let digits = String(value ?? '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('62') && digits.length >= 10) {
+    digits = `0${digits.slice(2)}`;
+  } else if (digits.startsWith('8') && digits.length >= 8) {
+    digits = `0${digits}`;
+  }
+  return digits;
+}
+
+export function buildCustomerNameAreaSubKey(
+  name: unknown,
+  areaId: number | string | null | undefined,
+  subAreaId: number | string | null | undefined
+): string {
+  const n = normalizeCustomerNameKey(name);
+  if (!n) return '';
+  const a = Number(areaId) || 0;
+  const sa = Number(subAreaId) || 0;
+  return `${n}|${a}|${sa}`;
+}
+
+export function buildCustomerNameAreaKey(
+  name: unknown,
+  areaId: number | string | null | undefined
+): string {
+  const n = normalizeCustomerNameKey(name);
+  if (!n) return '';
+  const a = Number(areaId) || 0;
+  return `${n}|${a}`;
+}
+
+export interface AttendanceVisitCountItem {
+  recordType?: string | null;
+  record_type?: string | null;
+  userId?: number | string | null;
+  user_id?: number | string | null;
+  dateKey?: string | null;
+  date_key?: string | null;
+}
+
+/**
+ * Menghitung jumlah kunjungan logis untuk 1 orang pada 1 hari/sesi:
+ * pasangan Check-In dan Check-Out dihitung sebagai 1 kunjungan (bukan 2),
+ * sedangkan catatan visit lapangan terpisah tetap dihitung masing-masing 1.
+ */
+export function countLogicalAttendanceVisits(items: AttendanceVisitCountItem[]): number {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  let checkInCount = 0;
+  let checkOutCount = 0;
+  let otherCount = 0;
+  for (const it of items) {
+    const rt = String(it?.recordType ?? it?.record_type ?? '').trim().toLowerCase();
+    if (rt === 'check_in') {
+      checkInCount += 1;
+    } else if (rt === 'check_out') {
+      checkOutCount += 1;
+    } else {
+      otherCount += 1;
+    }
+  }
+  return Math.max(checkInCount, checkOutCount) + otherCount;
+}
+
+/**
+ * Menghitung total kunjungan logis lintas banyak hari/karyawan dengan
+ * mengelompokkan berdasarkan kombinasi (userId + dateKey) terlebih dahulu.
+ */
+export function countGroupedLogicalAttendanceVisits(items: AttendanceVisitCountItem[]): number {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const groups = new Map<string, AttendanceVisitCountItem[]>();
+  for (const it of items) {
+    const uid = String(it?.userId ?? it?.user_id ?? '0');
+    const dk = String(it?.dateKey ?? it?.date_key ?? '').trim();
+    const key = `${uid}::${dk}`;
+    const list = groups.get(key) || [];
+    list.push(it);
+    groups.set(key, list);
+  }
+  let total = 0;
+  groups.forEach((list) => {
+    total += countLogicalAttendanceVisits(list);
+  });
+  return total;
+}
+

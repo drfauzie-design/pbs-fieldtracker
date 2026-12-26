@@ -15,6 +15,11 @@ import {
   gramsToTons,
 } from './supabaseHelpers';
 import { AbsenceApprovalStatus, getRoleRank, requiresAbsenceApproval } from '../types';
+import {
+  buildCustomerNameAreaSubKey,
+  countGroupedLogicalAttendanceVisits,
+  normalizeCustomerPhoneComparable,
+} from '../utils/format';
 import { buildWhatsAppMonitoringReportText } from '../utils/whatsappReport';
 import {
   handleFieldModulesRoute,
@@ -467,7 +472,14 @@ async function verifySessionUser(token: string | null) {
   if (!token) return null;
   const supabase = getSupabaseClient();
   const { data, error } = await supabase.rpc('app_verify_session', { p_token: token });
-  if (error || !data) return null;
+  if (error) {
+    // Jangan anggap error jaringan/timeout/5xx saat layar HP bangun sebagai sesi kedaluwarsa (401)
+    if (isNetworkOrTimeoutError(error) || toSupabaseHttpStatus(error, 0) >= 500) {
+      throw error;
+    }
+    return null;
+  }
+  if (!data) return null;
   const overrides = await loadUserRoleOverrides(supabase);
   return applyRoleOverrideToUserObj(data as any, overrides);
 }
@@ -1978,19 +1990,55 @@ function buildAreaAndStoreSummary(params: {
     }
   };
 
+  // Pair Check-In & Check-Out for the same (store, user, date) as 1 logical visit instead of 2
+  const storeCheckInOutMap = new Map<string, { inCount: number; outCount: number }>();
   for (const v of attendanceVisits) {
     const uid = Number(v.userId ?? v.user_id ?? 0);
-    const u = userById.get(uid);
+    const dk = String(v.dateKey ?? v.date_key ?? '').trim();
+    const rt = String(v.recordType ?? v.record_type ?? '').trim().toLowerCase();
     const entry = ensureStore({
       rawName: v.clientName ?? v.client_name,
-      areaId: v.areaId ?? v.area_id ?? u?.areaId,
-      areaName: v.areaName ?? v.area_name ?? u?.areaName,
-      subAreaId: v.subAreaId ?? v.sub_area_id ?? u?.subAreaId,
-      subAreaName: v.subAreaName ?? v.sub_area_name ?? u?.subAreaName,
+      areaId: v.areaId ?? v.area_id ?? userById.get(uid)?.areaId,
+      areaName: v.areaName ?? v.area_name ?? userById.get(uid)?.areaName,
+      subAreaId: v.subAreaId ?? v.sub_area_id ?? userById.get(uid)?.subAreaId,
+      subAreaName: v.subAreaName ?? v.sub_area_name ?? userById.get(uid)?.subAreaName,
     });
     if (!entry) continue;
-    entry.attendanceVisitCount += 1;
-    touchStoreVisit(entry, uid, v.capturedAt ?? v.captured_at, v.dateKey ?? v.date_key);
+
+    if (rt === 'check_in' || rt === 'check_out') {
+      const pairKey = `${entry.storeKey}::${uid}::${dk}`;
+      const prev = storeCheckInOutMap.get(pairKey) || { inCount: 0, outCount: 0 };
+      const prevLogical = Math.max(prev.inCount, prev.outCount);
+      if (rt === 'check_in') prev.inCount += 1;
+      else prev.outCount += 1;
+      const nextLogical = Math.max(prev.inCount, prev.outCount);
+      storeCheckInOutMap.set(pairKey, prev);
+
+      const delta = nextLogical - prevLogical;
+      if (delta > 0) {
+        entry.attendanceVisitCount += delta;
+        entry.visitCount += delta;
+      }
+      const iso = v.capturedAt ?? v.captured_at;
+      if (iso && (!entry.lastVisitAt || iso > entry.lastVisitAt)) {
+        entry.lastVisitAt = iso;
+        if (dk) entry.lastVisitDateKey = dk;
+      } else if (dk && (!entry.lastVisitDateKey || dk > entry.lastVisitDateKey)) {
+        entry.lastVisitDateKey = dk;
+      }
+      const u = userById.get(uid);
+      if (u && !entry.handledByMap.has(uid)) {
+        entry.handledByMap.set(uid, {
+          userId: u.id,
+          fullName: u.fullName,
+          userRole: u.role as any,
+          employeeCategory: u.employeeCategory as any,
+        });
+      }
+    } else {
+      entry.attendanceVisitCount += 1;
+      touchStoreVisit(entry, uid, v.capturedAt ?? v.captured_at, dk);
+    }
   }
 
   for (const d of dailyReports) {
@@ -6509,16 +6557,47 @@ export async function handleSupabaseApiRequest<T>(
     }
 
     const cleanCode = String(code || '').trim().toUpperCase();
+    const { data: allCustForDupCheck } = await supabase
+      .from('customers')
+      .select('id, code, name, phone, area_id, sub_area_id, is_active');
+    const existingCustomersList = allCustForDupCheck || [];
     if (cleanCode) {
-      const { data: existingByCode } = await supabase
-        .from('customers')
-        .select('id, name')
-        .ilike('code', cleanCode)
-        .maybeSingle();
+      const existingByCode = existingCustomersList.find(
+        (c: any) => String(c.code || '').trim().toUpperCase() === cleanCode
+      );
       if (existingByCode) {
         throw new ApiError(
           `Kode customer "${cleanCode}" sudah digunakan oleh "${existingByCode.name}".`,
-          400
+          409
+        );
+      }
+    }
+    const targetNameAreaSubKey = buildCustomerNameAreaSubKey(
+      cleanName,
+      resolvedAreaId,
+      resolvedSubAreaId
+    );
+    const dupByNameAreaSub = existingCustomersList.find(
+      (c: any) =>
+        buildCustomerNameAreaSubKey(c.name, c.area_id, c.sub_area_id) === targetNameAreaSubKey
+    );
+    if (dupByNameAreaSub) {
+      const statusSuffix = dupByNameAreaSub.is_active === false ? ' (Nonaktif)' : '';
+      throw new ApiError(
+        `Customer "${dupByNameAreaSub.name}" pada area & sub-area yang sama sudah terdaftar dengan kode ${dupByNameAreaSub.code}${statusSuffix}.`,
+        409
+      );
+    }
+    const targetPhoneKey = normalizeCustomerPhoneComparable(rawPhone);
+    if (targetPhoneKey) {
+      const dupByPhone = existingCustomersList.find(
+        (c: any) => normalizeCustomerPhoneComparable(c.phone) === targetPhoneKey
+      );
+      if (dupByPhone) {
+        const statusSuffix = dupByPhone.is_active === false ? ' (Nonaktif)' : '';
+        throw new ApiError(
+          `Nomor HP "${rawPhone}" sudah terdaftar pada customer "${dupByPhone.name}" dengan kode ${dupByPhone.code}${statusSuffix}.`,
+          409
         );
       }
     }
@@ -6597,6 +6676,18 @@ export async function handleSupabaseApiRequest<T>(
     const existingCodeSet = new Set<string>(
       existingList.map((c: any) => String(c.code || '').trim().toUpperCase()).filter(Boolean)
     );
+    const existingByNameAreaSub = new Map<string, any>();
+    const existingByPhone = new Map<string, any>();
+    for (const c of existingList) {
+      const nasKey = buildCustomerNameAreaSubKey(c.name, c.area_id, c.sub_area_id);
+      if (nasKey && (!existingByNameAreaSub.has(nasKey) || c.is_active !== false)) {
+        existingByNameAreaSub.set(nasKey, c);
+      }
+      const pKey = normalizeCustomerPhoneComparable(c.phone);
+      if (pKey && (!existingByPhone.has(pKey) || c.is_active !== false)) {
+        existingByPhone.set(pKey, c);
+      }
+    }
 
     let createdCount = 0;
     let updatedCount = 0;
@@ -6661,6 +6752,9 @@ export async function handleSupabaseApiRequest<T>(
             : null,
       };
 
+      const rowNameAreaSubKey = buildCustomerNameAreaSubKey(cleanName, areaIdVal, subAreaIdVal);
+      const rowPhoneKey = normalizeCustomerPhoneComparable(rawPhone);
+
       if (mode === 'update' && r.existingCustomerId) {
         const targetId = Number(r.existingCustomerId);
         const existingRow = existingById.get(targetId);
@@ -6671,6 +6765,26 @@ export async function handleSupabaseApiRequest<T>(
         if (isRestrictedMgmt && !scope.isCustomerInScope(existingRow)) {
           failedRows.push({ rowNumber: rowNum, name: cleanName, reason: 'Customer target berada di luar cakupan hirarki Anda.' });
           continue;
+        }
+        const dupNasOther = existingByNameAreaSub.get(rowNameAreaSubKey);
+        if (dupNasOther && Number(dupNasOther.id) !== targetId) {
+          failedRows.push({
+            rowNumber: rowNum,
+            name: cleanName,
+            reason: `Duplikat nama pada area & sub-area yang sama dengan kode ${dupNasOther.code} ("${dupNasOther.name}").`,
+          });
+          continue;
+        }
+        if (rowPhoneKey) {
+          const dupPhoneOther = existingByPhone.get(rowPhoneKey);
+          if (dupPhoneOther && Number(dupPhoneOther.id) !== targetId) {
+            failedRows.push({
+              rowNumber: rowNum,
+              name: cleanName,
+              reason: `Duplikat nomor HP "${rawPhone}" dengan customer kode ${dupPhoneOther.code} ("${dupPhoneOther.name}").`,
+            });
+            continue;
+          }
         }
         const updatePayload: any = {
           name: cleanName,
@@ -6697,6 +6811,27 @@ export async function handleSupabaseApiRequest<T>(
           failedRows.push({ rowNumber: rowNum, name: cleanName, reason: updErr.message || 'Gagal update customer.' });
           continue;
         }
+        const prevNasKey = buildCustomerNameAreaSubKey(
+          existingRow.name,
+          existingRow.area_id,
+          existingRow.sub_area_id
+        );
+        if (prevNasKey && Number(existingByNameAreaSub.get(prevNasKey)?.id) === targetId) {
+          existingByNameAreaSub.delete(prevNasKey);
+        }
+        const prevPhoneKey = normalizeCustomerPhoneComparable(existingRow.phone);
+        if (prevPhoneKey && Number(existingByPhone.get(prevPhoneKey)?.id) === targetId) {
+          existingByPhone.delete(prevPhoneKey);
+        }
+        const updatedRecord = {
+          ...existingRow,
+          ...updatePayload,
+          id: targetId,
+          code: updatePayload.code || existingRow.code,
+        };
+        existingById.set(targetId, updatedRecord);
+        if (rowNameAreaSubKey) existingByNameAreaSub.set(rowNameAreaSubKey, updatedRecord);
+        if (rowPhoneKey) existingByPhone.set(rowPhoneKey, updatedRecord);
         extraMetaUpdates[String(targetId)] = extraMeta;
         updatedCount += 1;
       } else {
@@ -6705,6 +6840,28 @@ export async function handleSupabaseApiRequest<T>(
           failedRows.push({ rowNumber: rowNum, name: cleanName, reason: `Kode "${cleanCode}" sudah terdaftar.` });
           continue;
         }
+        const dupNas = rowNameAreaSubKey ? existingByNameAreaSub.get(rowNameAreaSubKey) : null;
+        if (dupNas) {
+          const statusSuffix = dupNas.is_active === false ? ' (Nonaktif)' : '';
+          failedRows.push({
+            rowNumber: rowNum,
+            name: cleanName,
+            reason: `Duplikat nama pada area & sub-area yang sama dengan kode ${dupNas.code}${statusSuffix}.`,
+          });
+          continue;
+        }
+        if (rowPhoneKey) {
+          const dupPhone = existingByPhone.get(rowPhoneKey);
+          if (dupPhone) {
+            const statusSuffix = dupPhone.is_active === false ? ' (Nonaktif)' : '';
+            failedRows.push({
+              rowNumber: rowNum,
+              name: cleanName,
+              reason: `Duplikat nomor HP "${rawPhone}" dengan customer kode ${dupPhone.code} ("${dupPhone.name}")${statusSuffix}.`,
+            });
+            continue;
+          }
+        }
         if (!cleanCode) {
           let seq = 1;
           do {
@@ -6712,7 +6869,6 @@ export async function handleSupabaseApiRequest<T>(
             seq += 1;
           } while (existingCodeSet.has(cleanCode));
         }
-        existingCodeSet.add(cleanCode);
 
         const { data: inserted, error: insErr } = await supabase
           .from('customers')
@@ -6725,12 +6881,16 @@ export async function handleSupabaseApiRequest<T>(
             sub_area_id: subAreaIdVal,
             is_active: r.isActive !== undefined ? Boolean(r.isActive) : true,
           })
-          .select('id')
+          .select('id, code, name, phone, area_id, sub_area_id, is_active')
           .single();
         if (insErr || !inserted) {
           failedRows.push({ rowNumber: rowNum, name: cleanName, reason: insErr?.message || 'Gagal menyimpan customer baru.' });
           continue;
         }
+        existingCodeSet.add(cleanCode);
+        existingById.set(Number(inserted.id), inserted);
+        if (rowNameAreaSubKey) existingByNameAreaSub.set(rowNameAreaSubKey, inserted);
+        if (rowPhoneKey) existingByPhone.set(rowPhoneKey, inserted);
         extraMetaUpdates[String(inserted.id)] = extraMeta;
         createdCount += 1;
       }
@@ -6806,31 +6966,73 @@ export async function handleSupabaseApiRequest<T>(
       }
     }
 
+    const effectiveNextName = name !== undefined ? String(name).trim() : String(existingCust.name || '').trim();
+    if (!effectiveNextName) throw new ApiError('Nama customer / toko wajib diisi.', 400);
+    const effectiveNextPhone = phone !== undefined ? String(phone || '').trim() : String(existingCust.phone || '').trim();
+    if (phone !== undefined && effectiveNextPhone) {
+      const digits = effectiveNextPhone.replace(/\D/g, '');
+      if (/[^0-9+\-\s().]/.test(effectiveNextPhone) || digits.length < 8 || digits.length > 15) {
+        throw new ApiError('Format nomor HP tidak valid (8–15 digit angka).', 400);
+      }
+    }
+    const effectiveNextAreaId =
+      areaId !== undefined ? (areaId ? Number(areaId) : null) : existingCust.area_id;
+    const effectiveNextSubAreaId =
+      subAreaId !== undefined ? (subAreaId ? Number(subAreaId) : null) : existingCust.sub_area_id;
+
+    const { data: otherCustomers } = await supabase
+      .from('customers')
+      .select('id, code, name, phone, area_id, sub_area_id, is_active')
+      .neq('id', custId);
+    const otherList = otherCustomers || [];
+
+    const nextNasKey = buildCustomerNameAreaSubKey(
+      effectiveNextName,
+      effectiveNextAreaId,
+      effectiveNextSubAreaId
+    );
+    const dupByNameAreaSub = otherList.find(
+      (c: any) => buildCustomerNameAreaSubKey(c.name, c.area_id, c.sub_area_id) === nextNasKey
+    );
+    if (dupByNameAreaSub) {
+      const statusSuffix = dupByNameAreaSub.is_active === false ? ' (Nonaktif)' : '';
+      throw new ApiError(
+        `Customer "${dupByNameAreaSub.name}" pada area & sub-area yang sama sudah terdaftar dengan kode ${dupByNameAreaSub.code}${statusSuffix}.`,
+        409
+      );
+    }
+    const nextPhoneKey = normalizeCustomerPhoneComparable(effectiveNextPhone);
+    if (nextPhoneKey) {
+      const dupByPhone = otherList.find(
+        (c: any) => normalizeCustomerPhoneComparable(c.phone) === nextPhoneKey
+      );
+      if (dupByPhone) {
+        const statusSuffix = dupByPhone.is_active === false ? ' (Nonaktif)' : '';
+        throw new ApiError(
+          `Nomor HP "${effectiveNextPhone}" sudah terdaftar pada customer "${dupByPhone.name}" dengan kode ${dupByPhone.code}${statusSuffix}.`,
+          409
+        );
+      }
+    }
+
     const updatePayload: any = {};
     if (code !== undefined) {
       const cleanCode = String(code).trim().toUpperCase();
       if (cleanCode && cleanCode !== String(existingCust.code || '').trim().toUpperCase()) {
-        const { data: dupCode } = await supabase
-          .from('customers')
-          .select('id, name')
-          .ilike('code', cleanCode)
-          .neq('id', custId)
-          .maybeSingle();
+        const dupCode = otherList.find(
+          (c: any) => String(c.code || '').trim().toUpperCase() === cleanCode
+        );
         if (dupCode) {
-          throw new ApiError(`Kode customer "${cleanCode}" sudah digunakan oleh "${dupCode.name}".`, 400);
+          throw new ApiError(`Kode customer "${cleanCode}" sudah digunakan oleh "${dupCode.name}".`, 409);
         }
       }
       updatePayload.code = cleanCode || existingCust.code;
     }
-    if (name !== undefined) {
-      const cleanName = String(name).trim();
-      if (!cleanName) throw new ApiError('Nama customer / toko wajib diisi.', 400);
-      updatePayload.name = cleanName;
-    }
-    if (phone !== undefined) updatePayload.phone = String(phone || '').trim();
+    if (name !== undefined) updatePayload.name = effectiveNextName;
+    if (phone !== undefined) updatePayload.phone = effectiveNextPhone;
     if (address !== undefined) updatePayload.address = String(address || '').trim();
-    if (areaId !== undefined) updatePayload.area_id = areaId ? Number(areaId) : null;
-    if (subAreaId !== undefined) updatePayload.sub_area_id = subAreaId ? Number(subAreaId) : null;
+    if (areaId !== undefined) updatePayload.area_id = effectiveNextAreaId;
+    if (subAreaId !== undefined) updatePayload.sub_area_id = effectiveNextSubAreaId;
     if (isActive !== undefined) updatePayload.is_active = Boolean(isActive);
 
     const { data, error } = await supabase
@@ -6867,6 +7069,74 @@ export async function handleSupabaseApiRequest<T>(
     const extraMetaMap = await loadCustomerExtraMetaMap(supabase);
     dispatchMonitoringUpdated('customers');
     return { customer: mapCustomerRow(data, extraMetaMap) } as T;
+  }
+
+  if (pathname.startsWith('/api/customers/') && method === 'DELETE') {
+    const user = await verifySessionUser(authToken);
+    if (!user) throw new ApiError('Unauthorized', 401);
+    if (getRoleRank(user.role) < 6) {
+      throw new ApiError('Hanya Super Admin / HRD yang dapat menghapus permanen data customer.', 403);
+    }
+    const custId = Number(pathname.split('/').pop());
+    if (!Number.isFinite(custId) || custId <= 0) {
+      throw new ApiError('ID customer tidak valid.', 400);
+    }
+
+    const { data: existingCust, error: existErr } = await supabase
+      .from('customers')
+      .select('id, code, name')
+      .eq('id', custId)
+      .maybeSingle();
+    if (existErr || !existingCust) {
+      throw new ApiError('Data customer tidak ditemukan.', 404);
+    }
+
+    const [invRes, salesRes, collRes] = await Promise.all([
+      supabase.from('invoices').select('id', { count: 'exact', head: true }).eq('customer_id', custId),
+      supabase.from('sales_rep_reports').select('id', { count: 'exact', head: true }).eq('customer_id', custId),
+      supabase.from('collection_reports').select('id', { count: 'exact', head: true }).eq('customer_id', custId),
+    ]);
+    if (invRes.error || salesRes.error || collRes.error) {
+      throw new ApiError(
+        'Gagal memeriksa keterkaitan data transaksi customer. Penghapusan dibatalkan demi keamanan data.',
+        500
+      );
+    }
+
+    const invCount = invRes.count ?? 0;
+    const salesCount = salesRes.count ?? 0;
+    const collCount = collRes.count ?? 0;
+    if (invCount > 0 || salesCount > 0 || collCount > 0) {
+      const parts: string[] = [];
+      if (invCount > 0) parts.push(`${invCount} faktur`);
+      if (salesCount > 0) parts.push(`${salesCount} laporan PO/Penawaran/NOO`);
+      if (collCount > 0) parts.push(`${collCount} laporan penagihan`);
+      throw new ApiError(
+        `Customer "${existingCust.name}" [${existingCust.code}] tidak dapat dihapus permanen karena masih memiliki ${parts.join(', ')}. Silakan nonaktifkan customer ini saja agar riwayat transaksi tetap aman.`,
+        409
+      );
+    }
+
+    const { error: delErr } = await supabase.from('customers').delete().eq('id', custId);
+    if (delErr) {
+      throw new ApiError(delErr.message || 'Gagal menghapus data customer.', 400);
+    }
+
+    try {
+      const extraMetaMap = await loadCustomerExtraMetaMap(supabase);
+      if (extraMetaMap && Object.prototype.hasOwnProperty.call(extraMetaMap, String(custId))) {
+        delete extraMetaMap[String(custId)];
+        await supabase.from('app_settings').upsert({
+          key: CUSTOMER_EXTRA_META_SETTINGS_KEY,
+          value: JSON.stringify(extraMetaMap),
+        });
+      }
+    } catch {
+      // Non-fatal metadata cleanup
+    }
+
+    dispatchMonitoringUpdated('customers');
+    return { deleted: true, id: custId } as T;
   }
 
   // 13. PRODUCTS PUT
@@ -10587,11 +10857,12 @@ export async function handleSupabaseApiRequest<T>(
       };
       entry.hasAnyVisit = true;
       const cap = v.captured_at ? String(v.captured_at) : null;
-      if (v.record_type === 'check_in') {
+      const rt = String(v.record_type || '').trim().toLowerCase();
+      if (rt === 'check_in') {
         if (cap && (!entry.checkInTime || cap < entry.checkInTime)) {
           entry.checkInTime = cap;
         }
-      } else if (v.record_type === 'check_out') {
+      } else if (rt === 'check_out') {
         if (cap && (!entry.checkOutTime || cap > entry.checkOutTime)) {
           entry.checkOutTime = cap;
         }
@@ -12591,14 +12862,15 @@ export async function handleSupabaseApiRequest<T>(
     let totalCollectedAmount = 0;
     let totalRemainingAmount = 0;
 
-    // 1. Attendance / Visits
+    // 1. Attendance / Visits (pair Check-In & Check-Out per user/day as 1 logical visit)
+    const matchedStoreAttendance: any[] = [];
     for (const v of attRes.data || []) {
       const uid = Number(v.user_id);
       if (!allowedGeneralUserIds.has(uid)) continue;
       if (!matchStore(v.client_name, null)) continue;
       const u = userById.get(uid);
       trackHandler(uid);
-      totalVisits += 1;
+      matchedStoreAttendance.push(v);
       const pUrl = v.photo_url || (v.photo_filename ? resolveStorageUrl(v.photo_filename) : '');
       if (pUrl) addPhoto(pUrl, `Kunjungan · ${u?.full_name || ''}`, v.captured_at);
       if (fallbackLat === null && v.lat) {
@@ -12633,6 +12905,7 @@ export async function handleSupabaseApiRequest<T>(
         items: [],
       });
     }
+    totalVisits += countGroupedLogicalAttendanceVisits(matchedStoreAttendance);
 
     // 2. Sales Rep Reports (PO, Penawaran, NOO)
     for (const sr of srRes.data || []) {
@@ -13238,8 +13511,9 @@ export async function handleSupabaseApiRequest<T>(
     let daysIzin = 0;
     let daysCuti = 0;
 
-    for (const v of attRes.data || []) {
-      attendanceVisitsCount += 1;
+    const attRowsForEmp = attRes.data || [];
+    attendanceVisitsCount = countGroupedLogicalAttendanceVisits(attRowsForEmp);
+    for (const v of attRowsForEmp) {
       if (v.date_key) hadirDates.add(v.date_key);
       const pUrl = v.photo_url || (v.photo_filename ? resolveStorageUrl(v.photo_filename) : '');
       activities.push({

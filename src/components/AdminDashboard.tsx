@@ -100,7 +100,10 @@ import { useOfflineQueue } from '../hooks/useOfflineQueue';
 import { compressImageFileClientSide } from '../utils/watermark';
 import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
 import {
+  buildCustomerNameAreaKey,
+  buildCustomerNameAreaSubKey,
   calculatePoLineItemWeightGrams,
+  countLogicalAttendanceVisits,
   detectQuickPeriodMode,
   formatDateID,
   formatDateTimeWIB,
@@ -116,6 +119,7 @@ import {
   getTodayDateKeyJakarta,
   gramsToKg,
   gramsToTons,
+  normalizeCustomerPhoneComparable,
   parseGramasiGrams,
   phoneToDummyEmailClient,
   resolveProductGramasiGrams,
@@ -543,6 +547,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [cCreditLimit, setCCreditLimit] = useState('');
   const [cActive, setCActive] = useState(true);
   const [savingCustomer, setSavingCustomer] = useState(false);
+  const savingCustomerRef = useRef(false);
+  const [customerModalError, setCustomerModalError] = useState<string | null>(null);
+  const [confirmDeleteCustomer, setConfirmDeleteCustomer] = useState<Customer | null>(null);
+  const [deletingCustomer, setDeletingCustomer] = useState(false);
+  const deletingCustomerRef = useRef(false);
+  const [deleteCustomerError, setDeleteCustomerError] = useState<string | null>(null);
+  const [deleteCustomerNeedsDeactivate, setDeleteCustomerNeedsDeactivate] = useState(false);
 
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
@@ -1010,6 +1021,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [customers, isSuperAdmin, effectiveAreas, customerTableAreaFilter, customerTableSearch]);
 
+  const duplicateCustomerInfoMap = useMemo(() => {
+    const byNameArea = new Map<string, Customer[]>();
+    const byPhone = new Map<string, Customer[]>();
+    for (const c of customers) {
+      if (!c.isActive) continue;
+      const naKey = buildCustomerNameAreaKey(c.name, c.areaId);
+      if (naKey) {
+        const list = byNameArea.get(naKey) || [];
+        list.push(c);
+        byNameArea.set(naKey, list);
+      }
+      const pKey = normalizeCustomerPhoneComparable(c.phone);
+      if (pKey) {
+        const list = byPhone.get(pKey) || [];
+        list.push(c);
+        byPhone.set(pKey, list);
+      }
+    }
+    const infoMap = new Map<number, { reasons: string[]; otherCodes: string[] }>();
+    const register = (group: Customer[], reason: string) => {
+      if (group.length < 2) return;
+      for (const item of group) {
+        const prev = infoMap.get(item.id) || { reasons: [], otherCodes: [] };
+        if (!prev.reasons.includes(reason)) prev.reasons.push(reason);
+        for (const other of group) {
+          if (other.id !== item.id && !prev.otherCodes.includes(other.code)) {
+            prev.otherCodes.push(other.code);
+          }
+        }
+        infoMap.set(item.id, prev);
+      }
+    };
+    byNameArea.forEach((group) => register(group, 'nama & area sama'));
+    byPhone.forEach((group) => register(group, 'nomor HP sama'));
+    return infoMap;
+  }, [customers]);
+
+  const duplicateVisibleCount = useMemo(() => {
+    let count = 0;
+    for (const c of filteredMasterCustomers) {
+      if (duplicateCustomerInfoMap.has(c.id)) count += 1;
+    }
+    return count;
+  }, [filteredMasterCustomers, duplicateCustomerInfoMap]);
+
   const filteredSubAreasForTab = useMemo(() => {
     if (!subAreaFilterParentId) return subAreas;
     return subAreas.filter((sa) => String(sa.areaId) === String(subAreaFilterParentId));
@@ -1318,6 +1374,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return {
         ...g,
         visits: sortedVisits,
+        visitCount: countLogicalAttendanceVisits(sortedVisits),
         firstPhotoUrl: firstPhotoVisit?.photoUrl || g.firstPhotoUrl,
         firstPhotoTitle: firstPhotoVisit ? `${g.userName} · ${firstDispLoc}` : g.firstPhotoTitle,
         firstPhotoSubtitle: firstPhotoVisit
@@ -1340,6 +1397,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       () => 0
     );
   }, [monitoring?.records, sortBy, empSortStatsMap]);
+
+  const totalLogicalAttendanceVisits = useMemo(
+    () => groupedAttendanceDays.reduce((sum, g) => sum + g.visitCount, 0),
+    [groupedAttendanceDays]
+  );
 
   useEffect(() => {
     setExpandedAttendanceDayKeys(new Set());
@@ -2277,9 +2339,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
     }
 
+    const attendanceSummaryLines: string[] = [];
+    if (groupedAttendanceDays.length > 0) {
+      attendanceSummaryLines.push('');
+      attendanceSummaryLines.push(
+        [
+          '=== RINGKASAN ABSENSI & KUNJUNGAN LAPANGAN (PER ORANG / HARI) ===',
+          `Periode: ${formatDateID(startDate)} s.d. ${formatDateID(endDate)}`,
+          `Total Kunjungan (In+Out = 1): ${totalLogicalAttendanceVisits}`,
+        ]
+          .map(csvEscape)
+          .join(',')
+      );
+      attendanceSummaryLines.push(
+        [
+          'No',
+          'Tanggal',
+          'Nama Karyawan',
+          'Peran / Jabatan',
+          'Leader / SPV',
+          'Area / Wilayah',
+          'Sub Area',
+          'Jam Check-In',
+          'Jam Check-Out',
+          'Status',
+          'Jumlah Kunjungan',
+        ]
+          .map(csvEscape)
+          .join(',')
+      );
+      groupedAttendanceDays.forEach((g, idx) => {
+        attendanceSummaryLines.push(
+          [
+            idx + 1,
+            formatDateID(g.dateKey),
+            g.userName,
+            g.employeeCategory || g.userRole,
+            g.leaderName || '-',
+            g.areaName || '-',
+            g.subAreaName || '-',
+            g.firstInTime ? formatTimeWIB(g.firstInTime) : '-',
+            g.lastOutTime ? formatTimeWIB(g.lastOutTime) : '-',
+            g.visitStatus,
+            g.visitCount,
+          ]
+            .map(csvEscape)
+            .join(',')
+        );
+      });
+    }
+
     const csvContent =
       '\uFEFF' +
-      [headers.map(csvEscape).join(','), ...rows, ...storeSectionLines].join('\r\n');
+      [
+        headers.map(csvEscape).join(','),
+        ...rows,
+        ...attendanceSummaryLines,
+        ...storeSectionLines,
+      ].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -3025,6 +3142,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCTerminDays('');
     setCCreditLimit('');
     setCActive(true);
+    setCustomerModalError(null);
     setCustomerModalOpen(true);
   };
 
@@ -3040,19 +3158,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCTerminDays(c.terminDays !== null && c.terminDays !== undefined ? String(c.terminDays) : '');
     setCCreditLimit(c.creditLimit !== null && c.creditLimit !== undefined ? String(c.creditLimit) : '');
     setCActive(c.isActive);
+    setCustomerModalError(null);
     setCustomerModalOpen(true);
   };
 
   const handleSaveCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resolvedAreaId = cAreaId ? Number(cAreaId) : null;
-    if (!isSuperAdmin && effectiveAreas.length > 0 && !resolvedAreaId) {
-      setFeedback({ type: 'err', text: 'Area / wilayah customer wajib dipilih sesuai cakupan Anda.' });
+    if (savingCustomerRef.current) return;
+    setCustomerModalError(null);
+    const cleanName = cName.trim();
+    if (!cleanName) {
+      setCustomerModalError('Nama Customer / Toko wajib diisi.');
       return;
     }
+    const rawPhone = cPhone.trim();
+    if (rawPhone) {
+      const digits = rawPhone.replace(/\D/g, '');
+      if (/[^0-9+\-\s().]/.test(rawPhone) || digits.length < 8 || digits.length > 15) {
+        setCustomerModalError('Format nomor HP tidak valid (8–15 digit angka).');
+        return;
+      }
+    }
+    const resolvedAreaId = cAreaId ? Number(cAreaId) : null;
+    if (!isSuperAdmin && effectiveAreas.length > 0 && !resolvedAreaId) {
+      setCustomerModalError('Area / wilayah customer wajib dipilih sesuai cakupan Anda.');
+      return;
+    }
+    const resolvedSubAreaId = resolvedAreaId && cSubAreaId ? Number(cSubAreaId) : null;
+    const cleanCode = cCode.trim().toUpperCase();
+    const excludeId = editingCustomer ? editingCustomer.id : null;
+
+    if (cleanCode) {
+      const dupCode = customers.find(
+        (c) => c.id !== excludeId && String(c.code || '').trim().toUpperCase() === cleanCode
+      );
+      if (dupCode) {
+        setCustomerModalError(
+          `Kode customer "${cleanCode}" sudah digunakan oleh "${dupCode.name}".`
+        );
+        return;
+      }
+    }
+    const targetNasKey = buildCustomerNameAreaSubKey(
+      cleanName,
+      resolvedAreaId,
+      resolvedSubAreaId
+    );
+    const dupByNas = customers.find(
+      (c) =>
+        c.id !== excludeId &&
+        buildCustomerNameAreaSubKey(c.name, c.areaId, c.subAreaId) === targetNasKey
+    );
+    if (dupByNas) {
+      const inactiveNote = dupByNas.isActive ? '' : ' (Nonaktif)';
+      setCustomerModalError(
+        `Customer "${dupByNas.name}" pada area & sub-area yang sama sudah terdaftar dengan kode ${dupByNas.code}${inactiveNote}.`
+      );
+      return;
+    }
+    const targetPhoneKey = normalizeCustomerPhoneComparable(rawPhone);
+    if (targetPhoneKey) {
+      const dupByPhone = customers.find(
+        (c) => c.id !== excludeId && normalizeCustomerPhoneComparable(c.phone) === targetPhoneKey
+      );
+      if (dupByPhone) {
+        const inactiveNote = dupByPhone.isActive ? '' : ' (Nonaktif)';
+        setCustomerModalError(
+          `Nomor HP "${rawPhone}" sudah terdaftar pada customer "${dupByPhone.name}" dengan kode ${dupByPhone.code}${inactiveNote}.`
+        );
+        return;
+      }
+    }
+
+    savingCustomerRef.current = true;
     setSavingCustomer(true);
     setFeedback(null);
-    const resolvedSubAreaId = resolvedAreaId && cSubAreaId ? Number(cSubAreaId) : null;
     const terminVal = cTerminDays.trim() !== '' ? Math.max(0, Math.round(Number(cTerminDays))) : null;
     const creditVal = cCreditLimit.trim() !== '' ? Math.max(0, Math.round(Number(cCreditLimit))) : null;
     try {
@@ -3060,10 +3240,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         await apiFetch(`/api/customers/${editingCustomer.id}`, {
           method: 'PUT',
           body: JSON.stringify({
-            code: cCode,
-            name: cName,
-            phone: cPhone,
-            address: cAddress,
+            code: cleanCode || undefined,
+            name: cleanName,
+            phone: rawPhone,
+            address: cAddress.trim(),
             areaId: resolvedAreaId,
             subAreaId: resolvedSubAreaId,
             outletType: cOutletType.trim(),
@@ -3072,15 +3252,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             isActive: cActive,
           }),
         });
-        setFeedback({ type: 'ok', text: `Data customer ${cName} diperbarui.` });
+        setFeedback({ type: 'ok', text: `Data customer ${cleanName} diperbarui.` });
       } else {
         await apiFetch('/api/customers', {
           method: 'POST',
           body: JSON.stringify({
-            code: cCode || undefined,
-            name: cName,
-            phone: cPhone,
-            address: cAddress,
+            code: cleanCode || undefined,
+            name: cleanName,
+            phone: rawPhone,
+            address: cAddress.trim(),
             areaId: resolvedAreaId,
             subAreaId: resolvedSubAreaId,
             outletType: cOutletType.trim(),
@@ -3088,15 +3268,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             creditLimit: creditVal,
           }),
         });
-        setFeedback({ type: 'ok', text: `Customer ${cName} berhasil ditambahkan.` });
+        setFeedback({ type: 'ok', text: `Customer ${cleanName} berhasil ditambahkan.` });
       }
       setCustomerModalOpen(false);
       await loadAdminMasterData();
       window.dispatchEvent(new CustomEvent('pbs-customers-updated'));
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err.message || 'Gagal menyimpan customer.' });
+      const msg = err?.message || 'Gagal menyimpan customer.';
+      setCustomerModalError(msg);
+      setFeedback({ type: 'err', text: msg });
     } finally {
+      savingCustomerRef.current = false;
       setSavingCustomer(false);
+    }
+  };
+
+  const openDeleteCustomerModal = (c: Customer) => {
+    setConfirmDeleteCustomer(c);
+    setDeleteCustomerError(null);
+    setDeleteCustomerNeedsDeactivate(false);
+  };
+
+  const handleConfirmDeleteCustomer = async () => {
+    if (!confirmDeleteCustomer || deletingCustomerRef.current) return;
+    deletingCustomerRef.current = true;
+    setDeletingCustomer(true);
+    setDeleteCustomerError(null);
+    setDeleteCustomerNeedsDeactivate(false);
+    try {
+      await apiFetch(`/api/customers/${confirmDeleteCustomer.id}`, {
+        method: 'DELETE',
+      });
+      setFeedback({
+        type: 'ok',
+        text: `Customer "${confirmDeleteCustomer.name}" [${confirmDeleteCustomer.code}] berhasil dihapus permanen.`,
+      });
+      setConfirmDeleteCustomer(null);
+      await loadAdminMasterData();
+      window.dispatchEvent(new CustomEvent('pbs-customers-updated'));
+    } catch (err: any) {
+      const msg = err?.message || 'Gagal menghapus data customer.';
+      setDeleteCustomerError(msg);
+      if (err?.status === 409) {
+        setDeleteCustomerNeedsDeactivate(true);
+      }
+    } finally {
+      deletingCustomerRef.current = false;
+      setDeletingCustomer(false);
+    }
+  };
+
+  const handleDeactivateCustomerFromModal = async () => {
+    if (!confirmDeleteCustomer || deletingCustomerRef.current) return;
+    deletingCustomerRef.current = true;
+    setDeletingCustomer(true);
+    setDeleteCustomerError(null);
+    try {
+      await apiFetch(`/api/customers/${confirmDeleteCustomer.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ isActive: false }),
+      });
+      setFeedback({
+        type: 'ok',
+        text: `Customer "${confirmDeleteCustomer.name}" [${confirmDeleteCustomer.code}] berhasil dinonaktifkan.`,
+      });
+      setConfirmDeleteCustomer(null);
+      setDeleteCustomerNeedsDeactivate(false);
+      await loadAdminMasterData();
+      window.dispatchEvent(new CustomEvent('pbs-customers-updated'));
+    } catch (err: any) {
+      setDeleteCustomerError(err?.message || 'Gagal menonaktifkan customer.');
+    } finally {
+      deletingCustomerRef.current = false;
+      setDeletingCustomer(false);
     }
   };
 
@@ -7631,7 +7875,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Monitoring Absensi &amp; Kunjungan Lapangan
                 </h2>
                 <span className="font-mono text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                  · {groupedAttendanceDays.length} orang/hari · {monitoring?.records?.length ?? 0} catatan
+                  · {groupedAttendanceDays.length} orang/hari · {totalLogicalAttendanceVisits} kunjungan
                 </span>
               </div>
               {groupedAttendanceDays.length > 0 && (
@@ -7781,7 +8025,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </span>
                               <span aria-hidden="true" className="text-slate-300">·</span>
                               <span className="font-sans font-bold text-orange-700 dark:text-amber-400">
-                                {group.visits.length} kunjungan
+                                {group.visitCount} kunjungan
                               </span>
                               {group.totalAttachments > 0 && (
                                 <>
@@ -8784,7 +9028,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
                   <tr>
-                    <th className="w-12 px-3 py-3 text-center">
+                    <th className="w-px whitespace-nowrap px-2.5 py-2.5 text-center">
                       <input
                         ref={selectAllProductsRef}
                         type="checkbox"
@@ -8796,15 +9040,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         className="h-4 w-4 cursor-pointer rounded border-slate-300 accent-orange-500 disabled:cursor-not-allowed disabled:opacity-40"
                       />
                     </th>
-                    <th className="px-4 py-3 font-bold">Kode / SKU</th>
-                    <th className="px-4 py-3 font-bold">Nama Produk</th>
-                    <th className="px-4 py-3 font-bold">Kategori</th>
-                    <th className="px-4 py-3 font-bold">Gramasi</th>
-                    <th className="px-4 py-3 font-bold">Satuan</th>
-                    <th className="px-4 py-3 font-bold">Isi / Ctn</th>
-                    <th className="px-4 py-3 font-bold text-right">Harga Satuan</th>
-                    <th className="px-4 py-3 font-bold">Status</th>
-                    <th className="px-4 py-3 font-bold text-right">Aksi</th>
+                    <th className="w-px whitespace-nowrap px-2.5 py-2.5 font-bold">Kode / SKU</th>
+                    <th className="min-w-[260px] sm:min-w-[300px] px-3 py-2.5 text-left font-bold">Nama Produk</th>
+                    <th className="w-px whitespace-nowrap px-2.5 py-2.5 font-bold">Kategori</th>
+                    <th className="w-px whitespace-nowrap px-2 py-2.5 font-bold">Gramasi</th>
+                    <th className="w-px whitespace-nowrap px-2 py-2.5 font-bold">Satuan</th>
+                    <th className="w-px whitespace-nowrap px-2 py-2.5 font-bold">Isi / Ctn</th>
+                    <th className="w-px whitespace-nowrap px-2.5 py-2.5 font-bold text-right">Harga Satuan</th>
+                    <th className="w-px whitespace-nowrap px-2 py-2.5 font-bold">Status</th>
+                    <th className="w-px whitespace-nowrap px-2.5 py-2.5 font-bold text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
@@ -8825,7 +9069,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           key={p.id}
                           className={isChecked ? 'bg-orange-50/70 hover:bg-orange-50' : 'hover:bg-slate-50'}
                         >
-                          <td className="px-3 py-3 text-center">
+                          <td className="w-px whitespace-nowrap px-2.5 py-2.5 text-center">
                             <input
                               type="checkbox"
                               checked={isChecked}
@@ -8834,47 +9078,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               className="h-4 w-4 cursor-pointer rounded border-slate-300 accent-orange-600"
                             />
                           </td>
-                          <td className="px-4 py-3 font-mono font-bold text-slate-950">{p.sku}</td>
-                          <td className="px-4 py-3 font-bold text-slate-900">{p.name}</td>
-                          <td className="px-4 py-3 text-slate-700">{p.category}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">
+                          <td className="w-px whitespace-nowrap px-2.5 py-2.5 font-mono font-bold text-slate-950">{p.sku}</td>
+                          <td className="min-w-[260px] sm:min-w-[300px] px-3 py-2.5 text-left font-bold leading-snug text-slate-900">{p.name}</td>
+                          <td className="w-px whitespace-nowrap px-2.5 py-2.5 text-slate-700">{p.category}</td>
+                          <td className="w-px whitespace-nowrap px-2 py-2.5">
                             {gramasiVal ? (
-                              <span className="inline-block rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-xs font-bold text-emerald-900">
+                              <span className="inline-block whitespace-nowrap rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-xs font-bold text-emerald-900 tabular-nums">
                                 {gramasiVal} gr
                               </span>
                             ) : (
                               <span className="text-xs text-slate-400">-</span>
                             )}
                           </td>
-                          <td className="px-4 py-3 text-slate-700">{p.unit}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">
+                          <td className="w-px whitespace-nowrap px-2 py-2.5 text-slate-700">{p.unit}</td>
+                          <td className="w-px whitespace-nowrap px-2 py-2.5">
                             {p.packsPerCarton != null ? (
-                              <span className="inline-block rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-xs font-bold text-amber-900">
+                              <span className="inline-block whitespace-nowrap rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-xs font-bold text-amber-900 tabular-nums">
                                 Isi: {p.packsPerCarton} pack/ctn
                               </span>
                             ) : (
                               <span className="text-xs text-slate-400">-</span>
                             )}
                           </td>
-                          <td className="px-4 py-3 text-right font-mono font-bold text-slate-950 tabular-nums">
+                          <td className="w-px whitespace-nowrap px-2.5 py-2.5 text-right font-mono font-bold text-slate-950 tabular-nums">
                             {formatRupiah(p.unitPrice)}
                           </td>
-                          <td className="px-4 py-3">
+                          <td className="w-px whitespace-nowrap px-2 py-2.5">
                             <span
-                              className={`font-bold text-xs ${
+                              className={`font-bold text-xs whitespace-nowrap ${
                                 p.isActive ? 'text-emerald-700' : 'text-red-700'
                               }`}
                             >
                               {p.isActive ? 'Aktif' : 'Nonaktif'}
                             </span>
                           </td>
-                          <td className="px-4 py-3 text-right">
+                          <td className="w-px whitespace-nowrap px-2.5 py-2.5 text-right">
                             <button
                               type="button"
                               onClick={() => openEditProductModal(p)}
-                              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-900 hover:bg-slate-100"
+                              className="inline-flex min-h-[34px] items-center gap-1 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-slate-100"
                             >
-                              <Edit3 className="h-3.5 w-3.5" />
+                              <Edit3 className="h-3.5 w-3.5 shrink-0" />
                               <span>Edit</span>
                             </button>
                           </td>
@@ -8967,6 +9211,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
             </div>
 
+            {duplicateVisibleCount > 0 && (
+              <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  Terdeteksi <strong>{duplicateVisibleCount}</strong> data customer aktif yang berpotensi duplikat (nama &amp; area sama atau nomor HP sama). Periksa badge{' '}
+                  <strong>Kemungkinan Duplikat</strong> di bawah
+                  {isSuperAdmin ? ' — gunakan tombol Hapus untuk membersihkan data ganda tanpa transaksi atau Nonaktifkan jika sudah memiliki riwayat.' : '.'}
+                </span>
+              </div>
+            )}
+
             <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs sm:text-sm">
                 <thead className="bg-slate-900 text-white">
@@ -8989,84 +9244,108 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredMasterCustomers.map((c) => (
-                      <tr key={c.id} className="hover:bg-slate-50">
-                        <td className="px-4 py-3 font-mono font-bold text-slate-950">{c.code}</td>
-                        <td className="px-4 py-3">
-                          <div className="font-bold text-slate-900">
-                            <ClickableStoreName
-                              name={c.name}
-                              customerId={c.id}
-                              allTime
-                              className="font-bold text-left"
-                            />
-                          </div>
-                          {(c.areaName || c.subAreaName || c.outletType) && (
-                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
-                              {c.areaName && <span className="font-semibold text-blue-900">{c.areaName}</span>}
-                              {c.subAreaName && (
-                                <>
-                                  <span aria-hidden="true" className="text-slate-300">·</span>
-                                  <span className="font-semibold text-indigo-900">{c.subAreaName}</span>
-                                </>
-                              )}
-                              {c.outletType && (
-                                <>
-                                  <span aria-hidden="true" className="text-slate-300">·</span>
-                                  <span>{c.outletType}</span>
-                                </>
+                    filteredMasterCustomers.map((c) => {
+                      const dupInfo = duplicateCustomerInfoMap.get(c.id);
+                      return (
+                        <tr key={c.id} className={dupInfo ? 'bg-amber-50/40 hover:bg-amber-50/80' : 'hover:bg-slate-50'}>
+                          <td className="px-4 py-3 font-mono font-bold text-slate-950">{c.code}</td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
+                              <ClickableStoreName
+                                name={c.name}
+                                customerId={c.id}
+                                allTime
+                                className="font-bold text-left"
+                              />
+                              {dupInfo && (
+                                <span
+                                  title={`Terindikasi duplikat (${dupInfo.reasons.join(', ')}) dengan kode: ${dupInfo.otherCodes.join(', ')}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 whitespace-nowrap"
+                                >
+                                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                                  Kemungkinan Duplikat
+                                </span>
                               )}
                             </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-600">
-                          <div className="font-mono">{c.phone || '-'}</div>
-                          <div>{c.address || '-'}</div>
-                          {(c.terminDays !== null && c.terminDays !== undefined) ||
-                          (c.creditLimit !== null && c.creditLimit !== undefined) ? (
-                            <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
-                              {c.terminDays !== null && c.terminDays !== undefined
-                                ? `TOP ${c.terminDays} hari`
-                                : ''}
-                              {c.terminDays !== null &&
-                              c.terminDays !== undefined &&
-                              c.creditLimit !== null &&
-                              c.creditLimit !== undefined
-                                ? ' · '
-                                : ''}
-                              {c.creditLimit !== null && c.creditLimit !== undefined
-                                ? `Limit ${formatRupiah(c.creditLimit)}`
-                                : ''}
+                            {(c.areaName || c.subAreaName || c.outletType) && (
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
+                                {c.areaName && <span className="font-semibold text-blue-900">{c.areaName}</span>}
+                                {c.subAreaName && (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-300">·</span>
+                                    <span className="font-semibold text-indigo-900">{c.subAreaName}</span>
+                                  </>
+                                )}
+                                {c.outletType && (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-300">·</span>
+                                    <span>{c.outletType}</span>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600">
+                            <div className="font-mono">{c.phone || '-'}</div>
+                            <div>{c.address || '-'}</div>
+                            {(c.terminDays !== null && c.terminDays !== undefined) ||
+                            (c.creditLimit !== null && c.creditLimit !== undefined) ? (
+                              <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                                {c.terminDays !== null && c.terminDays !== undefined
+                                  ? `TOP ${c.terminDays} hari`
+                                  : ''}
+                                {c.terminDays !== null &&
+                                c.terminDays !== undefined &&
+                                c.creditLimit !== null &&
+                                c.creditLimit !== undefined
+                                  ? ' · '
+                                  : ''}
+                                {c.creditLimit !== null && c.creditLimit !== undefined
+                                  ? `Limit ${formatRupiah(c.creditLimit)}`
+                                  : ''}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
+                            <div className="font-bold text-slate-900">{c.unpaidCount || 0} faktur</div>
+                            <div className="text-orange-700 font-bold">
+                              {formatRupiah(c.totalRemaining || 0)}
                             </div>
-                          ) : null}
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
-                          <div className="font-bold text-slate-900">{c.unpaidCount || 0} faktur</div>
-                          <div className="text-orange-700 font-bold">
-                            {formatRupiah(c.totalRemaining || 0)}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`text-xs font-bold ${
-                              c.isActive ? 'text-emerald-700' : 'text-red-700'
-                            }`}
-                          >
-                            {c.isActive ? 'Aktif' : 'Nonaktif'}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openEditCustomerModal(c)}
-                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-bold text-slate-900 hover:bg-slate-100"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                            <span>Edit</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`text-xs font-bold ${
+                                c.isActive ? 'text-emerald-700' : 'text-red-700'
+                              }`}
+                            >
+                              {c.isActive ? 'Aktif' : 'Nonaktif'}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEditCustomerModal(c)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-bold text-slate-900 hover:bg-slate-100"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                <span>Edit</span>
+                              </button>
+                              {isSuperAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => openDeleteCustomerModal(c)}
+                                  className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-bold text-red-700 hover:bg-red-100"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  <span>Hapus</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -11036,8 +11315,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </h3>
               <button
                 type="button"
+                disabled={savingCustomer}
                 onClick={() => setCustomerModalOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 transition disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -11045,6 +11325,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <form onSubmit={handleSaveCustomer} className="flex flex-col flex-1 min-h-0">
               <div className="overflow-y-auto px-6 py-4 space-y-3.5 flex-1">
+                {customerModalError && (
+                  <div className="rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900">
+                    {customerModalError}
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-bold text-slate-900">
                     Kode Customer (Opsional, otomatis jika kosong)
@@ -11195,20 +11480,113 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="flex items-center gap-2.5 border-t border-slate-200 px-6 py-4 bg-slate-50 shrink-0">
                 <button
                   type="button"
+                  disabled={savingCustomer}
                   onClick={() => setCustomerModalOpen(false)}
-                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition"
+                  className="flex-1 min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-bold text-slate-700 hover:bg-slate-100 transition disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={savingCustomer}
-                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 shadow-sm"
+                  className="flex-1 min-h-[44px] rounded-xl bg-orange-600 text-sm font-extrabold text-white hover:bg-orange-700 transition disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
                 >
                   {savingCustomer ? 'Menyimpan...' : 'Simpan Customer'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteCustomer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+              <div className="flex items-center gap-2">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-red-100 text-red-700">
+                  <Trash2 className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-950">
+                    Hapus Customer
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    Pemeriksaan relasi transaksi dilakukan otomatis sebelum menghapus.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deletingCustomer}
+                onClick={() => setConfirmDeleteCustomer(null)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="px-5 py-4 space-y-3 text-sm text-slate-700">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs space-y-1">
+                <div className="font-mono font-bold text-slate-950">
+                  {confirmDeleteCustomer.code}
+                </div>
+                <div className="font-bold text-slate-900 text-sm">
+                  {confirmDeleteCustomer.name}
+                </div>
+                {(confirmDeleteCustomer.areaName || confirmDeleteCustomer.subAreaName) && (
+                  <div className="text-slate-600">
+                    {[confirmDeleteCustomer.areaName, confirmDeleteCustomer.subAreaName]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                )}
+                {confirmDeleteCustomer.phone && (
+                  <div className="font-mono text-slate-600">
+                    HP: {confirmDeleteCustomer.phone}
+                  </div>
+                )}
+              </div>
+
+              {deleteCustomerError ? (
+                <div className="rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900">
+                  {deleteCustomerError}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-600">
+                  Customer hanya dapat dihapus permanen jika belum memiliki faktur, laporan PO/Penawaran/NOO, maupun laporan penagihan. Jika masih dipakai transaksi, Anda akan diarahkan untuk menonaktifkannya.
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+              <button
+                type="button"
+                disabled={deletingCustomer}
+                onClick={() => setConfirmDeleteCustomer(null)}
+                className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-4 text-xs sm:text-sm font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              {deleteCustomerNeedsDeactivate && confirmDeleteCustomer.isActive && (
+                <button
+                  type="button"
+                  disabled={deletingCustomer}
+                  onClick={handleDeactivateCustomerFromModal}
+                  className="min-h-[40px] rounded-xl bg-amber-600 px-4 text-xs sm:text-sm font-extrabold text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {deletingCustomer ? 'Memproses...' : 'Nonaktifkan Saja'}
+                </button>
+              )}
+              {!deleteCustomerNeedsDeactivate && (
+                <button
+                  type="button"
+                  disabled={deletingCustomer}
+                  onClick={handleConfirmDeleteCustomer}
+                  className="min-h-[40px] rounded-xl bg-red-600 px-4 text-xs sm:text-sm font-extrabold text-white hover:bg-red-700 disabled:opacity-50"
+                >
+                  {deletingCustomer ? 'Menghapus...' : 'Hapus Permanen'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

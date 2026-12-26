@@ -32,7 +32,12 @@ export function getSupabaseClient(): SupabaseClient {
     );
   }
   cachedClient = createClient(supabaseUrl, supabaseAnonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: false,
+      storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+    },
   });
   return cachedClient;
 }

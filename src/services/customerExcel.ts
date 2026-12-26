@@ -1,5 +1,9 @@
 import * as XLSX from 'xlsx';
 import { Area, Customer, SubArea } from '../types';
+import {
+  buildCustomerNameAreaSubKey,
+  normalizeCustomerPhoneComparable,
+} from '../utils/format';
 import { sanitizeSpreadsheetCell } from './supabaseHelpers';
 
 export const CUSTOMER_TEMPLATE_HEADERS = [
@@ -58,7 +62,7 @@ export interface CustomerImportValidatedRow extends CustomerImportRawRow {
   resolvedCreditLimit: number | null;
   resolvedIsActive: boolean;
   matchedExistingCustomer: Customer | null;
-  matchReason: 'code' | 'name' | null;
+  matchReason: 'code' | 'name_area_sub' | 'phone' | 'name' | null;
   duplicateAction: CustomerDuplicateAction;
 }
 
@@ -579,14 +583,30 @@ export function validateCustomerImportRows(
   const allowedSubAreaIdSet = new Set(ctx.allowedSubAreas.map((sa) => Number(sa.id)));
 
   const existingByCode = new Map<string, Customer>();
+  const existingByNameAreaSub = new Map<string, Customer>();
+  const existingByPhone = new Map<string, Customer>();
   const existingByName = new Map<string, Customer>();
   for (const c of ctx.existingCustomers) {
     if (c.code) existingByCode.set(normalizeKey(c.code), c);
-    if (c.name) existingByName.set(normalizeKey(c.name), c);
+    const nasKey = buildCustomerNameAreaSubKey(c.name, c.areaId, c.subAreaId);
+    if (nasKey && (!existingByNameAreaSub.has(nasKey) || c.isActive)) {
+      existingByNameAreaSub.set(nasKey, c);
+    }
+    const phoneKey = normalizeCustomerPhoneComparable(c.phone);
+    if (phoneKey && (!existingByPhone.has(phoneKey) || c.isActive)) {
+      existingByPhone.set(phoneKey, c);
+    }
+    if (c.name) {
+      const nameKey = normalizeKey(c.name);
+      if (!existingByName.has(nameKey) || c.isActive) {
+        existingByName.set(nameKey, c);
+      }
+    }
   }
 
   const seenCodeRowMap = new Map<string, number>();
-  const seenNameRowMap = new Map<string, number>();
+  const seenNameAreaSubRowMap = new Map<string, number>();
+  const seenPhoneRowMap = new Map<string, number>();
 
   return rawRows.map((row) => {
     const errors: string[] = [];
@@ -710,7 +730,7 @@ export function validateCustomerImportRows(
       }
     }
 
-    // 5. In-file duplicate checks
+    // 5. In-file duplicate checks (Kode, Nama + Area + Sub Area, Nomor HP)
     if (trimmedCode) {
       const codeKey = normalizeKey(trimmedCode);
       const prevRow = seenCodeRowMap.get(codeKey);
@@ -720,22 +740,45 @@ export function validateCustomerImportRows(
         seenCodeRowMap.set(codeKey, row.rowNumber);
       }
     }
-    if (trimmedName) {
-      const nameKey = normalizeKey(trimmedName);
-      const prevRow = seenNameRowMap.get(nameKey);
+    const rowNameAreaSubKey = buildCustomerNameAreaSubKey(
+      trimmedName,
+      resolvedAreaId,
+      resolvedSubAreaId
+    );
+    if (rowNameAreaSubKey) {
+      const prevRow = seenNameAreaSubRowMap.get(rowNameAreaSubKey);
       if (prevRow !== undefined) {
-        errors.push(`Duplikat nama "${trimmedName}" di dalam file (sama dengan baris #${prevRow}).`);
+        errors.push(
+          `Duplikat nama "${trimmedName}" di area/sub-area yang sama di dalam file (sama dengan baris #${prevRow}).`
+        );
       } else {
-        seenNameRowMap.set(nameKey, row.rowNumber);
+        seenNameAreaSubRowMap.set(rowNameAreaSubKey, row.rowNumber);
+      }
+    }
+    const rowPhoneKey = phoneCheck.valid ? normalizeCustomerPhoneComparable(phoneCheck.normalized) : '';
+    if (rowPhoneKey) {
+      const prevRow = seenPhoneRowMap.get(rowPhoneKey);
+      if (prevRow !== undefined) {
+        errors.push(
+          `Duplikat nomor HP "${phoneCheck.normalized}" di dalam file (sama dengan baris #${prevRow}).`
+        );
+      } else {
+        seenPhoneRowMap.set(rowPhoneKey, row.rowNumber);
       }
     }
 
     // 6. Existing Master Customer duplicate check
     let matchedExistingCustomer: Customer | null = null;
-    let matchReason: 'code' | 'name' | null = null;
+    let matchReason: 'code' | 'name_area_sub' | 'phone' | 'name' | null = null;
     if (trimmedCode && existingByCode.has(normalizeKey(trimmedCode))) {
       matchedExistingCustomer = existingByCode.get(normalizeKey(trimmedCode)) || null;
       matchReason = 'code';
+    } else if (rowNameAreaSubKey && existingByNameAreaSub.has(rowNameAreaSubKey)) {
+      matchedExistingCustomer = existingByNameAreaSub.get(rowNameAreaSubKey) || null;
+      matchReason = 'name_area_sub';
+    } else if (rowPhoneKey && existingByPhone.has(rowPhoneKey)) {
+      matchedExistingCustomer = existingByPhone.get(rowPhoneKey) || null;
+      matchReason = 'phone';
     } else if (trimmedName && existingByName.has(normalizeKey(trimmedName))) {
       matchedExistingCustomer = existingByName.get(normalizeKey(trimmedName)) || null;
       matchReason = 'name';
@@ -743,6 +786,7 @@ export function validateCustomerImportRows(
 
     if (matchedExistingCustomer) {
       const existingAreaId = matchedExistingCustomer.areaId ? Number(matchedExistingCustomer.areaId) : null;
+      const inactiveNote = matchedExistingCustomer.isActive ? '' : ' (Nonaktif)';
       if (
         !ctx.isSuperAdmin &&
         ctx.allowedAreas.length > 0 &&
@@ -750,14 +794,18 @@ export function validateCustomerImportRows(
         !allowedAreaIdSet.has(existingAreaId)
       ) {
         errors.push(
-          `Customer "${matchedExistingCustomer.name}" [${matchedExistingCustomer.code}] sudah terdaftar di area lain di luar cakupan Anda.`
+          `Customer "${matchedExistingCustomer.name}" [${matchedExistingCustomer.code}]${inactiveNote} sudah terdaftar di area lain di luar cakupan Anda.`
         );
       } else {
-        warnings.push(
+        const msg =
           matchReason === 'code'
-            ? `Kode "${trimmedCode}" sudah terdaftar (${matchedExistingCustomer.name}). Pilih Lewati atau Update.`
-            : `Nama "${matchedExistingCustomer.name}" sudah terdaftar [${matchedExistingCustomer.code}]. Pilih Lewati atau Update.`
-        );
+            ? `Kode "${trimmedCode}" sudah terdaftar (${matchedExistingCustomer.name})${inactiveNote}. Pilih Lewati atau Update.`
+            : matchReason === 'phone'
+            ? `Nomor HP "${phoneCheck.normalized}" sudah terdaftar pada "${matchedExistingCustomer.name}" [${matchedExistingCustomer.code}]${inactiveNote}. Pilih Lewati atau Update.`
+            : matchReason === 'name_area_sub'
+            ? `Nama "${matchedExistingCustomer.name}" pada area/sub-area ini sudah terdaftar [${matchedExistingCustomer.code}]${inactiveNote}. Pilih Lewati atau Update.`
+            : `Nama "${matchedExistingCustomer.name}" sudah terdaftar [${matchedExistingCustomer.code}]${inactiveNote}. Pilih Lewati atau Update.`;
+        warnings.push(msg);
       }
     }
 
